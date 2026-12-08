@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Make the landing page, the README's tables and the pictures from measurements/, and nothing else.
 
-    python3 site/build.py           write site/index.html's data, README.md's tables, docs/img and bluetooth/pulse.webp
+    python3 site/build.py           write site/index.html's data, README.md's tables, docs/img, bluetooth/pulse.webp and
+                                    site/og.png, the picture a link to the page shows where it is shared
     python3 site/build.py --check   say which of them do not match measurements/, without writing
 
 measurements/landing.json holds every number the page shows, and measurements/pictures/ its screenshots; site/collect.py
@@ -22,6 +23,8 @@ PAGE = ROOT / "site" / "index.html"
 README = ROOT / "README.md"
 IMAGES = ROOT / "docs" / "img"
 BLUETOOTH = ROOT / "bluetooth"
+OG = ROOT / "site" / "og.png"
+FONT = ROOT / "site" / "fonts" / "Inter.ttf"         # Inter, under the SIL Open Font License beside it
 BEGIN, END = '<script type="application/json" id="lab-data">', "</script>"
 NUMBERS = "<!-- numbers: written by site/build.py -->", "<!-- /numbers -->"
 COSTS = "<!-- costs: written by site/build.py -->", "<!-- /costs -->"
@@ -177,6 +180,59 @@ def strip(names, width=300, gap=28, edge=2):
     return sheet
 
 
+def og_image(data, scale=2):
+    """The headline and one app in each as bars to one scale, 1200 by 630, in the page's dark colours."""
+    from PIL import Image, ImageDraw, ImageFont
+    ink, ink2, muted, yellow, apple = "#f5f5f2", "#bdbcb5", "#8b8a83", "#ffd60a", "#5d5c57"
+    image = Image.new("RGB", (1200 * scale, 630 * scale), "#0a0a0b")
+    draw = ImageDraw.Draw(image)
+    at = lambda *values: [round(value * scale) for value in values]
+
+    def face(size, weight, optical=32):
+        found = ImageFont.truetype(str(FONT), size * scale, layout_engine=ImageFont.Layout.RAQM)
+        found.set_variation_by_axes([optical, weight])
+        return found
+
+    def text(x, y, words, found, fill, tracking=0.0, end=False):
+        """Words from x, or ending at x; tracking in ems, each glyph placed where the shaped line puts it."""
+        step = tracking * found.size
+        wide = found.getlength(words) + (len(words) - 1) * step
+        left = x * scale - (wide if end else 0)
+        for index, glyph in enumerate(words):
+            draw.text((left + found.getlength(words[:index + 1]) - found.getlength(glyph) + index * step, y * scale), glyph, font=found, fill=fill)
+        return wide / scale
+
+    left, right = 80, 1120
+    draw.rounded_rectangle(at(left, 60, left + 26, 106), radius=7 * scale, outline=ink, width=round(2.2 * scale))
+    draw.rounded_rectangle(at(left + 5.5, 67, left + 20.5, 99), radius=2.5 * scale, fill=yellow)
+    text(left + 40, 63, "attrapp", face(32, 700), ink, -0.03)
+    text(right, 69, "iPhone apps for coding agents", face(24, 450, 20), muted, end=True)
+    most = total(data["runs"]["stock"][0])[0]
+    headline = face(118, 760)
+    text(left - 5, 128, "One app shouldn\u2019t", headline, ink, -0.045)
+    text(left - 5, 254, f"cost {round(most / 1000)} GB.", headline, ink, -0.045)
+    label, value, note = face(28, 500, 20), face(32, 700, 24), face(21, 450, 16)
+    start, finish = 340, 930
+    for index, (variant, name, ours) in enumerate(TRIO):
+        run = data["runs"][variant][0]
+        mb = total(run)[0]
+        y = 440 + index * 54
+        text(left, y - 4, name, label, ink if ours else ink2, -0.01)
+        length = max(12, (finish - start) * mb / most)
+        draw.rounded_rectangle(at(start, y, start + length, y + 24), radius=6 * scale, fill=yellow if ours else apple)
+        x = start + length + 16
+        if ours:
+            words = megabytes(mb)
+            wide = (value.getlength(words) + (len(words) - 1) * -0.02 * value.size) / scale
+            draw.rounded_rectangle(at(x, y - 8, x + wide + 20, y + 32), radius=8 * scale, fill=yellow)
+            text(x + 10, y - 7, words, value, "#0e0e0c", -0.02)
+        else:
+            wide = text(x, y - 7, megabytes(mb), value, ink, -0.02)
+            if run["mac"] is None:
+                text(x + wide + 12, y + 1, "in the device", note, muted)
+    return image.resize((1200, 630), Image.LANCZOS)
+
+
 def main():
     data = load()
     found = outputs(data)
@@ -191,6 +247,7 @@ def main():
     for path, text in found.items():
         path.write_text(text)
     strip(README_STRIP).save(IMAGES / "screens.webp", "WEBP", quality=84, method=6)
+    og_image(data).save(OG, optimize=True)
     # the Bluetooth stand-in's own README: the same app as it is in a Simulator, and with the library in it
     strip([name for name in data["pictures"] if name.startswith("bluetooth-")]).save(BLUETOOTH / "pulse.webp", "WEBP", quality=84, method=6)
     counts = {variant: [len((run["device"] or []) + (run["mac"] or [])) for run in entries] for variant, entries in page_data(data)["runs"].items()}
