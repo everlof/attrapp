@@ -1,0 +1,26 @@
+{
+  "peripherals": [
+    {
+      "identifier": "7A6B2A2E-3C1F-4C7E-9C55-2F1E5D0B1A01",
+      "name": "Pulse Strap",
+      "rssi": -52,
+      "advertisement": {"txPower": 4},
+      "services": [
+        {
+          "uuid": "180D",
+          "characteristics": [
+            {"uuid": "2A37", "properties": ["notify"], "play": "heartRate", "from": 64, "to": 82, "every": 1.0},
+            {"uuid": "2A38", "properties": ["read"], "value": "01"},
+            {"uuid": "2A39", "properties": ["write"]}
+          ]
+        },
+        {
+          "uuid": "180F",
+          "characteristics": [
+            {"uuid": "2A19", "properties": ["read", "notify"], "value": "5a"}
+          ]
+        }
+      ]
+    }
+  ]
+}

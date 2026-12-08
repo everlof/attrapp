@@ -1,0 +1,61 @@
+# The lab's Bluetooth test app: a heart-rate monitor that finds a strap with CoreBluetooth, as any such app does.
+# A Simulator has no Bluetooth, so it says so there; with attrapp's Bluetooth library in it, it talks to a strap
+# that a server on the Mac plays (peripherals.py beside this folder). xcodegen makes the project from this;
+# `experiments/xctest_device.py build LABEL bluetooth/app` builds it.
+name: Pulse
+options:
+  bundleIdPrefix: dev.scratch.simulacrum
+  deploymentTarget:
+    iOS: "17.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    CODE_SIGN_IDENTITY: "-"
+    DEVELOPMENT_TEAM: ""
+    GENERATE_INFOPLIST_FILE: YES
+    TARGETED_DEVICE_FAMILY: "1"
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  Pulse:
+    type: application
+    platform: iOS
+    sources: [App]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.scratch.simulacrum.pulse
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription: "Pulse reads your heart rate from a strap."
+  PulseTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [Tests]
+    dependencies:
+      - target: Pulse
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.scratch.simulacrum.pulse.tests
+  PulseUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [UITests]
+    dependencies:
+      - target: Pulse
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.scratch.simulacrum.pulse.uitests
+schemes:
+  Pulse:
+    build:
+      targets:
+        Pulse: all
+        PulseTests: [test]
+        PulseUITests: [test]
+    test:
+      targets:
+        # One device and no copies of it: a test plan that runs in parallel has xcodebuild clone the device.
+        - name: PulseTests
+          parallelizable: false
+        - name: PulseUITests
+          parallelizable: false

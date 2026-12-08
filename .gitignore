@@ -1,0 +1,13 @@
+# Kept on disk only: build output, run evidence, downloads and scratch files.
+/build/
+/evidence/*
+# Reports written for reading are tracked.
+!/evidence/parity-audit-1/
+/assets/
+/tmp/
+__pycache__/
+.DS_Store
+# This Mac's settings, what the simctl stand-in installs and runs, and its journal of the calls.
+/settings.local.json
+/devices/
+/journal/

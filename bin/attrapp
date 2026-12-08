@@ -1,0 +1,30 @@
+#!/usr/bin/env python3
+"""attrapp: Simulator devices that boot almost nothing, and the tools around them.
+
+Its commands are scripts/simulacrum.py. `attrapp xcrun ...` is what the xcrun stand-in on PATH calls for
+`xcrun simctl`; see scripts/simctl.py.
+"""
+from pathlib import Path
+import sys
+
+OLD = "attrapp needs Python 3.11 or later; this is " + sys.version.split()[0]
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+if sys.argv[1:2] == ["xcrun"]:
+    # Whatever is wrong with attrapp, a file that is half edited included, `xcrun` must still work.
+    try:
+        if sys.version_info < (3, 11):
+            raise RuntimeError(OLD)
+        import simctl
+    except Exception as error:
+        import os
+        print(f"attrapp: {type(error).__name__}: {error}; running the real xcrun", file=sys.stderr)
+        os.execv("/usr/bin/xcrun", ["xcrun", *sys.argv[2:]])
+    raise SystemExit(simctl.main(sys.argv[2:]))
+if sys.version_info < (3, 11):
+    raise SystemExit(OLD)
+try:
+    import simulacrum
+except ValueError as error:
+    # A settings file that cannot be read.
+    raise SystemExit(str(error)) from error
+simulacrum.entry()

@@ -1,0 +1,10 @@
+{
+  "Simulator Target Bundle": "dev.scratch.simulacrum.extprobe",
+  "aps": {
+    "alert": {
+      "title": "Sent by the lab",
+      "body": "A push that the service extension changes"
+    },
+    "mutable-content": 1
+  }
+}

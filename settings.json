@@ -1,0 +1,30 @@
+{
+  "driver": "build/LocalDriver-attrapp-3.dylib",
+  "device": "iPhone 18 Pro",
+  "mode": "phone",
+  "orientation": "portrait",
+  "seconds": 600,
+  "deviceChrome": true,
+  "phoneParity": true,
+  "profile": null,
+  "identity": null,
+  "simctl": {
+    "override": false,
+    "seconds": 3600,
+    "journal": true,
+    "route": "shared",
+    "sharedStatusBar": true,
+    "sharedLog": true,
+    "sharedHeavy": 2048,
+    "light": "off",
+    "lightNote": false,
+    "sharedNote": false,
+    "lightKeyboard": true,
+    "lightNotifications": true,
+    "lightNotificationAnswer": "ask",
+    "lightLazy": true,
+    "lightIdleExit": 60,
+    "lightWatch": false,
+    "lightPermissionAnswer": "ask"
+  }
+}

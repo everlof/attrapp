@@ -1,0 +1,47 @@
+{
+  "answers": {
+    "UIAlertControllerVisualStyleAlert": {
+      "_marginAroundActionGroup": 0,
+      "accessibilityWidth": 270,
+      "contentBackdropView": null,
+      "marginAboveMessageLabelFirstBaseline": 25.900390625,
+      "marginAboveTitleLabelFirstBaseline": 38.287109375,
+      "marginBelowMessageLabelLastBaseline": 8,
+      "marginBelowTitleLabelLastBaseline": 8,
+      "permittedActionLayoutDirection": 3
+    }
+  },
+  "asked": {
+    "Mac": "UIKitCore 9126.6.8, Version 26.7.2 (Build 25G332)",
+    "iPhone": "UIKitCore 9127.1.13.1.110, Version 27.2 (Build 24B8117)",
+    "of": "an alert with a title, a message and two actions, at the default text size"
+  },
+  "classes": {
+    "UIInterfaceActionConcreteVisualStyle_iOSMacAlert": "UIInterfaceActionConcreteVisualStyle_iOSAlert"
+  },
+  "comment": "Where the iPhone's UIKit answers differently from the Mac's about an alert. Written by experiments/audit/ask_uikit.py; do not edit.",
+  "left": {
+    "UIInterfaceActionConcreteVisualStyle_iOSAlert": {
+      "shouldUseVibrantTitleLabels": {
+        "Mac": "(absent)",
+        "iPhone": true
+      }
+    },
+    "_UIAlertControllerInterfaceActionGroupView": {
+      "methods only the iPhone's build has": [
+        "_arrangeTopLevelViews"
+      ]
+    }
+  },
+  "removed": {
+    "UIInterfaceActionConcreteVisualStyle_iOSAlert": [
+      "contentCornerRadius"
+    ],
+    "_UIAlertControllerInterfaceActionGroupView": [
+      "_applyVisualStyle",
+      "_selectionHighlightContinuousCornerRadius",
+      "_topLevelItemsMargin",
+      "_updateRoundedCornerPositionForSubviews"
+    ]
+  }
+}

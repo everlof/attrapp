@@ -1,0 +1,7 @@
+{
+  "aps": {
+    "alert": { "title": "SIMULACRUM", "body": "Open the fixture conversation" },
+    "category": "PREVIEW"
+  },
+  "destination": "conversation-42"
+}

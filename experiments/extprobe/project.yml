@@ -1,0 +1,207 @@
+# The lab's fixture for an app's keychain and its app extensions (TODO T44): an app that writes, reads, changes and
+# deletes keychain items, also in a keychain group and an app group it shares with its extensions; a share extension,
+# a notification service extension that changes a pushed notification's title, a widget, an action extension, a custom
+# keyboard and a notification content extension. Unit tests check the
+# keychain inside the app, UI tests the rest. xcodegen makes the project from this; experiments/xctest_device.py builds
+# it and runs it, with --extensions=experiments/extprobe/push.json for the pushed notification.
+name: ExtProbe
+options:
+  bundleIdPrefix: dev.scratch.simulacrum
+  deploymentTarget:
+    iOS: "17.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    CODE_SIGN_IDENTITY: "-"
+    DEVELOPMENT_TEAM: ""
+    TARGETED_DEVICE_FAMILY: "1"
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  ExtProbe:
+    type: application
+    platform: iOS
+    sources: [App, Shared]
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: ExtProbe
+        UILaunchScreen: {}
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+    entitlements:
+      path: App/ExtProbe.entitlements
+      properties:
+        com.apple.security.application-groups: [group.dev.scratch.simulacrum.extprobe]
+        keychain-access-groups: [dev.scratch.simulacrum.extprobe.shared]
+    dependencies:
+      - target: ExtProbeShare
+      - target: ExtProbeService
+      - target: ExtProbeWidget
+      - target: ExtProbeAction
+      - target: ExtProbeKeyboard
+      - target: ExtProbeContent
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.scratch.simulacrum.extprobe
+        GENERATE_INFOPLIST_FILE: NO
+  ExtProbeShare:
+    type: app-extension
+    platform: iOS
+    sources: [Share, Shared]
+    info:
+      path: Share/Info.plist
+      properties:
+        CFBundleDisplayName: ExtProbe Share
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.share-services
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).ShareViewController
+          NSExtensionAttributes:
+            NSExtensionActivationRule: TRUEPREDICATE
+    entitlements:
+      path: Share/ExtProbeShare.entitlements
+      properties:
+        com.apple.security.application-groups: [group.dev.scratch.simulacrum.extprobe]
+        keychain-access-groups: [dev.scratch.simulacrum.extprobe.shared]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.scratch.simulacrum.extprobe.share
+        GENERATE_INFOPLIST_FILE: NO
+  ExtProbeService:
+    type: app-extension
+    platform: iOS
+    sources: [Service, Shared]
+    info:
+      path: Service/Info.plist
+      properties:
+        CFBundleDisplayName: ExtProbe Service
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.usernotifications.service
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).NotificationService
+    entitlements:
+      path: Service/ExtProbeService.entitlements
+      properties:
+        com.apple.security.application-groups: [group.dev.scratch.simulacrum.extprobe]
+        keychain-access-groups: [dev.scratch.simulacrum.extprobe.shared]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.scratch.simulacrum.extprobe.service
+        GENERATE_INFOPLIST_FILE: NO
+  ExtProbeWidget:
+    type: app-extension
+    platform: iOS
+    sources: [Widget, Shared]
+    info:
+      path: Widget/Info.plist
+      properties:
+        CFBundleDisplayName: ExtProbe Widget
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    entitlements:
+      path: Widget/ExtProbeWidget.entitlements
+      properties:
+        com.apple.security.application-groups: [group.dev.scratch.simulacrum.extprobe]
+        keychain-access-groups: [dev.scratch.simulacrum.extprobe.shared]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.scratch.simulacrum.extprobe.widget
+        GENERATE_INFOPLIST_FILE: NO
+  ExtProbeAction:
+    type: app-extension
+    platform: iOS
+    sources: [Action, Shared]
+    info:
+      path: Action/Info.plist
+      properties:
+        CFBundleDisplayName: ExtProbe Action
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.ui-services
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).ActionViewController
+          NSExtensionAttributes:
+            NSExtensionActivationRule: TRUEPREDICATE
+    entitlements:
+      path: Action/ExtProbeAction.entitlements
+      properties:
+        com.apple.security.application-groups: [group.dev.scratch.simulacrum.extprobe]
+        keychain-access-groups: [dev.scratch.simulacrum.extprobe.shared]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.scratch.simulacrum.extprobe.action
+        GENERATE_INFOPLIST_FILE: NO
+  ExtProbeKeyboard:
+    type: app-extension
+    platform: iOS
+    sources: [Keyboard]
+    info:
+      path: Keyboard/Info.plist
+      properties:
+        CFBundleDisplayName: ExtProbe Keyboard
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.keyboard-service
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).KeyboardViewController
+          NSExtensionAttributes:
+            IsASCIICapable: false
+            PrefersRightToLeft: false
+            PrimaryLanguage: en-US
+            RequestsOpenAccess: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.scratch.simulacrum.extprobe.keyboard
+        GENERATE_INFOPLIST_FILE: NO
+  ExtProbeContent:
+    type: app-extension
+    platform: iOS
+    sources: [Content, Shared]
+    info:
+      path: Content/Info.plist
+      properties:
+        CFBundleDisplayName: ExtProbe Content
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.usernotifications.content-extension
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).NotificationViewController
+          NSExtensionAttributes:
+            UNNotificationExtensionCategory: probe
+            UNNotificationExtensionInitialContentSizeRatio: 0.5
+    entitlements:
+      path: Content/ExtProbeContent.entitlements
+      properties:
+        com.apple.security.application-groups: [group.dev.scratch.simulacrum.extprobe]
+        keychain-access-groups: [dev.scratch.simulacrum.extprobe.shared]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.scratch.simulacrum.extprobe.content
+        GENERATE_INFOPLIST_FILE: NO
+  ExtProbeTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [Tests, Shared]
+    dependencies:
+      - target: ExtProbe
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.scratch.simulacrum.extprobe.tests
+        GENERATE_INFOPLIST_FILE: YES
+  ExtProbeUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [UITests]
+    dependencies:
+      - target: ExtProbe
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.scratch.simulacrum.extprobe.uitests
+        GENERATE_INFOPLIST_FILE: YES
+schemes:
+  ExtProbe:
+    build:
+      targets:
+        ExtProbe: all
+        ExtProbeTests: [test]
+        ExtProbeUITests: [test]
+    test:
+      targets:
+        # One device and no copies of it: a test plan that runs in parallel has xcodebuild clone the device.
+        - name: ExtProbeTests
+          parallelizable: false
+        - name: ExtProbeUITests
+          parallelizable: false

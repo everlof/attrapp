@@ -1,0 +1,448 @@
+"""How attrapp gets on, on this Mac: for the agent that set it up, and for the project when the Mac's owner says so.
+
+    attrapp health [--hours 168]            what the stand-in's journal and CoreSimulator's own log say of the last
+                                            hours, as findings: what was seen, what it means and what to do about
+                                            it. It names devices, agents and folders, and stays on this Mac
+    attrapp health --report [--hours 168]   what may leave the Mac, for an issue in the project's repository: counts,
+                                            versions and words from the lists in this file. Nothing is sent from here
+
+Whoever sets attrapp up on a Mac is the one who knows it is there: an agent that only makes a device with
+`xcrun simctl create` is told nothing, by design. So the agent that installed it looks here after the installation
+and at the start of a sitting, tells its user what it found, and puts what it cannot put right to the project.
+
+A report is built by counting, not by cleaning: every word in it is one of this file's lists, or a number, a
+version or the installation's own random number, and whatever else the journal or the Mac says becomes "other". A
+command line, a path, the name of a device, an app, a project or a person, and an identifier of a session or a
+device have no way into it; `fit` says so of every report before it is handed out, and raises where one has.
+"""
+import ctypes
+import os
+import pathlib
+import platform
+import plistlib
+import re
+import secrets
+import shlex
+import statistics
+import subprocess
+import time
+
+import journal
+import settings
+
+FORMAT = 1
+# The words a report may hold. simctl's own subcommands:
+COMMANDS = ("addmedia", "appinfo", "boot", "bootstatus", "clone", "create", "delete", "diagnose", "erase", "get_app_container", "getenv", "help",
+            "icloud_sync", "install", "install_app_data", "io", "keychain", "launch", "list", "listapps", "location", "logverbose", "openurl", "pair",
+            "pair_activate", "pbcopy", "pbpaste", "pbsync", "personalization", "privacy", "push", "reboot", "rename", "runtime", "shutdown", "spawn",
+            "status_bar", "terminate", "ui", "uninstall", "unpair", "upgrade", "(none)")
+# What became of a call (simctl.py), where a device was served from and why, and what a new device was made.
+ANSWERS = ("light", "preview", "shared", "listed", "simulator", "promoted", "tool", "unsupported", "failed", "crashed", "interrupted", "no answer")
+# Why the stand-in said no to a call it answered itself, by the first words of what it said. The first five are a
+# caller asking for what cannot be had, answered as simctl answers or with attrapp's own sentence; the rest are
+# things that went wrong.
+FAILURES = (("as simctl does", r"An error was encountered processing the command"), ("nothing to terminate", r"attrapp: found nothing to terminate"),
+            ("no screen", r"attrapp: no app is running .* no screen to capture"), ("no URL scheme", r"attrapp: no app .* declares the URL scheme"),
+            ("not installed", r"attrapp: \S+ is not installed on"), ("shared device did not come up", r"attrapp: the shared device did not come up"),
+            ("app did not start", r"attrapp: \S+ did not start in"), ("sandbox", r"(attrapp: )?this shell may not write"),
+            ("error", r"[A-Z][A-Za-z]+(Error|Exception): "))
+EXPECTED = ("as simctl does", "nothing to terminate", "no screen", "no URL scheme", "not installed")
+# The tools of the Simulator's own that `simctl spawn` is asked to run; any other program's name is not repeated.
+TOOLS = ("launchctl", "notifyutil", "defaults", "log", "plutil", "sqlite3", "xctest", "open", "killall", "ps", "ls", "cat", "true", "false", "sh", "bash", "zsh")
+WAYS = ("light", "preview", "shared", "simulator", "unknown")
+WHYS = ("model", "runtime", "sandbox")
+LEVELS = ("empty", "slim", "whole", "off")
+# The programs CoreSimulator's log names as its clients, and who it says booted a device.
+PROGRAMS = ("simctl", "xcodebuild", "Xcode", "Simulator", "ibtoold", "simctl through the stand-in", "simctl around it")
+# Coding agents, by what a call's session or the processes it came through are called.
+AGENTS = (("claude-code", r"claude"), ("codex", r"codex"), ("cursor", r"cursor"), ("gemini", r"gemini"), ("copilot", r"copilot"), ("aider", r"aider"),
+          ("opencode", r"opencode"), ("amp", r"\bamp\b"), ("xcode", r"^(xcodebuild|Xcode)$"))
+OTHER = "other"
+# A value of a setting that is a word; any other text a setting holds is not repeated.
+SETTINGS = ("off", "slim", "empty", "preview", "shared", "ask", "allow", "deny")
+# What else a report's text may be: a version, an Apple model, a runtime, a commit or the installation's number, a
+# device's model, and the class of an error of Python's or the stand-in's.
+ERROR = r"[A-Z][A-Za-z]{2,40}(Error|Exception|Exit|Interrupt|Warning)"
+SHAPES = (r"\d+(\.\d+){0,3}", r"[A-Za-z]+\d+,\d+", r"(iOS|watchOS|tvOS|visionOS|xrOS) \d+(\.\d+){0,2}", r"[0-9a-f]{7,40}",
+          r"(iPhone|iPad|Apple Watch|Apple TV|Apple Vision)[ A-Za-z0-9()-]{0,40}", ERROR)
+WORDS = {*COMMANDS, *ANSWERS, *WAYS, *WHYS, *LEVELS, *PROGRAMS, *SETTINGS, *TOOLS, OTHER, "a shell", *(name for name, _ in AGENTS),
+         *(name for name, _ in FAILURES)}
+RUNTIMES = ("/Library/Developer/CoreSimulator/Volumes/*/Library/Developer/CoreSimulator/Profiles/Runtimes/*.simruntime",
+            "/Library/Developer/CoreSimulator/Profiles/Runtimes/*.simruntime")
+
+
+def word(value, allowed):
+    return value if value in allowed else OTHER
+
+
+def tally(values):
+    counts = {}
+    for value in values:
+        counts[value] = counts.get(value, 0) + 1
+    return dict(sorted(counts.items(), key=lambda item: (-item[1], item[0])))
+
+
+def agent(call):
+    """The coding agent behind a call and its version, by its product's name; a shell, or another program."""
+    session = call.get("session") or {}
+    said = str(session.get("AI_AGENT") or "")
+    names = [said, *(str(caller.get("name", "")) for caller in call.get("by") or [])]
+    for product, pattern in AGENTS:
+        if any(re.search(pattern, name, re.I) for name in names if name):
+            version = re.search(r"(\d+)[._-](\d+)", said) if product != "xcode" else None
+            return product, f"{version.group(1)}.{version.group(2)}" if version else None
+    callers = [name for name in names[1:] if name.lstrip("-") not in journal.SHELLS]
+    return ("a shell" if not said and not callers else OTHER), None
+
+
+def error(said):
+    """An error's class, at the head of what the stand-in said of a call it crashed on or failed: `KeyError` of
+    "KeyError('device')" and of "KeyError: 'device'"."""
+    found = re.match(r"([A-Za-z_][A-Za-z0-9_.]*)[(:]", str(said or ""))
+    name = found.group(1).rsplit(".", 1)[-1] if found else ""
+    return name if re.fullmatch(ERROR, name) else OTHER
+
+
+def failure(call):
+    """Why the stand-in said no to a call, as one of FAILURES' names."""
+    said = str(call.get("said") or "")
+    return next((name for name, pattern in FAILURES if re.match(pattern, said)), OTHER)
+
+
+def spawned(call):
+    """The tool a `simctl spawn` was to run in the device, where it is one of the Simulator's own."""
+    given = [argument for argument in journal.words(call)[1:] if not argument.startswith("-")]
+    return word(pathlib.PurePath(given[1]).name, TOOLS) if len(given) > 1 else OTHER
+
+
+def own_fault(call):
+    """A call that went wrong in the stand-in: it crashed or was interrupted, failed for a reason that is not the
+    caller's asking for what cannot be had, or never answered. A call it refused as simctl would, one a served
+    device cannot carry out, and one that Apple's simctl ended with an error are counted apart."""
+    answer = call.get("answer")
+    if answer in ("crashed", "interrupted") or (answer == "failed" and failure(call) not in EXPECTED):
+        return True
+    return "answer" not in call and time.time() - call["at"] > 300
+
+
+def refused(call):
+    """Apple's simctl, handed a call, ended with an error or by a signal."""
+    return call.get("answer") in ("simulator", "promoted", "tool") and (call.get("code") not in (None, 0) or "signal" in call)
+
+
+def model():
+    """hw.model, as "Mac16,5"."""
+    try:
+        libc, size = ctypes.CDLL("/usr/lib/libSystem.dylib"), ctypes.c_size_t(64)
+        text = ctypes.create_string_buffer(64)
+        return text.value.decode() if libc.sysctlbyname(b"hw.model", text, ctypes.byref(size), None, 0) == 0 else None
+    except (OSError, AttributeError):
+        return None
+
+
+def machine():
+    """The Mac and what is installed on it, from its own files; git is the one program that is run."""
+    def git(*arguments):
+        try:
+            return subprocess.run(["git", "-C", str(settings.ROOT), *arguments], capture_output=True, text=True, timeout=30).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            return ""
+
+    try:
+        developer = pathlib.Path("/var/db/xcode_select_link").resolve()
+        xcode = plistlib.loads((developer.parent / "version.plist").read_bytes()).get("CFBundleShortVersionString")
+    except (OSError, ValueError):
+        xcode = None
+    import glob
+    runtimes = {pathlib.Path(path).stem for pattern in (*RUNTIMES, str(pathlib.Path.home() / RUNTIMES[1].lstrip("/"))) for path in glob.glob(pattern)}
+    for path in glob.glob(str(journal.SIMULATORS / "*/device.plist")):          # and the ones the Mac's devices are on
+        try:
+            named = re.search(r"SimRuntime\.(\w+)-(\d+)-(\d+)", str(plistlib.loads(pathlib.Path(path).read_bytes()).get("runtime", "")))
+        except (OSError, ValueError):
+            continue
+        if named:
+            runtimes.add(f"{named.group(1)} {named.group(2)}.{named.group(3)}")
+    runtimes = sorted(runtimes)
+    try:
+        memory = round(os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") / 2 ** 30)
+    except (OSError, ValueError):
+        memory = None
+    return dict(attrapp=dict(commit=git("rev-parse", "--short", "HEAD") or None, changed=bool(git("status", "--porcelain", "--untracked-files=no"))),
+                mac=dict(macOS=platform.mac_ver()[0] or None, model=model(), memoryGB=memory, cores=os.cpu_count(), xcode=xcode, runtimes=runtimes))
+
+
+def stand_in(directory=None):
+    """Whether the stand-in is where PATH finds xcrun, and since when; with what `attrapp simctl status` says."""
+    import simctl
+    status = simctl.manage("status", directory)
+    since = simctl.on_path_since(directory)
+    ours, found = status.get("standIn"), status.get("xcrunOnPath")
+    first = bool(ours and found and pathlib.Path(found).resolve() == pathlib.Path(ours).resolve())
+    try:
+        # The stand-in names the attrapp it runs. One that was written by another copy, or by this one before it was
+        # moved, runs that one or, where it is gone, the real xcrun.
+        here = bool(ours) and f"attrapp={shlex.quote(str(settings.ROOT / 'bin/attrapp'))}\n" in pathlib.Path(ours).read_text(errors="replace")
+    except OSError:
+        here = False
+    return dict(installed=bool(ours), firstOnPath=first, thisCopy=here, journal=bool(status.get("journal", {}).get("on")),
+                days=round((time.time() - since) / 86400, 1) if since else None, since=since, status=status)
+
+
+def booted():
+    """Every Simulator device that runs now, weighed as `attrapp monitor` weighs it."""
+    try:
+        import monitor
+        import shared_device
+        return monitor.weigh(shared_device.lab())
+    except Exception:                                 # a process that left while it was looked at, or a Mac without the lab's tools
+        return []
+
+
+def installation(make=True):
+    """A random number for this installation, kept beside the journal: so that two reports from one Mac can be told
+    to be from one Mac, and nothing else about it. None where it cannot be kept."""
+    path = journal.PLACES[0] / "installation"
+    try:
+        text = path.read_text().strip()
+        if re.fullmatch(r"[0-9a-f]{16}", text):
+            return text
+    except OSError:
+        pass
+    if not make:
+        return None
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path.write_text(secrets.token_hex(8) + "\n")
+        return path.read_text().strip()
+    except OSError:
+        return None
+
+
+def gathered(hours, directory=None):
+    """Everything both the findings and the report are made of."""
+    import simctl
+    found = journal.calls(hours)
+    standing = stand_in(directory)
+    return dict(hours=hours, calls=found, standIn=standing, around=journal.around(hours, standing["since"]),
+                choices=journal.choices(found, served=list(simctl.shared_device.HOSTS)), machine=machine(), booted=booted())
+
+
+def devices(found):
+    """Each device the calls were for: which way it went and why, and what it was made, from what the stand-in noted."""
+    seen = {}
+    for call in found:
+        if not call.get("device"):
+            continue
+        entry = seen.setdefault(call["device"], dict(way=None, why=None, level=None))
+        if call.get("chose"):
+            entry.update(way=call["chose"], why=call.get("why"))
+        elif not entry["way"] and call.get("route"):
+            entry["way"] = call["route"]
+        if call.get("light"):
+            entry["level"] = call["light"]
+    for entry in seen.values():
+        entry["way"] = entry["way"] or ("light" if entry["level"] in ("empty", "slim") else "unknown")
+    return list(seen.values())
+
+
+def numbers(found):
+    """The counts of the calls: what both the findings and the report say of them."""
+    handed = sorted(call["seconds"] for call in found if call.get("answer") in ("simulator", "promoted", "tool") and isinstance(call.get("seconds"), (int, float)))
+    commands = {}
+    for call in found:
+        commands.setdefault(word(journal.command(call), COMMANDS), []).append(call)
+    return dict(
+        total=len(found), answers=tally(word(call.get("answer", "no answer"), ANSWERS) for call in found),
+        commands={name: dict(calls=len(group), answers=tally(word(call.get("answer", "no answer"), ANSWERS) for call in group),
+                             ownFaults=sum(map(own_fault, group)), refusedBySimctl=sum(map(refused, group)))
+                  for name, group in sorted(commands.items(), key=lambda item: (-len(item[1]), item[0]))},
+        ownFaults=tally(word(call.get("answer", "no answer"), ANSWERS) for call in found if own_fault(call)),
+        crashes=tally(error(call.get("said")) for call in found if call.get("answer") == "crashed"),
+        failed=tally(failure(call) for call in found if call.get("answer") == "failed"),
+        failedErrors=tally(error(call.get("said")) for call in found if call.get("answer") == "failed" and failure(call) == "error"),
+        # What a served device was asked for that it cannot do, by command, and for spawn by the tool.
+        unsupported=tally(word(journal.command(call), COMMANDS) for call in found if call.get("answer") == "unsupported"),
+        unsupportedSpawn=tally(spawned(call) for call in found if call.get("answer") == "unsupported" and journal.command(call) == "spawn"),
+        refusedBySimctl=sum(map(refused, found)),
+        # What the stand-in takes before it hands a call on: what it adds to a call it does nothing else with.
+        handedOnSeconds=dict(typical=round(statistics.median(handed), 3), slowestTenth=round(handed[int(len(handed) * 0.9)], 3)) if handed else None,
+        madeLight=tally(word(str(call["light"]), LEVELS) for call in found if call.get("light")),
+        lightErrors=sum(1 for call in found if call.get("lightError")))
+
+
+def report(hours=168.0, directory=None, data=None):
+    """What may leave the Mac. See the top of the file for what that is, and `fit` for how it is held to it."""
+    data = data or gathered(hours, directory)
+    found, around, choices = data["calls"], data["around"], data["choices"]
+    callers = {}
+    for call in found:
+        product, version = agent(call)
+        entry = callers.setdefault(product, dict(calls=0, versions=set()))
+        entry["calls"] += 1
+        if version:
+            entry["versions"].add(version)
+    promoted = [each.get("by") for device in choices["devices"] for each in device["promoted"]]
+    each_device = devices(found)
+    switches = {}
+    try:
+        for name, value in settings.value("simctl").items():
+            if name in FIELDS:                       # a setting this file does not know yet is left out, not guessed at
+                switches[name] = value if isinstance(value, (bool, int)) or value is None else word(value, SETTINGS)
+    except ValueError:
+        switches = None                              # settings that cannot be read
+    machine_now = data["machine"]
+    made = dict(
+        report=FORMAT, installation=installation(), hours=hours,
+        attrapp=machine_now["attrapp"], mac=machine_now["mac"],
+        standIn=dict(installed=data["standIn"]["installed"], firstOnPath=data["standIn"]["firstOnPath"], thisCopy=data["standIn"]["thisCopy"],
+                     journalOn=data["standIn"]["journal"], days=data["standIn"]["days"]),
+        settings=switches, calls=numbers(found),
+        callers={product: dict(calls=entry["calls"], versions=sorted(entry["versions"])) for product, entry in sorted(callers.items())},
+        devices=dict(seen=len(each_device), ways=tally(word(device["way"], WAYS) for device in each_device),
+                     whys=tally(word(device["why"], WHYS) for device in each_device if device["why"]),
+                     madeTheSimulatorsOwnBy=tally(word(command, COMMANDS) for command in promoted),
+                     sharedDeviceCameUp=sum(len(device["sharedUpSeconds"]) for device in choices["devices"])),
+        coreSimulator=around and dict(simctlConnected=around["simctl"]["connected"], throughTheStandIn=around["simctl"]["throughTheStandIn"],
+                                      around=around["simctl"]["around"], programs=by_program(around["programs"]),
+                                      boots=by_program(around["boots"]), shutdowns=by_program(around["shutdowns"])),
+        runningNow=[dict(level=word(str(device.get("level")), LEVELS), megabytes=round(device.get("megabytes") or 0), processes=device.get("processes"),
+                         model=device.get("model"), runtime=device.get("runtime")) for device in data["booted"]])
+    return fit(made)
+
+
+def by_program(counts):
+    """Counts by the program CoreSimulator's log names, the ones that are not on the list added up as "other"."""
+    found = {}
+    for name, count in counts.items():
+        found[word(name, PROGRAMS)] = found.get(word(name, PROGRAMS), 0) + count
+    return dict(sorted(found.items(), key=lambda item: (-item[1], item[0])))
+
+
+def fit(made):
+    """The report as it is, once every text in it is one of the lists' words or of one of their shapes. A key is held
+    to the same, apart from the report's own field names; a text that is neither becomes "other" where it is a value
+    and is an error where it is a key, since a key that is not a word was taken from the Mac."""
+    def known(text):
+        return text in WORDS or any(re.fullmatch(shape, text) for shape in SHAPES)
+
+    def held(value, path):
+        if isinstance(value, dict):
+            for key in value:
+                if key not in FIELDS and not known(key):
+                    raise ValueError(f"a report may not hold the key {key!r} at {path}")
+            return {key: held(inner, f"{path}.{key}") for key, inner in value.items()}
+        if isinstance(value, list):
+            return [held(inner, path) for inner in value]
+        if isinstance(value, str):
+            return value if known(value) else OTHER
+        return value
+
+    return held(made, "report")
+
+
+# The names of a report's own fields, which are this file's and nobody's data.
+FIELDS = {"report", "installation", "hours", "attrapp", "commit", "changed", "mac", "macOS", "model", "memoryGB", "cores", "xcode", "runtimes", "standIn",
+          "installed", "firstOnPath", "thisCopy", "journalOn", "days", "settings", "calls", "total", "answers", "commands", "ownFaults", "refusedBySimctl", "crashes",
+          "handedOnSeconds", "typical", "slowestTenth", "madeLight", "lightErrors", "failed", "failedErrors", "unsupported", "unsupportedSpawn", "callers", "versions", "devices", "seen", "ways", "whys",
+          "madeTheSimulatorsOwnBy", "sharedDeviceCameUp", "coreSimulator", "simctlConnected", "throughTheStandIn", "around", "programs", "boots",
+          "shutdowns", "runningNow", "level", "megabytes", "processes", "runtime",
+          # the settings under "simctl", whose names are settings.json's
+          "override", "seconds", "journal", "route", "sharedStatusBar", "sharedLog", "sharedHeavy", "light", "lightNote", "sharedNote", "lightKeyboard",
+          "lightNotifications", "lightNotificationAnswer", "lightLazy", "lightIdleExit", "lightWatch", "lightPermissionAnswer"}
+
+
+def findings(hours=168.0, directory=None, data=None):
+    """What whoever set attrapp up should know, most pressing first: each with what was seen, what it means and what
+    to do about it. `verdict` is "broken" when no call reaches attrapp, "look" when something needs a look, else "well"."""
+    data = data or gathered(hours, directory)
+    found, around, standing, counted = data["calls"], data["around"], data["standIn"], numbers(data["calls"])
+    seen, pressing = [], set()
+
+    def say(weight, what, means, do, **more):
+        pressing.add(weight)
+        seen.append(dict(weight=weight, seen=what, means=means, do=do, **more))
+
+    status = standing["status"]
+    if not standing["installed"]:
+        say("broken", "There is no stand-in for xcrun on PATH.", "No simctl call reaches attrapp: every device is a whole Simulator.",
+            "`attrapp simctl install`, and see that its folder comes before /usr/bin on PATH.")
+    elif not standing["firstOnPath"]:
+        say("broken", f"The stand-in is at {status.get('standIn')}, but PATH finds {status.get('xcrunOnPath')} first.",
+            "A shell like this one runs the real xcrun: no call from it reaches attrapp.",
+            "Put the stand-in's folder before /usr/bin on PATH where shells and agents get theirs; `attrapp simctl status` says how it stands.")
+    if standing["installed"] and not standing["thisCopy"]:
+        say("broken", f"The stand-in at {status.get('standIn')} runs another copy of attrapp than this one, or this one before it was moved.",
+            "Calls go to that copy and its journal, or to the real xcrun if it is gone; what is said here is of this copy's journal.",
+            "`attrapp simctl uninstall`, then `attrapp simctl install` from the copy that is to be used.")
+    if standing["installed"] and not standing["journal"]:
+        say("look", "The journal is off (simctl.journal).", "Calls are served as before, and nothing is written down: there is nothing here to go by.",
+            "`attrapp settings simctl.journal true`, unless the Mac's owner turned it off.")
+    if standing["installed"] and standing["journal"] and not found and around and around["simctl"]["connected"]:
+        say("look", f"CoreSimulator saw {around['simctl']['connected']} simctl clients in these hours and the journal has no call.",
+            "simctl is used on this Mac and none of it comes through the stand-in: the agents' shells have another PATH.",
+            "Find how the agents' shells get their PATH (a login shell, a wrapper, a config of the agent's) and put the stand-in's folder first there.")
+    crashed = [call for call in found if call.get("answer") == "crashed"]
+    if crashed:
+        say("look", f"The stand-in crashed on {len(crashed)} of {len(found)} calls: " + ", ".join(f"{name} ×{count}" for name, count in counted["crashes"].items()) + ".",
+            "A fault of attrapp's own. The caller got a Python error where it expected simctl's answer.",
+            "Read the lines below; if a call can be made again, try it with ATTRAPP_SIMCTL=0 to see it work without attrapp. This is what the project wants to hear of.",
+            calls=[journal.line(call) for call in crashed[-5:]])
+    failed = [call for call in found if call.get("answer") == "failed" and failure(call) not in EXPECTED]
+    if failed:
+        say("look", f"The stand-in failed {len(failed)} calls for reasons of its own: "
+            + ", ".join(f"{name} ×{count}" for name, count in tally(failure(call) for call in failed).items()) + ".",
+            "It could not do what was asked and said why to the caller: a shell that may not write where attrapp keeps its devices, a device it could not "
+            "make, a file that was gone.", "Read the lines below. A sandbox is the caller's own; anything else is what the project wants to hear of.",
+            calls=[journal.line(call) for call in failed[-5:]])
+    expected = [call for call in found if call.get("answer") == "failed" and failure(call) in EXPECTED]
+    if expected or counted["unsupported"]:
+        say("note", f"{len(expected)} calls were refused as simctl refuses them or for want of something to do them with ("
+            + (", ".join(f"{name} ×{count}" for name, count in tally(failure(call) for call in expected).items()) or "none")
+            + "), and " + (", ".join(f"{name} ×{count}" for name, count in counted["unsupported"].items()) or "none")
+            + " asked a device that is served for something only a Simulator of its own can do.",
+            "An app that was not running, a URL nobody opens, a tool run inside the device. The caller was told so each time.",
+            "Nothing, unless an agent is stuck on one of them: then say which command it was.")
+    if counted["lightErrors"]:
+        say("look", f"{counted['lightErrors']} new devices were to be light and are whole Simulators.", "Making them light failed, and the device was left as Apple "
+            "makes it rather than half made. Each weighs 5 GB and more when booted.", "`attrapp simctl calls` has the reason in the call's line (lightError); "
+            "the runtime may be one no light device has run on.")
+    unanswered = [call for call in found if "answer" not in call and time.time() - call["at"] > 300]
+    if unanswered:
+        say("look", f"{len(unanswered)} calls have no answer in the journal.", "The stand-in was ended before it answered, or could not write its second line.",
+            "If it goes on, look at the calls' lines for what they have in common.", calls=[journal.line(call) for call in unanswered[-5:]])
+    if around and around["simctl"]["connected"]:
+        past, connected = around["simctl"]["around"], around["simctl"]["connected"]
+        # One that named no device asked for a list or the like; one that named a device did something to it.
+        for_devices = sum(count for name, count in around["simctl"]["aroundFor"].items() if name != "no device")
+        if for_devices * 2 > connected and for_devices >= 5:
+            say("look", f"{past} of {connected} simctl clients since {around['since']} went around the stand-in, {for_devices} of them for a device.",
+                "Most of what is done to devices on this Mac does not pass attrapp: a program that runs /usr/bin/xcrun by its path, or a shell whose "
+                "PATH has /usr/bin first. Devices made that way are whole Simulators.",
+                "The devices they were for are below. If they are your agents', put the stand-in first on their PATH.",
+                aroundFor=around["simctl"]["aroundFor"])
+        elif past:
+            say("note", f"{past} of {connected} simctl clients since {around['since']} went around the stand-in, {for_devices} of them for a device.",
+                "Some program runs the real xcrun by its path. One that names no device asks for a list; Xcode and xcodebuild do their own work that way.",
+                "Nothing, unless a device you expected to be light is not.", aroundFor=around["simctl"]["aroundFor"])
+    for hint in data["choices"]["hints"]:
+        say("note", hint, "A device that goes to the Simulator is a whole one unless it was made light.", "See the sentence itself: it says what to ask agents for instead.")
+    heavy = [device for device in data["booted"] if device.get("level") == "whole" and (device.get("megabytes") or 0) > 2000]
+    if heavy:
+        say("note", "Whole Simulators are running: " + ", ".join(f"{device['name']} {round(device['megabytes'] / 1000, 1)} GB" for device in heavy) + ".",
+            "A device made before attrapp was set up, made by a program that went around it, or made whole on purpose.",
+            "A shut-down device is made light with `attrapp light DEVICE empty`; `attrapp monitor` shows what each one weighs.")
+    if counted["handedOnSeconds"] and counted["handedOnSeconds"]["typical"] > 0.5:
+        say("note", f"A call that attrapp only hands on waits {counted['handedOnSeconds']['typical']} s for it, typically.",
+            "On a Mac that is busy the stand-in's Python takes that long to start.", "Nothing; it is here so that a slow simctl is not a mystery.")
+    order = {"broken": 0, "look": 1, "note": 2}
+    seen.sort(key=lambda each: order[each["weight"]])
+    return dict(verdict="broken" if "broken" in pressing else "look" if "look" in pressing else "well", hours=hours,
+                standIn=dict(installed=standing["installed"], firstOnPath=standing["firstOnPath"], thisCopy=standing["thisCopy"], days=standing["days"],
+                             override=status.get("override"),
+                             route=status.get("route"), light=status.get("light")),
+                calls=dict(total=counted["total"], answers=counted["answers"], ownFaults=counted["ownFaults"], refusedBySimctl=counted["refusedBySimctl"],
+                           handedOnSeconds=counted["handedOnSeconds"], madeLight=counted["madeLight"]),
+                runningNow=[dict(name=device["name"], level=device.get("level"), megabytes=device.get("megabytes"), processes=device.get("processes"))
+                            for device in data["booted"]],
+                findings=seen,
+                next="`attrapp health --report` prints what may be put to the project: show it to the Mac's owner first, and send it only on a yes.")
