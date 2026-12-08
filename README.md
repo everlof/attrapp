@@ -26,11 +26,11 @@ It is still a Simulator device with the iPhone's own UIKit, so agents go on usin
 apps in such devices without a word about it.
 
 <p align="center">
-  <img src="docs/img/screens.webp" width="880" alt="Five screenshots from attrapp devices">
+  <img src="docs/img/screens.webp" width="880" alt="Four screenshots from attrapp devices: the keyboard, a permission question, a banner and a camera">
 </p>
 <p align="center"><sub>
   Screenshots from attrapp devices: the iOS keyboard, a permission question, a banner from <code>simctl push</code>,<br>
-  Settings, and a QR code read through attrapp's camera.
+  and a QR code read through attrapp's camera.
 </sub></p>
 
 > [!NOTE]
