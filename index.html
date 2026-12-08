@@ -258,7 +258,8 @@ input[type="range"]::-moz-range-thumb { width: 22px; height: 22px; border-radius
 .cbar.est { background: color-mix(in srgb, var(--c) 26%, transparent); border: 1.5px dashed var(--c-line); box-shadow: none; }
 .cval { text-align: right; line-height: 1.2; font-variant-numeric: tabular-nums; }
 .cval b { display: inline-block; font-size: 21px; font-weight: 700; letter-spacing: -0.03em; white-space: nowrap; }
-.cval > span { display: block; margin-top: 3px; font-size: 12.5px; color: var(--muted); white-space: nowrap; }
+.cval > span { display: block; margin-top: 3px; font-size: 12.5px; color: var(--muted); }
+.cval > span i { display: block; font-style: normal; }
 .caxis .ticks { position: relative; height: 18px; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; border-top: 1px solid var(--line-2); }
 .caxis .ticks span { position: absolute; top: 6px; transform: translateX(-50%); white-space: nowrap; }
 .caxis .ticks span:first-child { transform: none; }
@@ -1034,7 +1035,9 @@ td .sw { margin-right: 9px; vertical-align: -1px; }
       row.ram.style.left = `${RAM / max * 100}%`;
       fill(row.value,
         h('b', null, number(row.def.v, byMemory ? mem(row.now.mb) : whole.format(row.now.n))),
-        h('span', { text: (byMemory ? processesText(row.now.n) : `processes · ${mem(row.now.mb)}`) + (row.measured ? '' : ' · estimate') }));
+        // the line under the value wraps, with "estimate" on a line of its own: on a phone the column is 6rem wide
+        h('span', null, byMemory ? processesText(row.now.n) : `processes · ${mem(row.now.mb).replace(' ', '\u00a0')}`,
+          row.measured ? null : h('i', { text: 'estimate' })));
     }
     [...calc.ticks.children].forEach((label, i) => { label.textContent = byMemory ? tick(i * max / 5) : whole.format(i * max / 5); });
     $('#ram-key').style.display = showRam ? '' : 'none';
