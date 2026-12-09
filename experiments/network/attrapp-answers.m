@@ -23,15 +23,22 @@
 // answered here is written to answered.ndjson beside the rules, one HAR entry a line, since CFNetwork records only
 // what it loads itself.
 //
-// Not here: web sockets and background sessions (neither loads through a protocol), WKWebView (it loads in another
-// process), and for an answered or played https request the TLS handshake, so the app's certificate check is not
-// asked for it.
+// A web socket's opening is a request too, in CFNetwork's own loader: a rule can fail it, or answer it in place of the
+// server, which the app sees as a server that would not open the socket. It is not slowed, and not answered here when
+// a recording is played: what follows it is not HTTP. attrapp-sockets.m writes the messages after it down, and
+// attrapp-replay.m plays a recorded socket's from a server in the app.
+//
+// Not here: background sessions (they load in nsurlsessiond, not through a protocol of the app's), a web socket of
+// Network.framework's loader, WKWebView (it loads in another process), and for an answered or played https request the
+// TLS handshake, so the app's certificate check is not asked for it.
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
+#include <dlfcn.h>
 #include <os/lock.h>
 #include <sys/stat.h>
 
 static NSString *const Own = @"attrapp.network.own";        // marks the library's own load of a request it only slows
+extern BOOL AttrappNetworkReplays(NSURL *url);              // attrapp-replay.m: a recorded web socket's server in the app
 static const NSUInteger KeptBody = 8 << 20;                 // how much of a request's body is read to match and write down
 
 static void Say(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
@@ -131,10 +138,22 @@ static BOOL Whole(NSDictionary *response) {
 
 // An HTTP archive that is played back: its entries by method and URL, in the order recorded, and how many of each
 // have been given. An entry whose body was cut is not played: the request goes on as if the archive did not hold it.
+// Its web sockets' messages are kept apart, by URL, for attrapp-replay.m.
 @interface AttrappArchive : NSObject
 @property (nonatomic) NSDictionary<NSString *, NSArray<NSDictionary *> *> *entries;
+@property (nonatomic) NSDictionary<NSString *, NSArray<NSArray *> *> *sockets;
 @property (nonatomic) NSMutableDictionary<NSString *, NSNumber *> *given;
 @end
+
+// A web socket's URL as the archive keeps it: CFNetwork names an opening http or https when the app made the task from a
+// URL, and ws or wss when it made it from a request (Opens, below).
+static NSString *SocketKey(NSString *url) {
+    NSURLComponents *components = [NSURLComponents componentsWithString:url];
+    NSString *scheme = @{@"http": @"ws", @"https": @"wss"}[components.scheme.lowercaseString];
+    if (!scheme) return url;
+    components.scheme = scheme;
+    return components.string ?: url;
+}
 
 @implementation AttrappArchive
 
@@ -154,13 +173,20 @@ static BOOL Whole(NSDictionary *response) {
         NSData *data = [NSData dataWithContentsOfFile:path];
         id parsed = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
         NSArray *listed = [parsed isKindOfClass:NSDictionary.class] && [parsed[@"log"] isKindOfClass:NSDictionary.class] ? parsed[@"log"][@"entries"] : nil;
-        NSMutableDictionary<NSString *, NSMutableArray *> *entries = [NSMutableDictionary dictionary];
-        NSUInteger count = 0;
+        NSMutableDictionary<NSString *, NSMutableArray *> *entries = [NSMutableDictionary dictionary], *sockets = [NSMutableDictionary dictionary];
+        NSUInteger count = 0, played = 0;
         for (NSDictionary *entry in [listed isKindOfClass:NSArray.class] ? listed : @[]) {
             if (![entry isKindOfClass:NSDictionary.class]) continue;
             NSDictionary *request = entry[@"request"], *response = entry[@"response"];
             if (![request isKindOfClass:NSDictionary.class] || ![response isKindOfClass:NSDictionary.class]) continue;
             NSString *method = Text(request[@"method"]), *url = Text(request[@"url"]);
+            NSArray *messages = entry[@"_webSocketMessages"];
+            if (url && [messages isKindOfClass:NSArray.class] && messages.count) {
+                if (!sockets[SocketKey(url)]) sockets[SocketKey(url)] = [NSMutableArray array];
+                [sockets[SocketKey(url)] addObject:messages];
+                played++;
+            }
+            if ([response[@"status"] isKindOfClass:NSNumber.class] && [response[@"status"] integerValue] == 101) continue;   // an upgrade is no answer
             if (!method || !url || ![response[@"status"] isKindOfClass:NSNumber.class] || [response[@"status"] integerValue] < 100) continue;
             if (!Whole(response)) continue;
             NSString *key = [NSString stringWithFormat:@"%@ %@", method.uppercaseString, url];
@@ -170,10 +196,12 @@ static BOOL Whole(NSDictionary *response) {
         }
         AttrappArchive *archive = [AttrappArchive new];
         archive.entries = entries;
+        archive.sockets = sockets;
         archive.given = [NSMutableDictionary dictionary];
         archives[path] = archive;
         stamps[path] = [NSData dataWithBytes:&now length:sizeof now];
-        Say(@"%lu answers to %lu requests in %@%@", (unsigned long)count, (unsigned long)entries.count, path, listed ? @"" : @", which could not be read");
+        Say(@"%lu answers to %lu requests and %lu web sockets in %@%@", (unsigned long)count, (unsigned long)entries.count, (unsigned long)played,
+            path, listed ? @"" : @", which could not be read");
         return archive;
     }
 }
@@ -201,10 +229,32 @@ static BOOL Whole(NSDictionary *response) {
     }
 }
 
+// The messages of the next web socket recorded to a URL: the sockets in the order recorded, the last again after that.
+- (NSArray *)nextSocket:(NSString *)url {
+    NSString *key = SocketKey(url);
+    NSArray<NSArray *> *all = self.sockets[key];
+    if (!all.count) return nil;
+    @synchronized (self) {
+        NSString *counted = [@"socket " stringByAppendingString:key];
+        NSUInteger index = MIN(self.given[counted].unsignedIntegerValue, all.count - 1);
+        self.given[counted] = @(index + 1);
+        return all[index];
+    }
+}
+
 @end
 
 static NSString *KeyOf(NSURLRequest *request) {
     return [NSString stringWithFormat:@"%@ %@", (request.HTTPMethod ?: @"GET").uppercaseString, request.URL.absoluteString];
+}
+
+// Whether a request opens a web socket. CFNetwork's own loader asks the protocols for that one too: as an http request
+// with `Upgrade: websocket` for a task made from a URL, and with the web socket's own ws or wss URL for one made from a
+// request, as an app's often is (measured, netprobe-8, web-sockets-2 and a tool of each kind). Network.framework's
+// loader asks none.
+static BOOL Opens(NSURLRequest *request) {
+    NSString *scheme = request.URL.scheme.lowercaseString, *upgrade = [request valueForHTTPHeaderField:@"Upgrade"];
+    return [scheme isEqual:@"ws"] || [scheme isEqual:@"wss"] || (upgrade && [upgrade caseInsensitiveCompare:@"websocket"] == NSOrderedSame);
 }
 
 // The first rule that is for a request, or none.
@@ -216,9 +266,11 @@ static NSDictionary *RuleFor(NSURLRequest *request) {
         if (only && ![only isEqual:app]) continue;
         if (verb && [verb caseInsensitiveCompare:method] != NSOrderedSame) continue;
         if (!Fits(Text(rule[@"url"]), url)) continue;
-        // An archive answers what it holds, and with `others` set to offline it is the whole network.
+        // An archive answers what it holds, and with `others` set to offline it is the whole network. A web socket's
+        // opening is not answered from one, since the library cannot play what came after it: it goes out, or with
+        // `others` set to offline fails as the rest does.
         if ([rule[@"kind"] isEqual:@"play"] && ![rule[@"others"] isEqual:@"offline"] &&
-            ![[AttrappArchive at:Text(rule[@"archive"])] has:KeyOf(request)]) continue;
+            (Opens(request) || ![[AttrappArchive at:Text(rule[@"archive"])] has:KeyOf(request)])) continue;
         return rule;
     }
     return nil;
@@ -262,16 +314,24 @@ static NSDictionary *Content(NSData *body, NSString *type) {
     return content;
 }
 
-static void WriteDown(NSDictionary *entry) {
-    NSData *line = [NSJSONSerialization dataWithJSONObject:entry options:0 error:NULL];
-    NSString *path = [Folder() stringByAppendingPathComponent:@"answered.ndjson"];
+// One line of JSON at the end of a file beside the rules; also what attrapp-sockets.m writes with. The folder is made
+// when it is not there yet: `on` alone makes none.
+void AttrappNetworkWriteLine(NSString *name, NSDictionary *object) {
+    NSData *line = [NSJSONSerialization dataWithJSONObject:object options:0 error:NULL];
+    NSString *path = [Folder() stringByAppendingPathComponent:name];
     if (!line || !path) return;
     NSMutableData *whole = [line mutableCopy];
     [whole appendBytes:"\n" length:1];
     int file = open(path.fileSystemRepresentation, O_WRONLY | O_APPEND | O_CREAT, 0644);
+    if (file < 0 && errno == ENOENT && [NSFileManager.defaultManager createDirectoryAtPath:Folder() withIntermediateDirectories:YES attributes:nil error:NULL])
+        file = open(path.fileSystemRepresentation, O_WRONLY | O_APPEND | O_CREAT, 0644);
     if (file < 0) return;
     (void)write(file, whole.bytes, whole.length);           // one write, so that two processes' lines do not mix
     close(file);
+}
+
+static void WriteDown(NSDictionary *entry) {
+    AttrappNetworkWriteLine(@"answered.ndjson", entry);
 }
 
 @class AttrappAnswers;
@@ -284,6 +344,68 @@ static void WriteDown(NSDictionary *entry) {
 static NSString *NameOf(NSURLSessionTask *task) {
     NSUUID *name = [task respondsToSelector:@selector(_uniqueIdentifier)] ? [task _uniqueIdentifier] : nil;
     return [name isKindOfClass:NSUUID.class] ? name.UUIDString : nil;
+}
+
+// The Mac's own clock now, in seconds since 1970. An app whose clock attrapp-clock.m moves sees another, and stamps
+// what it writes down with that, CFNetwork's archive and this library's entries alike; the library writes the Mac's
+// beside it (`_macTime`), so that what began after a moment can be told whatever the app's clock says. Without the
+// clock's library the app's clock is the Mac's.
+NSTimeInterval AttrappNetworkMacTime(void) {
+    static int64_t (*mac)(void);
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ mac = (int64_t (*)(void))dlsym(RTLD_DEFAULT, "AttrappClockMacNow"); });
+    return mac ? mac() / 1e9 : NSDate.date.timeIntervalSince1970;
+}
+
+// A time as CFNetwork's archive writes one, in the Mac's zone.
+static NSString *DateOf(NSDate *date) {
+    static NSISO8601DateFormatter *dates;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dates = [NSISO8601DateFormatter new];
+        dates.formatOptions = NSISO8601DateFormatWithInternetDateTime | NSISO8601DateFormatWithFractionalSeconds;
+        dates.timeZone = NSTimeZone.localTimeZone;
+    });
+    return [dates stringFromDate:date];
+}
+
+// For attrapp-replay.m: the recorded messages of the web socket that a request opens, when the first rule for it plays
+// an archive that holds that socket, and the rule. A rule of another kind first, or a recording played as the whole
+// network that does not hold it, plays nothing; one that does not hold it otherwise lets the next rule have it.
+NSArray *AttrappNetworkRecordedSocket(NSURLRequest *request, NSDictionary **played) {
+    NSString *url = request.URL.absoluteString, *method = request.HTTPMethod ?: @"GET", *app = NSBundle.mainBundle.bundleIdentifier;
+    if (!url) return nil;
+    for (NSDictionary *rule in Rules()) {
+        NSString *only = Text(rule[@"app"]), *verb = Text(rule[@"method"]);
+        if (only && ![only isEqual:app]) continue;
+        if (verb && [verb caseInsensitiveCompare:method] != NSOrderedSame) continue;
+        if (!Fits(Text(rule[@"url"]), url)) continue;
+        if (![rule[@"kind"] isEqual:@"play"]) return nil;
+        NSArray *messages = [[AttrappArchive at:Text(rule[@"archive"])] nextSocket:url];
+        if (messages) {
+            if (played) *played = rule;
+            return messages;
+        }
+        if ([rule[@"others"] isEqual:@"offline"]) return nil;
+    }
+    return nil;
+}
+
+// For attrapp-replay.m: the entry of a web socket's opening that a recording played, written down as the library's
+// other answers are, under the task's name, so that `har` shows it in place of CFNetwork's entry of the replay's.
+void AttrappNetworkWritePlayedSocket(NSURLRequest *request, NSDictionary *rule, NSURLSessionTask *task) {
+    NSMutableDictionary *how = [NSMutableDictionary dictionaryWithObject:@"played by a server in the app" forKey:@"socket"];
+    for (NSString *key in @[@"id", @"kind", @"archive", @"others"])
+        if (rule[key]) how[key] = rule[key];
+    NSMutableDictionary *entry = [@{@"startedDateTime": DateOf([NSDate date]), @"time": @0,
+                                    @"request": @{@"method": request.HTTPMethod ?: @"GET", @"url": request.URL.absoluteString ?: @"",
+                                                  @"headers": Headers(request.allHTTPHeaderFields), @"bodySize": @0},
+                                    @"response": @{@"status": @101, @"headers": @[], @"bodySize": @0}, @"cache": @{}, @"_fetchType": @"attrapp",
+                                    @"_macTime": @(AttrappNetworkMacTime()),
+                                    @"_attrapp": how, @"_process": @{@"name": NSProcessInfo.processInfo.processName, @"pid": @(getpid())},
+                                    @"_bundle": NSBundle.mainBundle.bundleIdentifier ?: @""} mutableCopy];
+    if (NameOf(task)) entry[@"_taskUUID"] = NameOf(task);
+    WriteDown(entry);
 }
 
 // What the app's own session answers to a challenge of the real load, handed back to that load.
@@ -329,6 +451,7 @@ static NSString *NameOf(NSURLSessionTask *task) {
 @property (nonatomic) NSArray<NSRunLoopMode> *modes;
 @property (nonatomic) NSDictionary *rule;
 @property (nonatomic) NSDate *began;
+@property (nonatomic) NSTimeInterval macBegan;              // the same by the Mac's clock (AttrappNetworkMacTime)
 @property (nonatomic) NSData *sent;
 @property (nonatomic) NSURLSessionDataTask *real;           // slow: the request as it goes out
 @property (nonatomic) NSHTTPURLResponse *response;
@@ -455,11 +578,19 @@ static NSString *NameOf(NSURLSessionTask *task) {
 @implementation AttrappAnswers
 
 + (BOOL)canInitWithRequest:(NSURLRequest *)request {
-    if ([NSURLProtocol propertyForKey:Own inRequest:request]) return NO;
+    if ([NSURLProtocol propertyForKey:Own inRequest:request] || AttrappNetworkReplays(request.URL)) return NO;
     NSString *scheme = request.URL.scheme.lowercaseString;
-    if (![scheme isEqual:@"http"] && ![scheme isEqual:@"https"]) return NO;
+    BOOL opens = Opens(request);
+    if (opens) {                                            // that it comes here, and as what, is said once
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{ Say(@"a web socket's opening request comes to the library, as %@", request.URL.absoluteString); });
+    }
+    if (!opens && ![scheme isEqual:@"http"] && ![scheme isEqual:@"https"]) return NO;
     NSDictionary *rule = RuleFor(request);
-    return rule && ![rule[@"kind"] isEqual:@"pass"];
+    if (!rule || [rule[@"kind"] isEqual:@"pass"]) return NO;
+    // A rule can fail a web socket's opening or answer it in place of the server, but not slow it: what follows its
+    // answer is not HTTP. It goes out as it is.
+    return !(opens && [rule[@"kind"] isEqual:@"slow"]);
 }
 
 + (NSURLRequest *)canonicalRequestForRequest:(NSURLRequest *)request {
@@ -500,13 +631,6 @@ static NSString *NameOf(NSURLSessionTask *task) {
 }
 
 - (NSMutableDictionary *)entry {
-    static NSISO8601DateFormatter *dates;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        dates = [NSISO8601DateFormatter new];
-        dates.formatOptions = NSISO8601DateFormatWithInternetDateTime | NSISO8601DateFormatWithFractionalSeconds;
-        dates.timeZone = NSTimeZone.localTimeZone;
-    });
     NSURLRequest *request = self.request;
     NSMutableDictionary *asked = [@{@"method": request.HTTPMethod ?: @"GET", @"url": request.URL.absoluteString ?: @"",
                                     @"headers": Headers(request.allHTTPHeaderFields), @"bodySize": @(self.sent.length)} mutableCopy];
@@ -517,8 +641,8 @@ static NSString *NameOf(NSURLSessionTask *task) {
     // CFNetwork writes an entry of its own for a task that a protocol answers, with no server in it and the cache's
     // copy of an answer if it has one. The task's name tells which that is, and which the real load of a slowed one.
     if (NameOf(self.real)) how[@"real"] = NameOf(self.real);
-    NSMutableDictionary *entry = [@{@"startedDateTime": [dates stringFromDate:self.began], @"time": @((NSInteger)(-self.began.timeIntervalSinceNow * 1000)),
-                                    @"request": asked, @"cache": @{}, @"_fetchType": @"attrapp", @"_attrapp": how,
+    NSMutableDictionary *entry = [@{@"startedDateTime": DateOf(self.began), @"time": @((NSInteger)(-self.began.timeIntervalSinceNow * 1000)),
+                                    @"request": asked, @"cache": @{}, @"_fetchType": @"attrapp", @"_attrapp": how, @"_macTime": @(self.macBegan),
                                     @"_process": @{@"name": NSProcessInfo.processInfo.processName, @"pid": @(getpid())},
                                     @"_bundle": NSBundle.mainBundle.bundleIdentifier ?: @""} mutableCopy];
     if (NameOf(self.task)) entry[@"_taskUUID"] = NameOf(self.task);
@@ -559,6 +683,7 @@ static NSString *NameOf(NSURLSessionTask *task) {
     NSRunLoopMode mode = NSRunLoop.currentRunLoop.currentMode;
     self.modes = mode && ![mode isEqual:NSDefaultRunLoopMode] ? @[NSDefaultRunLoopMode, mode] : @[NSDefaultRunLoopMode];
     self.began = [NSDate date];
+    self.macBegan = AttrappNetworkMacTime();
     // The rules may have changed since the session asked whether this request is the library's. Then it goes out.
     self.rule = RuleFor(self.request) ?: @{@"kind": @"slow"};
     NSString *kind = self.rule[@"kind"];
@@ -596,7 +721,7 @@ static NSString *NameOf(NSURLSessionTask *task) {
     NSMutableDictionary<NSString *, NSString *> *fields = [NSMutableDictionary dictionary];
     NSData *body = nil;
     if ([self.rule[@"kind"] isEqual:@"play"]) {
-        NSDictionary *entry = [[AttrappArchive at:Text(self.rule[@"archive"])] next:KeyOf(self.request) body:self.sent];
+        NSDictionary *entry = Opens(self.request) ? nil : [[AttrappArchive at:Text(self.rule[@"archive"])] next:KeyOf(self.request) body:self.sent];
         NSDictionary *recorded = entry[@"response"];
         if (![recorded isKindOfClass:NSDictionary.class]) {     // not in the archive, or the archive is gone
             NSError *error = Failure([self.rule[@"others"] isEqual:@"offline"] ? @"offline" : @"lost", self.request.URL);

@@ -3,9 +3,11 @@ Mac, holds counts and listed words and nothing the journal or the Mac said in it
 real journal, asks the Mac anything or runs a program."""
 import json
 import pathlib
+import plistlib
 import tempfile
 import time
 import unittest
+import zipfile
 from unittest import mock
 
 import health
@@ -28,14 +30,14 @@ def call(*words, answer="simulator", **more):
     return made
 
 
-def gathered(found, around=None, installed=True, first=True, booted=(), here=True):
+def gathered(found, around=None, installed=True, first=True, booted=(), here=True, runtimes=("iOS 27.2",)):
     status = dict(standIn="/Users/somebody/.local/bin/xcrun" if installed else None, xcrunOnPath="/usr/bin/xcrun", override=False, route="preview",
                   light="empty", journal=dict(on=True))
     return dict(hours=24.0, calls=found, around=around, choices=journal.choices(found), booted=list(booted),
                 standIn=dict(installed=installed, firstOnPath=installed and first, thisCopy=installed and here, journal=True, days=3.5, since=None,
                              status=status),
-                machine=dict(attrapp=dict(commit="3185c90", changed=False),
-                             mac=dict(macOS="26.7.2", model="MacBookPro18,2", memoryGB=64, cores=10, xcode="27.2 of /Users/somebody", runtimes=["iOS 27.2"])))
+                machine=dict(attrapp=dict(commit="3185c90", date="2026-12-09", changed=False),
+                             mac=dict(macOS="26.7.2", model="MacBookPro18,2", memoryGB=64, cores=10, xcode="27.2 of /Users/somebody", runtimes=list(runtimes))))
 
 
 class ReportTests(unittest.TestCase):
@@ -84,6 +86,7 @@ class ReportTests(unittest.TestCase):
         self.assertEqual([(device["level"], device["megabytes"], device["model"], device["runtime"]) for device in made["runningNow"]],
                          [("empty", 512, "iPhone 18 Pro", "iOS 27.2"), ("other", 6100, "other", "other")])
         self.assertEqual(made["installation"], "00112233aabbccdd")
+        self.assertEqual(made["attrapp"], dict(commit="3185c90", date="2026-12-09", changed=False))
 
     def test_a_key_that_is_not_one_of_the_lists_words_is_refused(self):
         with self.assertRaises(ValueError):
@@ -139,6 +142,7 @@ class FindingsTests(unittest.TestCase):
         found = health.findings(data=gathered([call("list"), call("create", "A", "iPhone 18 Pro", answer="light", light="empty")]))
         self.assertEqual((found["verdict"], found["findings"]), ("well", []))
         self.assertEqual(found["calls"]["total"], 2)
+        self.assertEqual((found["attrapp"]["commit"], found["attrapp"]["date"], found["mac"]["xcode"]), ("3185c90", "2026-12-09", "27.2 of /Users/somebody"))
 
     def test_no_stand_in_on_path_is_broken(self):
         self.assertEqual(health.findings(data=gathered([], installed=False))["verdict"], "broken")
@@ -148,6 +152,34 @@ class FindingsTests(unittest.TestCase):
         moved = health.findings(data=gathered([call("list")], here=False))
         self.assertEqual(moved["verdict"], "broken")
         self.assertIn("runs another copy of attrapp", moved["findings"][0]["seen"])
+
+    def test_the_line_that_puts_the_stand_in_first_is_given_for_the_users_shell(self):
+        # A line in ~/.zshenv alone is undone in Terminal, whose login shells run macOS's path_helper after it.
+        with mock.patch.dict(health.os.environ, {"SHELL": "/bin/zsh"}):
+            do = health.findings(data=gathered([], first=False))["findings"][0]["do"]
+        self.assertIn('`export PATH="/Users/somebody/.local/bin:$PATH"`', do)
+        self.assertIn("~/.zshenv", do)
+        self.assertIn("~/.zprofile", do)
+        self.assertIn("path_helper", do)
+        with mock.patch.dict(health.os.environ, {"SHELL": "/bin/bash"}):
+            self.assertIn("~/.bash_profile", health.findings(data=gathered([], first=False))["findings"][0]["do"])
+        self.assertEqual(health.shown(pathlib.Path.home() / ".local/bin"), "$HOME/.local/bin")
+
+    def test_a_mac_without_the_runtime_light_devices_run_on_is_worth_a_look(self):
+        # Every new device stays whole there, and before the first call nothing else would say so.
+        data = gathered([], runtimes=["iOS 26.1"])
+        data["machine"]["mac"]["xcode"] = "26.1.1"
+        found = health.findings(data=data)
+        self.assertEqual(found["verdict"], "look")
+        self.assertIn("are iOS 26.1, with Xcode 26.1.1; none is iOS 27.2", found["findings"][0]["seen"])
+        self.assertEqual(health.findings(data=gathered([], runtimes=[]))["verdict"], "well")       # none was found: nothing is said
+        self.assertEqual(health.runtime_name("com.apple.CoreSimulator.SimRuntime.iOS-27-2"), "iOS 27.2")
+
+    def test_the_devices_that_run_are_the_monitors_without_its_loose_helpers(self):
+        device, helper = dict(name="A phone", level="empty", megabytes=480.0, processes=30), dict(pid=1, name="MTLCompilerService", megabytes=12.0)
+        with mock.patch("shared_device.lab", return_value="the lab"), mock.patch("monitor.weigh", return_value=([device], [helper])) as weigh:
+            self.assertEqual(health.booted(), [device])
+        weigh.assert_called_once_with("the lab")
 
     def test_a_crash_is_worth_a_look_and_says_which_call(self):
         found = health.findings(data=gathered([call("list"), call("boot", "booted", answer="crashed", said="KeyError('device')")]))
@@ -179,6 +211,79 @@ class FindingsTests(unittest.TestCase):
         self.assertEqual(found["verdict"], "well")
         self.assertIn("A phone 6.1 GB", found["findings"][0]["seen"])
         self.assertEqual(len(found["runningNow"]), 2)
+
+
+class BundleTests(unittest.TestCase):
+    NOW = dict(commit="3185c90", date="2026-12-09", subject="Bring attrapp up to the lab's state of 2026-12-09",
+               origin="https://github.com/everlof/attrapp.git", updated=[], changed=[])
+
+    def bundle(self, mac, found, **given):
+        """A bundle of `found` and of a Mac whose CoreSimulator log and devices are in the folder `mac`."""
+        mac.mkdir(parents=True, exist_ok=True)
+        log = mac / "CoreSimulator.log"
+        log.write_text(time.strftime("%b %d %H:%M:%S", time.localtime(time.time() - 3 * 86400)) + " mac CoreSimulatorService[1] <Debug>: before the hours\n"
+                       + time.strftime("%b %d %H:%M:%S", time.localtime(time.time() - 600)) + " mac CoreSimulatorService[1] <Debug>: within them\n")
+        device = mac / "Devices" / "0A1B2C3D-0000-4000-8000-00000000BEEF"
+        device.mkdir(parents=True)
+        (device / "device.plist").write_bytes(plistlib.dumps(dict(name="Somebody's iPhone", deviceType="com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro",
+                                                                  runtime="com.apple.CoreSimulator.SimRuntime.iOS-27-2", state=1)))
+        with mock.patch.object(health, "gathered", return_value=gathered(found)), mock.patch.object(health, "version", return_value=self.NOW), \
+                mock.patch.object(health, "installation", return_value="00112233aabbccdd"), \
+                mock.patch.object(health.settings, "value", return_value=dict(light="empty", route="shared")) as self.value, \
+                mock.patch.object(journal, "CORE_SIMULATOR", log), mock.patch.object(journal, "SIMULATORS", mac / "Devices"), \
+                mock.patch("light_device.state", return_value=dict(level="empty")), mock.patch.object(health, "monitor_page") as self.page:
+            return health.bundle(hours=24, **given)
+
+    def test_a_bundle_holds_everything_behind_the_findings_and_says_which_attrapp(self):
+        found = [call("create", "Somebody's iPhone", "iPhone 18 Pro", answer="light", light="empty"),
+                 call("boot", "booted", answer="crashed", said="KeyError('device')")]
+        with tempfile.TemporaryDirectory() as folder:
+            made = self.bundle(pathlib.Path(folder), found, folder=folder)
+            self.assertEqual(pathlib.Path(made["file"]).parent, pathlib.Path(folder))
+            with zipfile.ZipFile(made["file"]) as archive:
+                inside = {pathlib.PurePath(name).name: archive.read(name).decode() for name in archive.namelist()}
+        self.assertEqual(sorted(inside), sorted(name for name, _ in health.FILES if name != "monitor.html"))       # nothing runs
+        self.page.assert_not_called()
+        self.assertEqual((made["verdict"], made["attrapp"]), ("look", dict(commit="3185c90", date="2026-12-09", changed=False)))
+        self.assertIn("3185c90 of 2026-12-09, from https://github.com/everlof/attrapp.git", inside["summary.txt"])
+        self.assertIn("crashed on 1 of 2 calls: KeyError", inside["summary.txt"])
+        self.assertIn("Installation  00112233aabbccdd", inside["summary.txt"])
+        # The calls as the journal has them, the folder they came from too: this is for a person, not for an issue.
+        self.assertEqual(len(inside["calls.jsonl"].splitlines()), 2)
+        self.assertIn("/Users/somebody/secret-project", inside["calls.jsonl"])
+        self.assertNotIn("/Users/somebody", inside["report.json"])
+        self.assertIn("within them", inside["coresimulator.log"])
+        self.assertNotIn("before the hours", inside["coresimulator.log"])
+        devices = json.loads(inside["devices.json"])
+        self.assertEqual([(each["name"], each["model"], each["runtime"], each["state"], each["attrapp"]) for each in devices],
+                         [("Somebody's iPhone", "iPhone-18-Pro", "iOS 27.2", "shut down", dict(level="empty"))])
+        self.assertEqual(json.loads(inside["attrapp.json"])["version"]["commit"], "3185c90")
+        # Of the settings only attrapp's own simctl ones are read: whatever else a Mac keeps in them stays out.
+        self.assertEqual({each.args for each in self.value.call_args_list}, {("simctl",)})
+
+    def test_a_bundle_goes_onto_the_desktop_and_else_where_it_was_asked_for(self):
+        with tempfile.TemporaryDirectory() as folder:
+            folder = pathlib.Path(folder)
+            (folder / "Desktop").mkdir()
+            (folder / "here").mkdir()
+            with mock.patch.object(health.pathlib.Path, "home", return_value=folder), mock.patch.object(health.pathlib.Path, "cwd", return_value=folder / "here"):
+                first = self.bundle(folder / "one", [])
+                (folder / "Desktop").chmod(0o500)                                    # a Desktop this shell may not write
+                try:
+                    second = self.bundle(folder / "two", [])
+                finally:
+                    (folder / "Desktop").chmod(0o700)
+            self.assertEqual(pathlib.Path(first["file"]).parent, folder / "Desktop")
+            self.assertEqual(pathlib.Path(second["file"]).parent, folder / "here")
+
+    def test_this_copys_version_keeps_a_token_out_of_where_it_came_from(self):
+        said = {("rev-parse", "--short", "HEAD"): "3185c90", ("log", "-1", "--format=%cs"): "2026-12-09",
+                ("remote", "get-url", "origin"): "https://x-access-token:hunter2@github.com/everlof/attrapp.git",
+                ("status", "--porcelain", "--untracked-files=no"): "M scripts/health.py"}
+        with mock.patch.object(health, "git", side_effect=lambda *arguments: said.get(arguments, "")):
+            now = health.version()
+        self.assertEqual(now["origin"], "https://github.com/everlof/attrapp.git")
+        self.assertEqual((now["commit"], now["date"], now["subject"], now["changed"]), ("3185c90", "2026-12-09", None, ["M scripts/health.py"]))
 
 
 if __name__ == "__main__":

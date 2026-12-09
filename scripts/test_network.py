@@ -10,6 +10,7 @@ import plistlib
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -102,12 +103,48 @@ class Device(unittest.TestCase):
                          [(".1/a", "rule", 503), ("slow", "server", 200)])
         self.assertEqual(entries[1]["_attrapp"], dict(id=2, kind="slow", real="INNER", time=2500))
 
+    def test_a_web_sockets_messages_go_into_the_entry_of_its_upgrade(self):
+        now = time.time()
+        at = lambda seconds: datetime.datetime.fromtimestamp(now - seconds).astimezone().isoformat(timespec="milliseconds")
+
+        def upgrade(url, task, seconds):
+            event = entry(url, process="Web")
+            event["eventMessage"] = json.dumps(dict(json.loads(event["eventMessage"]), response=dict(status=101), _taskUUID=task, startedDateTime=at(seconds)))
+            return event
+
+        def line(seconds, kind, data, **more):
+            return dict(time=now - seconds, type=kind, opcode=1, data=data, pid=7, process="Web", _bundle="dev.example.fetch", **more)
+
+        # A task of CFNetwork's loader is named as the archive names it. One of Network.framework's says what it is of
+        # itself, and CFNetwork records no upgrade of it, so its messages get an entry of their own, as do those of a
+        # socket whose upgrade is not in the archive.
+        self.log = [upgrade("ws://127.0.0.1/echo", "NAMED", 30), upgrade("ws://127.0.0.1/nw", "OTHER", 20)]
+        written = [line(29, "receive", "hi", task="NAMED", url="ws://127.0.0.1/echo"), line(29.5, "send", "hi", task="NAMED", url="ws://127.0.0.1/echo"),
+                   line(19, "send", "first", object="Task <S>.<1>", url="ws://127.0.0.1/nw"), line(18, "receive", "first", object="Task <S>.<1>", url="ws://127.0.0.1/nw"),
+                   line(5, "send", "alone", task="GONE", url="ws://127.0.0.1/old"), line(4000, "send", "too old", task="OLD", url="ws://127.0.0.1/old")]
+        with tempfile.TemporaryDirectory() as home, mock.patch.object(network_device, "folder", return_value=pathlib.Path(home)):
+            (pathlib.Path(home) / "sockets.ndjson").write_text("".join(json.dumps(each) + "\n" for each in written) + "not a line\n")
+            har, _ = network_device.archive("UDID", last="10m")
+        entries = har["log"]["entries"]
+        self.assertEqual([(each.get("_taskUUID"), each["request"]["url"], [message["data"] for message in each.get("_webSocketMessages", [])]) for each in entries],
+                         [("NAMED", "ws://127.0.0.1/echo", ["hi", "hi"]), ("OTHER", "ws://127.0.0.1/nw", []), (None, "ws://127.0.0.1/nw", ["first", "first"]),
+                          ("GONE", "ws://127.0.0.1/old", ["alone"])])
+        self.assertEqual([message["type"] for message in entries[0]["_webSocketMessages"]], ["send", "receive"])     # in the order sent
+        self.assertEqual(set(entries[0]["_webSocketMessages"][0]), {"time", "type", "opcode", "data"})
+        own, alone = entries[2], entries[3]
+        self.assertEqual((own["_attrapp"]["kind"], own["_served"], own["_process"]), ("messages", "server", dict(name="Web", pid=7)))
+        self.assertIn("Network.framework", own["_attrapp"]["why"])
+        self.assertEqual((alone["_attrapp"]["kind"], alone["_served"]), ("messages", "nobody"))     # nothing came back on it
+        self.assertEqual(network_device.summary(har)[0]["messages"], 2)
+
     def test_who_answered(self):
         self.assertEqual(network_device.served(dict(_fetchType="attrapp")), "rule")
         self.assertEqual(network_device.served(dict(_fetchType="Network Load", serverIPAddress="17.0.0.1")), "server")
         self.assertEqual(network_device.served(dict(_fetchType="Local Cache", serverIPAddress="")), "cache")
         # A load that reached no server; CFNetwork still shows the cache's copy of an answer in it.
         self.assertEqual(network_device.served(dict(_fetchType="Network Load", serverIPAddress="", response=dict(status=200))), "nobody")
+        # A web socket whose upgrade is not in the archive: a server was there if anything came from it.
+        self.assertEqual(network_device.served(dict(_attrapp=dict(kind="messages"), _webSocketMessages=[dict(type="send"), dict(type="receive")])), "server")
 
 
 class Kind(unittest.TestCase):
@@ -246,6 +283,34 @@ class Rules(unittest.TestCase):
         with self.assertRaises(ValueError):
             network_device.play(self.home, self.given / "not.har")
 
+    def test_a_recorded_web_socket_is_played_from_its_messages_and_its_upgrade_is_no_answer(self):
+        answered = dict(request=dict(method="GET", url="https://api.example.com/items"), response=dict(status=200, content=dict(text="[]")))
+        said = [dict(type="send", opcode=1, data="hi", time=1.0), dict(type="receive", opcode=1, data="hello", time=1.1)]
+        socket = dict(request=dict(method="GET", url="wss://api.example.com/live"), response=dict(status=101), _webSocketMessages=said)
+        upgrade = dict(request=dict(method="GET", url="wss://api.example.com/quiet"), response=dict(status=101))
+        both = network_device.play(self.home, self.archive([answered, socket, upgrade]))
+        self.assertEqual((both["answers"], both["requests"], both["webSockets"]), (1, 1, 1))
+        alone = network_device.play(self.home, self.archive([socket]), only=True)
+        self.assertEqual((alone["answers"], alone["webSockets"], alone["others"]), (0, 1, "offline"))
+        with self.assertRaises(ValueError):
+            network_device.play(self.home, self.archive([upgrade]))
+
+    def test_an_app_whose_clock_is_moved_is_told_apart_by_the_macs_time(self):
+        # An app whose clock was set back an hour (TODO T51) stamps what it writes down with that; the Mac's time
+        # beside it says when it was.
+        now = time.time()
+        back = datetime.datetime.fromtimestamp(now - 3600).astimezone().isoformat()
+        entry = dict(startedDateTime=back, _macTime=now - 5, request=dict(method="GET", url="http://h/a"), _bundle="b")
+        self.home.mkdir(parents=True)
+        (self.home / "answered.ndjson").write_text(json.dumps(entry) + "\n" + json.dumps(dict(entry, _macTime=now - 3600)) + "\n")
+        self.assertEqual([round(network_device.started(each)) for each in network_device.answered(self.home, "1m")], [round(now - 5)])
+        self.assertEqual(round(network_device.started(dict(entry, _macTime=None))), round(now - 3600))
+        line = dict(task="T", time=now - 3600, macTime=now - 4, type="send", opcode=1, data="hi", url="ws://h/s", pid=1, process="p", _bundle="b")
+        (self.home / "sockets.ndjson").write_text(json.dumps(line) + "\n")
+        found = network_device.messages(self.home, "1m")
+        self.assertEqual((list(found), found["T"]["macTime"]), (["T"], now - 4))
+        self.assertEqual(found["T"]["messages"], [dict(time=now - 3600, type="send", opcode=1, data="hi")])
+
     def test_clear_takes_rules_away_with_their_copies(self):
         network_device.answer(self.home, "*/a", body="a")
         played = network_device.play(self.home, self.archive([dict(request=dict(method="GET", url="http://h/a"), response=dict(status=200))]))
@@ -262,10 +327,13 @@ class Rules(unittest.TestCase):
 
     def test_the_command(self):
         library = dict(path="/somewhere/attrapp-network.dylib", inApps="those opened from now on in this device")
-        with mock.patch.object(network_device, "folder", return_value=self.home), mock.patch.object(network_device, "in_apps", return_value=library):
+        with mock.patch.object(network_device, "folder", return_value=self.home), mock.patch.object(network_device, "in_apps", return_value=library), \
+                mock.patch.object(network_device, "web_host", return_value=dict(on=True, host=42)) as web_host:
             done = network_device.command("UDID", "bad", ["slow", "*/items"], rate=500.0, app="dev.example.shop")
             self.assertEqual(done["rule"], dict(id=1, kind="slow", url="*/items", rate=500.0, app="dev.example.shop"))
             self.assertEqual(done["library"], library)
+            self.assertEqual(done["webViews"], dict(on=True, host=42))
+            web_host.assert_called_with("UDID", True, 1.0)
             self.assertEqual(network_device.command("UDID", "pass", ["*/health"])["rules"][0], dict(id=2, kind="pass", url="*/health"))
             with mock.patch.object(network_device, "kind", return_value=dict(kind=["none"])):
                 self.assertEqual([each["id"] for each in network_device.command("UDID", "rules")["rules"]], [2, 1])
@@ -273,6 +341,32 @@ class Rules(unittest.TestCase):
             for action, what in (("answer", []), ("bad", []), ("play", ["a", "b"]), ("clear", ["all"]), ("rules", ["x"]), ("on", ["x"])):
                 with self.assertRaises(ValueError):
                     network_device.command("UDID", action, what)
+
+    def test_the_web_views_host(self):
+        import signal
+        import webinspector_device
+        started = []
+
+        class Started:
+            pid = 4242
+
+        with mock.patch.object(network_device, "folder", return_value=self.home), \
+                mock.patch.object(network_device.xctest, "SIMULATORS", self.given / "Devices"), \
+                mock.patch.object(webinspector_device, "newest", return_value=pathlib.Path("/somewhere/attrapp-inspectable.dylib")), \
+                mock.patch.object(network_device.xctest, "insert", return_value=True), \
+                mock.patch.object(network_device.subprocess, "Popen", side_effect=lambda command, **options: started.append(command) or Started()):
+            done = network_device.web_host("UDID", True, 2.0)
+            self.assertEqual((done["host"], done["inApps"]), (4242, "those opened from now on"))
+            self.assertEqual(started[0][2:5], ["host", "UDID", "--megabytes=2.0"])
+            # A host that runs is not started again, and `off` ends it.
+            (self.home / "web" / "host.json").write_text(json.dumps(dict(pid=4242)))
+            with mock.patch.object(network_device.os, "kill") as kill:
+                self.assertEqual(network_device.web_host("UDID", True)["host"], 4242)
+                self.assertEqual(len(started), 1)
+                (self.home / "web" / "hold").write_text("2\n")
+                self.assertEqual(network_device.web_host("UDID", False), dict(on=False, ended=4242))
+            kill.assert_any_call(4242, signal.SIGINT)
+            self.assertFalse((self.home / "web" / "hold").exists())
 
 
 if __name__ == "__main__":

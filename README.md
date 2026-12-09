@@ -134,13 +134,13 @@ does not have them yet.
 
 ## Quick start
 
-You need an Apple silicon Mac, Xcode with an iOS Simulator runtime (27.2 is the one that has run),
-and Python 3.11 or later.
+You need an Apple silicon Mac, Xcode 27.2 with its iOS 27.2 Simulator runtime, and Python 3.11 or later.
+Light devices have run on no other runtime yet: on another, every device stays a whole Simulator.
 
 ```sh
 git clone https://github.com/everlof/attrapp.git && cd attrapp
 mkdir -p ~/.local/bin && ln -s "$PWD/bin/attrapp" ~/.local/bin/attrapp
-python3 -m unittest discover -s scripts -p 'test_*.py'
+python3 -m unittest discover -s scripts -p 'test_*.py'   # optional: tests this copy with your Python
 ```
 
 Light devices for every agent on the Mac:
@@ -150,7 +150,15 @@ attrapp simctl install                # an xcrun stand-in in ~/.local/bin; it wr
 attrapp settings simctl.light empty   # from now on a new iPhone boots almost empty
 ```
 
-`~/.local/bin` has to come before `/usr/bin` on `PATH`; `attrapp simctl status` says whether it does.
+`~/.local/bin` has to come before `/usr/bin` on `PATH`. With zsh that takes a line in two files, since in Terminal
+macOS's `path_helper` puts `/usr/bin` back in front of what `~/.zshenv` set:
+
+```sh
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshenv     # the shells agents start
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zprofile   # Terminal's
+```
+
+Open a new Terminal window and restart the app your agents run in; `attrapp health` should then say `well`.
 
 After that nothing changes for an agent, or for you:
 
@@ -163,7 +171,9 @@ To see what happens:
 
 ```sh
 attrapp health                        # how it gets on, on this Mac: findings, each with what to do about it
-attrapp monitor                       # a page of what each running Simulator weighs, and what runs in it
+attrapp health --bundle               # the same and everything behind it in one zip on the Desktop, for a person you send it to
+attrapp monitor                       # a page of what each running Simulator weighs, what runs in it, and when and why each process started
+attrapp processes --page procs.html   # what each process in a device or on the Mac is, and how it comes to run
 attrapp simctl calls                  # what was asked of simctl, by whom, and what became of it
 attrapp light "Notes iPhone" off      # make one shut-down device a whole Simulator again
 attrapp simctl uninstall              # take the stand-in away

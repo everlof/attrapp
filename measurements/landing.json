@@ -1,8 +1,8 @@
 {
- "collected": "2026-12-08",
+ "collected": "2026-12-09",
  "chosen": {
   "costs": "costs-default-1",
-  "shared": "insert-shared-1"
+  "shared": "icons-shared-1"
  },
  "runs": {
   "stock": [
@@ -10223,14 +10223,14 @@
     ]
    },
    {
-    "id": "insert-shared-1",
-    "date": "2026-12-08",
+    "id": "icons-shared-1",
+    "date": "2026-12-09",
     "app": "ThreadingMobile's demo, in each of two devices",
     "state": "Through xcrun simctl: two agents' devices served from one shared device",
     "device": [
      [
       "backboardd",
-      39.8,
+      41.0,
       "ios",
       "daemon"
      ],
@@ -10242,13 +10242,13 @@
      ],
      [
       "CoreSimulatorBridge",
-      34.9,
+      35.2,
       "ios",
       "daemon"
      ],
      [
       "ThreadingMobile",
-      27.7,
+      27.8,
       "app"
      ],
      [
@@ -10259,46 +10259,52 @@
      ],
      [
       "systemstatusd",
-      24.2,
+      24.4,
       "ios",
       "daemon"
      ],
      [
       "ThreadingMobile",
-      23.3,
+      22.6,
       "app"
      ],
      [
+      "SpringBoard (attrapp's home screen)",
+      18.5,
+      "lab"
+     ],
+     [
       "runningboardd",
-      17.8,
+      17.7,
       "ios",
       "daemon"
      ],
      [
-      "SpringBoard (attrapp's home screen)",
-      17.7,
-      "lab"
-     ],
-     [
       "com.apple.datamigrator",
-      15.4,
+      15.3,
       "ios",
       "daemon"
      ],
      [
       "MTLCompilerService",
-      11.9,
+      11.7,
       "ios",
       "daemon"
      ],
      [
       "logd",
-      7.9,
+      8.2,
       "ios",
       "daemon"
      ],
      [
       "logd_helper",
+      7.0,
+      "ios",
+      "daemon"
+     ],
+     [
+      "cfprefsd",
       6.9,
       "ios",
       "daemon"
@@ -10308,43 +10314,17 @@
       6.7,
       "ios",
       "daemon"
-     ],
-     [
-      "cfprefsd",
-      6.6,
-      "ios",
-      "daemon"
      ]
     ],
     "mac": [
      [
       "SimRenderServer",
-      94.7,
-      "mac"
-     ],
-     [
-      "SimRenderServer",
-      93.0,
+      94.6,
       "mac"
      ],
      [
       "SimMetalHost",
-      39.2,
-      "mac"
-     ],
-     [
-      "SimMetalHost",
-      15.9,
-      "mac"
-     ],
-     [
-      "SimMetalHost",
-      7.3,
-      "mac"
-     ],
-     [
-      "SimMetalHost",
-      7.3,
+      36.4,
       "mac"
      ],
      [
@@ -10359,7 +10339,7 @@
      ],
      [
       "launchd_sim",
-      5.3,
+      5.9,
       "mac"
      ]
     ]

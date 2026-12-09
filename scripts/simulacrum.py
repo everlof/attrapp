@@ -105,6 +105,9 @@ def arguments(argv=None):
     command = commands.add_parser("monitor", help="A page of what each Simulator that runs on this Mac weighs, and what runs in it")
     command.add_argument("--port", type=int, default=8766, help="Where the page is served on 127.0.0.1")
     command.add_argument("--snapshot", type=Path, help="Write one weighing to this page instead of serving one that keeps up")
+    command = commands.add_parser("processes", help="What each process of a device or of CoreSimulator on the Mac is, and why it runs "
+                                                    "(TODO T57): the catalog as JSON, or as a page")
+    command.add_argument("--page", type=Path, help="Write the catalog to this page instead of printing it")
     command = commands.add_parser("camera", help="What attrapp's camera shows an app in a Simulator (TODO T42): serve it, or change it "
                                                  "while apps look")
     command.add_argument("action", choices=("serve", "show"),
@@ -120,6 +123,10 @@ def arguments(argv=None):
     command.add_argument("--hours", type=float, default=168.0, help="How far back to look; a week unless given")
     command.add_argument("--report", action="store_true", help="Print what may leave the Mac instead: counts, versions and words from fixed lists, "
                                                                "no path, name or command line. Nothing is sent")
+    command.add_argument("--bundle", nargs="?", const="", metavar="FOLDER",
+                         help="Put everything behind the findings into one zip instead, for a person you hand it to: the findings, the report, the "
+                              "journal's calls, CoreSimulator's log, the devices and this copy's version. On the Desktop unless a folder is given. "
+                              "It holds command lines, folders and names, so it is not for a GitHub issue. Nothing is sent")
     command.add_argument("--directory", help="Where the stand-in is; ~/.local/bin unless given")
     command = commands.add_parser("studio", help="A notification for an app in a booted device, changed on a page while it is on the "
                                                  "device's screen (TODO T43)")
@@ -197,7 +204,9 @@ def arguments(argv=None):
                               "[loopback], kind mac, kind none: what the network is, as NWPathMonitor and URLSession tell the app; "
                               "offline leaves 127.0.0.1 reachable unless loopback is said; without a word, what the device holds. An "
                               "app is recorded, follows the rules and is told the kind only with attrapp's network library in it "
-                              "(experiments/network_device.py)")
+                              "(experiments/network_device.py). A web view's loads are recorded and follow the rules through WebKit's "
+                              "own inspector, by a host on the Mac that on, each rule and the kind start and off ends "
+                              "(experiments/webinspector_device.py)")
     command.add_argument("what", nargs="*", help="answer and pass: the URL, where * stands for any run of characters. bad: the kind, then "
                                                  "a URL if not all. play: the archive, as har prints it. clear: rule numbers. kind: its words")
     command.add_argument("--app", help="har: only this bundle identifier's requests. A rule or a kind: only for the app with this bundle "
@@ -215,6 +224,25 @@ def arguments(argv=None):
     command.add_argument("--rate", type=float, help="answer, bad slow: bytes a second for the body")
     command.add_argument("--only", action="store_true", help="play: the archive is the whole network; a request it does not hold fails as "
                                                              "with no connection")
+    command = commands.add_parser("flight", help="A flight recorder for an app in a booted Simulator device (TODO T55): a session of it "
+                                                 "written down, its touches, its network and its clock, and played into a new "
+                                                 "installation so that what happened happens again")
+    command.add_argument("device", help="UDID or name of a booted device")
+    command.add_argument("action", choices=("record", "stop", "play", "end"),
+                         help="record BUNDLE [ARGUMENT …]: the flight begun, the network's recording on, and the app opened again with "
+                              "the arguments; --minutes=N for how long the recording stays on, --env=NAME=VALUE for a variable of the app's "
+                              "environment, which play gives it again. stop FOLDER: the flight ended and written "
+                              "to that new folder, with a copy of the app. play FOLDER: the flight played into the app, its network from "
+                              "the flight alone, its clock set to when the flight began (not with --real-clock), the device's memory of "
+                              "a hardware keyboard made the flight's, its touches and keys sent to the device as a finger and a keyboard "
+                              "send them; --fresh installs the flight's copy of the app first. end BUNDLE: what play left for the app "
+                              "taken away, its rules and its clock, and the device's memory of a hardware keyboard given back. An app's "
+                              "touches are written down only with attrapp's flight library in it, which record puts into every app that "
+                              "an attrapp device opens from then on, and every touch and key the device is given by a watcher in it "
+                              "(experiments/flight_device.py)")
+    # REMAINDER, so that the app's own arguments, which begin with a dash, reach it.
+    command.add_argument("what", nargs=argparse.REMAINDER, help="record: the bundle identifier, then the app's arguments. stop and play: "
+                                                                "the folder. end: the bundle identifier")
     return parser.parse_args(argv)
 
 
@@ -275,6 +303,7 @@ def interaction_request(args):
 
 def main():
     args = arguments()
+    began = time.clock_gettime(time.CLOCK_UPTIME_RAW)  # when a command began, which a flight being recorded times it by
     if args.operation == "settings":
         if args.value is not None:
             settings.store(args.name, args.value)
@@ -287,6 +316,9 @@ def main():
         if not args.snapshot:
             return monitor.serve(args.port)
         result = dict(page=monitor.snapshot(args.snapshot))
+    elif args.operation == "processes":
+        import processes
+        result = dict(page=processes.page(args.page)) if args.page else processes.catalog()
     elif args.operation == "camera":
         sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "experiments"))
         import camera_device
@@ -343,9 +375,21 @@ def main():
                                             rate=args.rate, only=args.only, megabytes=args.megabytes)
         except (ValueError, RuntimeError) as error:
             raise SystemExit(f"attrapp network: {error}") from error
+    elif args.operation == "flight":
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "experiments"))
+        import flight_device
+        try:
+            result = flight_device.command(args.device, args.action, args.what)
+        except (ValueError, RuntimeError, OSError) as error:
+            raise SystemExit(f"attrapp flight: {error}") from error
     elif args.operation == "health":
         import health
-        result = health.report(args.hours, args.directory) if args.report else health.findings(args.hours, args.directory)
+        if args.bundle is not None:
+            result = health.bundle(args.hours, args.directory, args.bundle or None)
+            if sys.stdout.isatty():
+                subprocess.run(["open", "-R", result["file"]], check=False)          # shown in Finder, to be dragged into a chat
+        else:
+            result = health.report(args.hours, args.directory) if args.report else health.findings(args.hours, args.directory)
     elif args.operation == "simctl":
         import simctl
         if args.action == "calls":
@@ -395,6 +439,14 @@ def main():
                 session.run(app, args.label, args.driver.resolve(), args.seconds, args.device, args.mode, args.orientation, args.app_env,
                             appearance=args.appearance)
                 return
+    if args.operation in ("state", "clock", "motion", "nfc", "audio"):
+        # What an app is told, changed while a flight of it is recorded in the device, goes into the flight (TODO T55).
+        import flight_device
+        try:
+            flight_device.given(args.device, args.operation, dict(what=list(args.what), action=getattr(args, "action", None),
+                                                                  app=getattr(args, "app", None)), began)
+        except (OSError, ValueError) as error:
+            print(f"attrapp {args.operation}: done, but the flight being recorded did not get it: {error}", file=sys.stderr)
     print(json.dumps(result, indent=2))
 
 

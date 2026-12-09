@@ -43,11 +43,11 @@ final class FetchUITests: XCTestCase {
     }
 
     // The app opened as a person opens it, from its icon on the home screen (home_device.py, TODO T56). The home screen
-    // goes by SpringBoard's bundle identifier, as in a Simulator.
+    // goes by SpringBoard's bundle identifier, and its apps are icons, as in a Simulator.
     func testOpensFromTheHomeScreen() {
         let home = XCUIApplication(bundleIdentifier: "com.apple.springboard")
-        let icon = home.buttons["Fetch"]
-        XCTAssertTrue(icon.waitForExistence(timeout: 30), "the home screen has no Fetch")
+        let icon = home.icons["Fetch"]
+        XCTAssertTrue(icon.waitForExistence(timeout: 30), "the home screen has no Fetch icon: \(home.debugDescription)")
         icon.tap()
         let app = XCUIApplication()
         XCTAssertTrue(app.wait(for: .runningForeground, timeout: 30), "Fetch is in state \(app.state.rawValue)")

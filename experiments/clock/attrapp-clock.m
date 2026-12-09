@@ -141,6 +141,12 @@ static int64_t RealNow(void) {
     return (int64_t)now.tv_sec * NSEC + now.tv_nsec;
 }
 
+// For attrapp's other libraries in the app, which read the moved clock as every other image does: the Mac's own wall
+// clock, in nanoseconds since 1970. The network's library stamps what it writes down with it, beside the app's time.
+int64_t AttrappClockMacNow(void) {
+    return RealNow();
+}
+
 // The replacements. Each asks the real function first and moves only the wall clock's answer.
 
 static int AttrappClockGettime(clockid_t clock, struct timespec *spec) {

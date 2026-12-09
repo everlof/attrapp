@@ -1,0 +1,1497 @@
+{
+ "about": "What the lab knows of each process of a Simulator device and of CoreSimulator on the Mac: what it is, what it does, and how it comes to run in an attrapp device (TODO T57). scripts/processes.py reads it; attrapp monitor and attrapp processes show it. Each entry says only what the lab measured or read, with the files that say so.",
+ "processes": [
+  {
+   "name": "launchd_sim",
+   "where": "mac",
+   "brief": "A device's launchd, as a process on the Mac; every process of the device runs under it.",
+   "detail": "The lab finds a device by its launchd_sim, whose command line names the device's folder, and weighs the device as the processes under it. At every boot it reads the device's list of jobs that are off, whoever boots: simctl, xcodebuild or Xcode. Its launchd.log names every service asked for in vain and why each process started. It starts ended processes again within seconds.",
+   "runs": "CoreSimulator starts it for every booted device, a fraction of a second after the device's render server and Metal hosts.",
+   "sources": [
+    "experiments/empty_device.py",
+    "scripts/light_device.py",
+    "docs/knowledge/techniques.md"
+   ]
+  },
+  {
+   "name": "MTLSimDriverHost",
+   "where": "mac",
+   "brief": "A Metal driver host of the Simulator on the Mac.",
+   "detail": "Like CoreSimulator's SimMetalHost it calls MTLSimImplementation's one export with a listener and the GPU's registry id. The lab counts it among CoreSimulator's helpers for a booted device.",
+   "runs": "Started on the Mac for a booted device; the lab's notes do not say when.",
+   "sources": [
+    "experiments/empty_device.py",
+    "docs/knowledge/techniques.md"
+   ]
+  },
+  {
+   "name": "SimAudioProcessorService",
+   "where": "mac",
+   "brief": "CoreSimulator's audio helper on the Mac, which routes a device's sound.",
+   "detail": "It writes a device's audio settings, which Mac devices are its microphone and speaker; it routes, and no sound passes through it. It starts when first wanted and devices share it, so the lab puts it down to a device only when one device runs. It was about 11 MB (costs-default-1).",
+   "runs": "Started on the Mac when a device first wants sound, not at boot.",
+   "sources": [
+    "experiments/empty_device.py",
+    "docs/knowledge/audio.md",
+    "docs/knowledge/measurements.md"
+   ]
+  },
+  {
+   "name": "SimLaunchHost.arm64",
+   "where": "mac",
+   "brief": "CoreSimulator's launch host on the Mac.",
+   "detail": "It starts when first wanted and devices share it, so the lab puts it down to a device only when one device runs. It was about 5 MB (costs-default-1).",
+   "runs": "Started on the Mac when first wanted.",
+   "prefixes": [
+    "SimLaunchHost"
+   ],
+   "sources": [
+    "experiments/empty_device.py",
+    "docs/knowledge/measurements.md"
+   ]
+  },
+  {
+   "name": "SimMetalHost",
+   "where": "mac",
+   "brief": "One of three Metal hosts CoreSimulator starts on the Mac for each booted device.",
+   "detail": "With the render server it gives the device its Metal and IOSurface accelerators, the framebuffer and capture. One of the three grows with the apps on the screen, from 20 MB with no app to 52 MB with five copies of an app, and drawing 60 pictures a second for the Mac took it 14 % of a core. Nothing says whose device it serves, so the lab matches it by its start time.",
+   "runs": "CoreSimulator starts three for every booted device, with its render server, just before the device's launchd_sim (0.21 to 0.23 s on 9 December).",
+   "sources": [
+    "experiments/empty_device.py",
+    "docs/knowledge/techniques.md",
+    "docs/knowledge/measurements.md",
+    "site/collect.py"
+   ]
+  },
+  {
+   "name": "SimRenderServer",
+   "where": "mac",
+   "brief": "CoreSimulator's render server on the Mac, one for each booted device.",
+   "detail": "It holds a device's shared surfaces, so a process that uses Metal, or a picture taken of a scene, adds its surface there: 12.6 MB for each screen-sized surface (empty-share-2). It is about 91 to 97 MB with no app, and it keeps a surface the compositor drew into for a while after the asker has let it go. Nothing says whose device it serves; a second device's render server once made the shared route's journey weigh 580 MB instead of 457 MB.",
+   "runs": "CoreSimulator starts it for every booted device, with its three Metal hosts, just before the device's launchd_sim.",
+   "sources": [
+    "experiments/empty_device.py",
+    "docs/knowledge/techniques.md",
+    "docs/knowledge/measurements.md"
+   ]
+  },
+  {
+   "name": "SimStreamProcessorService",
+   "where": "mac",
+   "brief": "CoreSimulator's stream helper on the Mac.",
+   "detail": "It starts when first wanted and devices share it, so the lab puts it down to a device only when one device runs. It was about 18 MB (costs-default-1).",
+   "runs": "Started on the Mac when first wanted.",
+   "sources": [
+    "experiments/empty_device.py",
+    "docs/knowledge/measurements.md"
+   ]
+  },
+  {
+   "name": "AccessibilityUIServer",
+   "where": "device",
+   "brief": "The accessibility interface server, a LaunchAngel that draws system interface for others.",
+   "detail": "It is one of 25 LaunchAngels, which launchd starts when their Mach service is looked up. In the almost-empty device something asked for it right after every boot and it never went idle (74 MB, lazy-fixture-1), and the tests that pass there do without it. With nobody answering apps' first question in an early lab device, it grew to 1.1 GB in three minutes (app-shell-1).",
+   "runs": "Never on in an attrapp device: empty_device.NOT_ON_DEMAND keeps it off even with simctl.lightLazy. A whole Simulator runs it as system UI beside SpringBoard, the two 0.28 GB together.",
+   "job": "com.apple.AccessibilityUIServer",
+   "sources": [
+    "experiments/empty_device.py",
+    "docs/knowledge/techniques.md",
+    "docs/knowledge/measurements.md"
+   ]
+  },
+  {
+   "name": "accountsd",
+   "where": "device",
+   "brief": "A daemon of iOS that allows idle exit; launchd starts it again when next asked for.",
+   "detail": "It is among the daemons that allow idle exit and were clean between pieces of work (asks-empty-6). Ended with the signal iOS uses, it starts again when it is next asked for. It was 14 MB after boot in an attrapp device (costs-default-1).",
+   "runs": "Started on demand: with simctl.lightLazy the services that start only when asked for are left on, and launchd starts one when an app asks, accounts among them.",
+   "sources": [
+    "docs/knowledge/host-facts.md",
+    "scripts/light_device.py"
+   ]
+  },
+  {
+   "name": "addressbooksyncd",
+   "where": "device",
+   "brief": "One of an Apple Watch's companion daemons on the phone.",
+   "detail": "nanoregistrylaunchd starts it with the other watch companions, though its own job is off and no watch is paired. Together they were 378 MB at boot in a new almost-empty device and 260 MB a minute later (costs-before-1). With the launcher off none of them started, and nothing an app did missed them (costs-nowatch-1).",
+   "runs": "Off in new almost-empty devices since 8 December, unless simctl.lightWatch keeps nanoregistrylaunchd on. The shared device never had the launcher on.",
+   "sources": [
+    "experiments/empty_device.py",
+    "docs/knowledge/host-facts.md"
+   ]
+  },
+  {
+   "name": "appconduitd",
+   "where": "device",
+   "brief": "One of an Apple Watch's companion daemons on the phone.",
+   "detail": "nanoregistrylaunchd starts it with the other watch companions, though its own job is off and no watch is paired. Together they were 378 MB at boot in a new almost-empty device and 260 MB a minute later (costs-before-1). With the launcher off none of them started, and nothing an app did missed them (costs-nowatch-1).",
+   "runs": "Off in new almost-empty devices since 8 December, unless simctl.lightWatch keeps nanoregistrylaunchd on. The shared device never had the launcher on.",
+   "sources": [
+    "docs/knowledge/host-facts.md"
+   ]
+  },
+  {
+   "name": "AssetCacheLocatorService",
+   "where": "device",
+   "brief": "A service the landing page counts among asset downloads.",
+   "detail": "The landing page names it under asset downloads when it starts at a step of a journey. It was 12 MB after boot in an attrapp device (costs-default-1).",
+   "runs": "It ran from boot in the costs journey's device, where asset downloads start at boot and stay, asked for by something not yet known.",
+   "sources": [
+    "site/collect.py",
+    "TODO.md"
+   ]
+  },
+  {
+   "name": "assetsd",
+   "where": "device",
+   "brief": "A daemon an app's own frameworks ask for; an almost-empty device starts it only when asked.",
+   "detail": "It is one of the daemons an app's own frameworks ask for, which start by themselves or on events in the runtime. A whole Simulator ran it at 41 MB (status-referee-1).",
+   "runs": "Started on demand: with simctl.lightLazy, on by default, a copy of its job under the lab's label lets launchd start it only when something asks for it (empty_device.FRAMEWORK_DAEMONS). SimSlim's profile turns it off in a slim device (photos).",
+   "job": "com.apple.assetsd",
+   "sources": [
+    "experiments/empty_device.py",
+    "scripts/light_device.py"
+   ]
+  },
+  {
+   "name": "assistantd",
+   "where": "device",
+   "brief": "Siri's daemon; the keyboard asks it for the dictation language.",
+   "detail": "The keyboard asks Siri's preferences for the dictation language, which only assistantd saves. Without it an app asked again 71,236 times in two minutes and grew to 1.9 GB (kb-empty-1). InputUI asks it 0.2 s after InputUI starts, and it weighs about 86 MB (costs-lazy-1, costs-before-1).",
+   "runs": "Kept on with the keyboard (empty_device.KEYBOARD_JOBS, simctl.lightKeyboard), and it runs from boot because InputUI asks for it at once; a lazy copy changed nothing. SimSlim's profile leaves it on in a slim device.",
+   "job": "com.apple.assistantd",
+   "sources": [
+    "experiments/empty_device.py",
+    "docs/knowledge/host-facts.md",
+    "docs/knowledge/measurements.md"
+   ]
+  },
+  {
+   "name": "audiomxd",
+   "where": "device",
+   "brief": "An audio daemon of a phone that does not run in a Simulator device.",
+   "detail": "The runtime's LaunchDaemons have no job for it, and what it does on a phone runs in the app.",
+   "runs": "Never runs in a Simulator device.",
+   "sources": [
+    "docs/knowledge/audio.md"
+   ]
+  },
+  {
+   "name": "automationmode-writer",
+   "where": "device",
+   "brief": "The automation-mode writer, which a UI test needs in the device.",
+   "detail": "It is among the 25 jobs a test was found to need in the almost-empty device, there for a UI test. The landing page counts it with the UI test's runner, and it was 8 MB while a UI test typed (costs-default-1).",
+   "runs": "Kept on from boot in every almost-empty device the stand-in makes (light_device.TEST_JOBS).",
+   "job": "com.apple.dt.automationmode-writer",
+   "sources": [
+    "scripts/light_device.py"
+   ]
+  },
+  {
+   "name": "backboardd",
+   "where": "device",
+   "brief": "Apple's compositor: the display, the boot screen, touches, keys and buttons.",
+   "detail": "UIKit's first step in a launch asks it for the display, and it is the process that starts the renderer in the runtime's QuartzCore. It takes a home-screen process only with the com.apple.backboard.client entitlement, and keeps its boot screen up until one checks in. It routes keys along a focus chain that the shell sets, and the home and volume buttons to the system's target. It is about 33 to 38 MB in an attrapp device (empty-device-2, home-own-8, app-two-1).",
+   "runs": "On from boot in every attrapp device and the shared device (empty_device.HOME_JOBS, part of APP_JOBS), with the preferences daemon. A whole Simulator runs it too.",
+   "job": "com.apple.backboardd",
+   "sources": [
+    "experiments/empty_device.py",
+    "docs/knowledge/techniques.md",
+    "docs/knowledge/host-facts.md"
+   ]
+  },
+  {
+   "name": "bluetoothd",
+   "where": "device",
+   "brief": "iOS's Bluetooth daemon, which the lab's Bluetooth stand-in does without.",
+   "detail": "The lab's Bluetooth stand-in is not iOS's Bluetooth: it has no radio, no bluetoothd and no question about permission.",
+   "runs": "The lab's Bluetooth route needs no bluetoothd.",
+   "sources": [
+    "docs/knowledge/real-or-drawn.md"
+   ]
+  },
+  {
+   "name": "brookcompaniond",
+   "where": "device",
+   "brief": "One of an Apple Watch's companion daemons on the phone.",
+   "detail": "nanoregistrylaunchd starts it with the other watch companions, though its own job is off and no watch is paired. Together they were 378 MB at boot in a new almost-empty device and 260 MB a minute later (costs-before-1). With the launcher off none of them started, and nothing an app did missed them (costs-nowatch-1).",
+   "runs": "Off in new almost-empty devices since 8 December, unless simctl.lightWatch keeps nanoregistrylaunchd on. The shared device never had the launcher on.",
+   "sources": [
+    "docs/knowledge/host-facts.md"
+   ]
+  },
+  {
+   "name": "bulletindistributord",
+   "where": "device",
+   "brief": "One of an Apple Watch's companion daemons on the phone.",
+   "detail": "nanoregistrylaunchd starts it with the other watch companions, though its own job is off and no watch is paired. Together they were 378 MB at boot in a new almost-empty device and 260 MB a minute later (costs-before-1). With the launcher off none of them started, and nothing an app did missed them (costs-nowatch-1).",
+   "runs": "Off in new almost-empty devices since 8 December, unless simctl.lightWatch keeps nanoregistrylaunchd on. The shared device never had the launcher on.",
+   "sources": [
+    "experiments/empty_device.py",
+    "docs/knowledge/host-facts.md"
+   ]
+  },
+  {
+   "name": "calaccessd",
+   "where": "device",
+   "brief": "EventKit's daemon for calendars.",
+   "detail": "EventKit needs it even with access granted; without it calendars fail with Mach error 4099 (asks-empty-1, -2). Launch events start its job, but an app also asks for it itself. It allows idle exit and starts again when next asked for (asks-empty-6).",
+   "runs": "Started on demand: with simctl.lightLazy, on by default, a copy of its job under the lab's label lets launchd start it only when something asks for it (empty_device.FRAMEWORK_DAEMONS). SimSlim's profile turns it off in a slim device (pim).",
+   "job": "com.apple.calaccessd",
+   "sources": [
+    "experiments/empty_device.py",
+    "docs/knowledge/host-facts.md"
+   ]
+  },
+  {
+   "name": "cfprefsd",
+   "where": "device",
+   "brief": "The preferences daemon, which keeps every program's defaults.",
+   "detail": "Without it the data migrator cannot record that it has run and runs every plug-in again at every boot, while the screen waits about 40 seconds (home-own-6, -7). It writes a program's preferences into the program's own home, so each app needs a home of its own to keep its preferences apart. It is about 6 to 7 MB and does not allow idle exit (asks-empty-6).",
+   "runs": "On from boot in every attrapp device and the shared device: its two jobs are in empty_device.HOME_JOBS. A whole Simulator runs it too.",
+   "job": "com.apple.cfprefsd.xpc.daemon",
+   "sources": [
+    "experiments/empty_device.py",
+    "docs/knowledge/techniques.md",
+    "docs/knowledge/host-facts.md"
+   ]
+  },
+  {
+   "name": "chronod",
+   "where": "device",
+   "brief": "WidgetKit's daemon, which runs apps' widget extensions.",
+   "detail": "It starts every boot with no descriptors and asks each of the system's widget extensions for them; in a Simulator RunningBoard cannot suspend them, so some 35 extensions, 2.6 GB, stay up as long as the device (studio-window-1, -2). The host of a Live Activity's or a widget's views asks chronod and the system's renderer for them.",
+   "runs": "It starts on events, so an almost-empty device does not have it; the lab's studio starts it on purpose (studio_device.ACTIVITY_JOBS). SimSlim's profile turns it off in a slim device (widgets).",
+   "job": "com.apple.chronod",
+   "sources": [
+    "docs/knowledge/techniques.md",
+    "experiments/empty_device.py"
+   ]
+  },
+  {
+   "name": "com.apple.datamigrator",
+   "where": "device",
+   "brief": "The data migrator, which runs migration plug-ins when a device boots.",
+   "detail": "It is not a launch job of its own: it ran with every job but backboardd off. Without the preferences daemon it cannot record that it has run, so it runs every plug-in again at every boot, 38 to 41 seconds, while the compositor holds the screen (home-own-6, -7). It stays at about 8 to 15 MB in an attrapp device.",
+   "runs": "It runs at boot in every device, whatever the list of jobs says; with the preferences daemon on, a new device should migrate once (not settled).",
+   "sources": [
+    "docs/knowledge/techniques.md",
+    "experiments/empty_device.py",
+    "docs/knowledge/measurements.md"
+   ]
+  },
+  {
+   "name": "com.apple.migrationpluginwrapper",
+   "where": "device",
+   "brief": "A helper of the data migrator that runs its migration plug-ins.",
+   "detail": "It comes and goes while the data migrator runs its plug-ins, at 7 to 99 MB. Without the preferences daemon that happens at every boot. The landing page counts it as the first boot's migration.",
+   "runs": "It comes with the data migrator's plug-ins at a boot.",
+   "prefixes": [
+    "migrationpluginwrapper"
+   ],
+   "sources": [
+    "docs/knowledge/measurements.md",
+    "docs/knowledge/techniques.md",
+    "site/collect.py"
+   ]
+  },
+  {
+   "name": "com.apple.MobileAsset.DownloadService.Builtin",
+   "where": "device",
+   "brief": "mobileassetd's built-in download service.",
+   "detail": "With mobileassetd it starts at boot in a new attrapp device and stays, some 100 MB together, and who asks for them is not known (costs-before-1). It was 50 MB after boot (costs-default-1).",
+   "runs": "It starts at boot in an almost-empty device, asked for by something not yet known.",
+   "sources": [
+    "TODO.md",
+    "site/collect.py"
+   ]
+  },
+  {
+   "name": "com.apple.MobileInstallationHelperService",
+   "where": "device",
+   "brief": "A helper the landing page counts among the processes that install apps.",
+   "detail": "The landing page names it under installing apps when it starts at a step of a journey. It was about 11 MB in an attrapp device (costs-default-1).",
+   "runs": "It ran from boot in the costs journey's almost-empty device.",
+   "sources": [
+    "site/collect.py"
+   ]
+  },
+  {
+   "name": "CommCenter",
+   "where": "device",
+   "brief": "Not in the Simulator runtime, so a device reports no radio technology.",
+   "detail": "The runtime has no CommCenter, so CTTelephonyNetworkInfo has no radio technology in a device.",
+   "runs": "Never runs in a Simulator device.",
+   "sources": [
+    "docs/knowledge/network.md"
+   ]
+  },
+  {
+   "name": "companionappd",
+   "where": "device",
+   "brief": "One of an Apple Watch's companion daemons on the phone.",
+   "detail": "nanoregistrylaunchd starts it with the other watch companions, though its own job is off and no watch is paired. Together they were 378 MB at boot in a new almost-empty device and 260 MB a minute later (costs-before-1). With the launcher off none of them started, and nothing an app did missed them (costs-nowatch-1).",
+   "runs": "Off in new almost-empty devices since 8 December, unless simctl.lightWatch keeps nanoregistrylaunchd on. The shared device never had the launcher on.",
+   "sources": [
+    "experiments/empty_device.py",
+    "docs/knowledge/host-facts.md"
+   ]
+  },
+  {
+   "name": "configd_sim",
+   "where": "device",
+   "brief": "A Simulator daemon whose NetworkInformation_sim service an app looked up in vain.",
+   "detail": "In the almost-empty device an app using Bonjour looked up its NetworkInformation_sim service in vain, without effect. A whole Simulator ran it at 8 MB (status-referee-1).",
+   "runs": "Not running in the almost-empty device, where nothing needed it.",
+   "sources": [
+    "docs/knowledge/peers.md"
+   ]
+  },
+  {
+   "name": "contactsd",
+   "where": "device",
+   "brief": "The contacts daemon, which an app asks for when it uses contacts.",
+   "detail": "Launch events start its job, but an app also asks for it itself. In the almost-empty device an app first asked for it in vain (asks-empty-1). It allows idle exit and starts again when next asked for (asks-empty-6), and was 36 MB during a UI test (costs-default-1).",
+   "runs": "Started on demand: with simctl.lightLazy, on by default, a copy of its job under the lab's label lets launchd start it only when something asks for it (empty_device.FRAMEWORK_DAEMONS). SimSlim's profile turns it off in a slim device (pim).",
+   "job": "com.apple.contactsd",
+   "sources": [
+    "experiments/empty_device.py",
+    "docs/knowledge/host-facts.md"
+   ]
+  },
+  {
+   "name": "ContactsViewService",
+   "where": "device",
+   "brief": "The contact picker's view service.",
+   "detail": "FrontBoard starts it in the almost-empty device as in a whole Simulator (views-empty-2, -3).",
+   "runs": "Started by FrontBoard when an app shows the contact picker.",
+   "sources": [
+    "docs/knowledge/host-facts.md"
+   ]
+  },
+  {
+   "name": "containermanagerd",
+   "where": "device",
+   "brief": "The container manager, which installing an app needs.",
+   "detail": "Installing an app in the almost-empty device needs it, as found one refusal at a time on 5 December. FrontBoard's way to start an app from its identity needs it too. When a served device is booted for real, its container manager takes over the data container the stand-in made for an app (adopt-1, adopt-2).",
+   "runs": "Kept on from boot in every almost-empty device the stand-in makes (light_device.TEST_JOBS).",
+   "job": "com.apple.containermanagerd",
+   "sources": [
+    "scripts/light_device.py",
+    "docs/knowledge/techniques.md",
+    "TODO.md"
+   ]
+  },
+  {
+   "name": "containermanagerd_system",
+   "where": "device",
+   "brief": "The system container manager, which installing an app needs.",
+   "detail": "It is one of the two container managers an install needs in the almost-empty device. Apps started with simctl spawn looked it up seven times each in vain, and a home of their own in the environment was enough.",
+   "runs": "Kept on from boot in every almost-empty device the stand-in makes (light_device.TEST_JOBS).",
+   "job": "com.apple.containermanagerd.system",
+   "sources": [
+    "scripts/light_device.py",
+    "docs/knowledge/techniques.md"
+   ]
+  },
+  {
+   "name": "ContextService",
+   "where": "device",
+   "brief": "A service the landing page counts with location.",
+   "detail": "The landing page names it under location when it starts at a step of a journey. It was about 35 MB from boot in an attrapp device (costs-default-1).",
+   "runs": "It ran from boot in the costs journey's almost-empty device.",
+   "sources": [
+    "site/collect.py"
+   ]
+  },
+  {
+   "name": "coreauthd",
+   "where": "device",
+   "brief": "CoreAuthentication's daemon, which an app's own frameworks ask for.",
+   "detail": "It is one of the daemons an app's frameworks ask for, which start by themselves or on events in the runtime. A copy of its job under the lab's label starts it only when something sends to one of its services.",
+   "runs": "Started on demand: with simctl.lightLazy, on by default, a copy of its job under the lab's label lets launchd start it only when something asks for it (empty_device.FRAMEWORK_DAEMONS).",
+   "job": "com.apple.CoreAuthentication.daemon",
+   "sources": [
+    "experiments/empty_device.py",
+    "scripts/light_device.py"
+   ]
+  },
+  {
+   "name": "CoreSimulatorBridge",
+   "where": "device",
+   "brief": "CoreSimulator's agent in a device, which carries out simctl's status_bar, push, install and terminate.",
+   "detail": "It takes `simctl status_bar` and publishes the values to systemstatusd, but answers nothing until nanoregistryd has answered its question about paired watches. It turns `simctl push` into a notification request for the app, so no notification service extension runs. It installs for xcodebuild through the install coordinator, and hands `simctl terminate` to FrontBoard. It is about 35 MB, and 43 MB once status-bar values have been set (ram-default-1).",
+   "runs": "CoreSimulator writes its job into a device at the first boot; empty_device.STATUS_JOBS keeps it on in light and test devices, and simctl.sharedStatusBar in the shared device.",
+   "job": "com.apple.CoreSimulator.bridge",
+   "sources": [
+    "experiments/empty_device.py",
+    "docs/knowledge/techniques.md",
+    "docs/knowledge/host-facts.md"
+   ]
+  },
+  {
+   "name": "dasd",
+   "where": "device",
+   "brief": "The scheduler of background work.",
+   "detail": "Once up, it starts the many daemons whose activities it holds; a device where it came up weighed 3.1 GB (asks-empty-3). A whole Simulator ran it at 32 MB (status-referee-1).",
+   "runs": "Never on in an attrapp device: empty_device.NOT_ON_DEMAND keeps it off even with simctl.lightLazy.",
+   "job": "com.apple.dasd",
+   "sources": [
+    "experiments/empty_device.py",
+    "scripts/light_device.py"
+   ]
+  },
+  {
+   "name": "deleted",
+   "where": "device",
+   "brief": "A daemon the runtime ships with no launch job, so it never runs in a Simulator.",
+   "detail": "The runtime ships the deleted daemon, which CacheDeleteCopyAvailableSpaceForVolume asks, with no launch job, and in an app in the device CacheDelete was never called.",
+   "runs": "Never runs in a Simulator device.",
+   "sources": [
+    "docs/knowledge/phone-state.md"
+   ]
+  },
+  {
+   "name": "devicecheckd",
+   "where": "device",
+   "brief": "A daemon an app's own frameworks ask for; an almost-empty device starts it only when asked.",
+   "detail": "It is one of the daemons an app's own frameworks ask for, which start by themselves or on events in the runtime. A whole Simulator ran it at 28 MB (status-referee-1).",
+   "runs": "Started on demand: with simctl.lightLazy, on by default, a copy of its job under the lab's label lets launchd start it only when something asks for it (empty_device.FRAMEWORK_DAEMONS). SimSlim's profile turns it off in a slim device (telemetry).",
+   "job": "com.apple.devicecheckd",
+   "sources": [
+    "experiments/empty_device.py",
+    "scripts/light_device.py"
+   ]
+  },
+  {
+   "name": "diagnosticd",
+   "where": "device",
+   "brief": "One of the three logging jobs that keep a device's log.",
+   "detail": "With logd, diagnosticd and logd_helper on, the lab keeps the device's log of a run. The three cost about 14 to 28 MB together, diagnosticd about 6.5 to 7 MB (empty-device-6, costs-default-1).",
+   "runs": "On from boot in light and test devices (empty_device.LOG_JOBS), and in the shared device with simctl.sharedLog.",
+   "job": "com.apple.diagnosticd",
+   "sources": [
+    "experiments/empty_device.py",
+    "docs/knowledge/measurements.md"
+   ]
+  },
+  {
+   "name": "distnoted",
+   "where": "device",
+   "brief": "A daemon the install jobs need to work at all.",
+   "detail": "It is among the jobs the install coordinator, installd and the others need to work at all in the almost-empty device, found on 5 December. It was about 6 MB in an attrapp device (costs-default-1).",
+   "runs": "Kept on from boot in every almost-empty device the stand-in makes (light_device.TEST_JOBS).",
+   "job": "com.apple.distnoted.xpc.daemon",
+   "sources": [
+    "scripts/light_device.py"
+   ]
+  },
+  {
+   "name": "dtappserviced",
+   "where": "device",
+   "brief": "One of Xcode's CoreDevice daemons in a device: it launches and signals apps.",
+   "detail": "CoreSimulator writes its job into a device at the device's first boot, with the bridge and the other CoreDevice daemons; its program is in CoreSimulator.framework on the Mac. It is part of Xcode's own way into a device, which a test needs. ",
+   "runs": "On in every almost-empty device the stand-in makes: CoreSimulator's jobs are not yet in the list of jobs that are off when a device is made light before its first boot, and light_device.TEST_JOBS keeps it.",
+   "job": "com.apple.coredevice.dtappserviced",
+   "sources": [
+    "scripts/light_device.py",
+    "docs/knowledge/host-facts.md"
+   ]
+  },
+  {
+   "name": "dtconfigurationd",
+   "where": "device",
+   "brief": "One of Xcode's CoreDevice daemons in a device: appearance.",
+   "detail": "CoreSimulator writes its job into a device at the device's first boot, with the bridge and the other CoreDevice daemons; its program is in CoreSimulator.framework on the Mac. It is part of Xcode's own way into a device, which a test needs. ",
+   "runs": "On in every almost-empty device the stand-in makes: CoreSimulator's jobs are not yet in the list of jobs that are off when a device is made light before its first boot, and light_device.TEST_JOBS keeps it.",
+   "job": "com.apple.coredevice.dtconfigurationd",
+   "sources": [
+    "scripts/light_device.py",
+    "docs/knowledge/host-facts.md"
+   ]
+  },
+  {
+   "name": "dtdeviceinfod",
+   "where": "device",
+   "brief": "One of Xcode's CoreDevice daemons in a device: device information.",
+   "detail": "CoreSimulator writes its job into a device at the device's first boot, with the bridge and the other CoreDevice daemons; its program is in CoreSimulator.framework on the Mac. It is part of Xcode's own way into a device, which a test needs. It alone is about 37 to 38 MB (home-touch-2, costs-default-1).",
+   "runs": "On in every almost-empty device the stand-in makes: CoreSimulator's jobs are not yet in the list of jobs that are off when a device is made light before its first boot, and light_device.TEST_JOBS keeps it.",
+   "job": "com.apple.coredevice.dtdeviceinfod",
+   "sources": [
+    "scripts/light_device.py",
+    "docs/knowledge/host-facts.md",
+    "docs/knowledge/techniques.md"
+   ]
+  },
+  {
+   "name": "dthidd",
+   "where": "device",
+   "brief": "One of Xcode's CoreDevice daemons in a device: buttons, touches, keys and orientation.",
+   "detail": "CoreSimulator writes its job into a device at the device's first boot, with the bridge and the other CoreDevice daemons; its program is in CoreSimulator.framework on the Mac. It is part of Xcode's own way into a device, which a test needs. ",
+   "runs": "On in every almost-empty device the stand-in makes: CoreSimulator's jobs are not yet in the list of jobs that are off when a device is made light before its first boot, and light_device.TEST_JOBS keeps it.",
+   "job": "com.apple.coredevice.dthidd",
+   "sources": [
+    "scripts/light_device.py",
+    "docs/knowledge/host-facts.md"
+   ]
+  },
+  {
+   "name": "dticond",
+   "where": "device",
+   "brief": "One of Xcode's CoreDevice daemons that CoreSimulator writes into a device.",
+   "detail": "CoreSimulator writes its job into a device's own launch daemons at the device's first boot; its program is in CoreSimulator.framework on the Mac.",
+   "runs": "Its job is on in a device made light before its first boot, since CoreSimulator's jobs are not yet in the list of jobs that are off; it is not among the five CoreDevice daemons a test was found to need.",
+   "sources": [
+    "docs/knowledge/host-facts.md",
+    "scripts/light_device.py"
+   ]
+  },
+  {
+   "name": "dtlocationd",
+   "where": "device",
+   "brief": "One of Xcode's CoreDevice daemons that CoreSimulator writes into a device.",
+   "detail": "CoreSimulator writes its job into a device's own launch daemons at the device's first boot; its program is in CoreSimulator.framework on the Mac.",
+   "runs": "Its job is on in a device made light before its first boot, since CoreSimulator's jobs are not yet in the list of jobs that are off; it is not among the five CoreDevice daemons a test was found to need.",
+   "sources": [
+    "docs/knowledge/host-facts.md",
+    "scripts/light_device.py"
+   ]
+  },
+  {
+   "name": "dtpasteboardd",
+   "where": "device",
+   "brief": "One of Xcode's CoreDevice daemons that CoreSimulator writes into a device.",
+   "detail": "CoreSimulator writes its job into a device's own launch daemons at the device's first boot; its program is in CoreSimulator.framework on the Mac.",
+   "runs": "Its job is on in a device made light before its first boot, since CoreSimulator's jobs are not yet in the list of jobs that are off; it is not among the five CoreDevice daemons a test was found to need.",
+   "sources": [
+    "docs/knowledge/host-facts.md",
+    "scripts/light_device.py"
+   ]
+  },
+  {
+   "name": "DTServiceHub",
+   "where": "device",
+   "brief": "The Instruments hub, which xcodebuild needs in the device to run tests.",
+   "detail": "Without it xcodebuild waits for com.apple.instruments.deviceservice.lockdown and gives no verdict until it is ended. It was about 34 to 35 MB during a UI test (costs-default-1).",
+   "runs": "Kept on from boot in every almost-empty device the stand-in makes (light_device.TEST_JOBS).",
+   "job": "com.apple.instruments.deviceservice",
+   "sources": [
+    "scripts/light_device.py",
+    "docs/knowledge/techniques.md"
+   ]
+  },
+  {
+   "name": "dtuhidd",
+   "where": "device",
+   "brief": "One of Xcode's CoreDevice daemons in a device: buttons, touches, keys and orientation.",
+   "detail": "CoreSimulator writes its job into a device at the device's first boot, with the bridge and the other CoreDevice daemons; its program is in CoreSimulator.framework on the Mac. It is part of Xcode's own way into a device, which a test needs. As CoreDevice's own route for touches it needs notifyd; without notifyd backboardd logs a failed registration.",
+   "runs": "On in every almost-empty device the stand-in makes: CoreSimulator's jobs are not yet in the list of jobs that are off when a device is made light before its first boot, and light_device.TEST_JOBS keeps it.",
+   "job": "com.apple.coredevice.dtuhidd",
+   "sources": [
+    "scripts/light_device.py",
+    "docs/knowledge/host-facts.md",
+    "docs/knowledge/techniques.md"
+   ]
+  },
+  {
+   "name": "Ears",
+   "where": "device",
+   "brief": "The lab's audio test app.",
+   "detail": "In the lab's almost-empty device it heard every sound three ways and a change while it listened, and its microphone question was asked and answered inside the device.",
+   "runs": "One of the lab's test apps, opened in its audio journeys.",
+   "sources": [
+    "LOG.md"
+   ]
+  },
+  {
+   "name": "eventkitsyncd",
+   "where": "device",
+   "brief": "One of an Apple Watch's companion daemons on the phone.",
+   "detail": "nanoregistrylaunchd starts it with the other watch companions, though its own job is off and no watch is paired. Together they were 378 MB at boot in a new almost-empty device and 260 MB a minute later (costs-before-1). With the launcher off none of them started, and nothing an app did missed them (costs-nowatch-1).",
+   "runs": "Off in new almost-empty devices since 8 December, unless simctl.lightWatch keeps nanoregistrylaunchd on. The shared device never had the launcher on.",
+   "sources": [
+    "docs/knowledge/host-facts.md"
+   ]
+  },
+  {
+   "name": "filecoordinationd",
+   "where": "device",
+   "brief": "File coordination's daemon, one of the jobs a test device keeps.",
+   "detail": "It is one of the jobs left on in the almost-empty device because they ran in a device where the tests pass; it was not tried off one by one. It was about 7 MB in an attrapp device (costs-default-1).",
+   "runs": "Kept on from boot in every almost-empty device the stand-in makes (light_device.TEST_JOBS).",
+   "job": "com.apple.FileCoordination",
+   "sources": [
+    "scripts/light_device.py"
+   ]
+  },
+  {
+   "name": "fileproviderd",
+   "where": "device",
+   "brief": "The file provider daemon, which the photo and document pickers need.",
+   "detail": "The photo and document pickers ask for it at com.apple.FileProvider, and without it they had no content in the almost-empty device (views-empty-2).",
+   "runs": "Started on demand: with simctl.lightLazy, on by default, a copy of its job under the lab's label lets launchd start it only when something asks for it (empty_device.FRAMEWORK_DAEMONS).",
+   "job": "com.apple.FileProvider",
+   "sources": [
+    "experiments/empty_device.py",
+    "docs/knowledge/host-facts.md"
+   ]
+  },
+  {
+   "name": "fontservicesd",
+   "where": "device",
+   "brief": "The font daemon.",
+   "detail": "It is one of the jobs left on in the almost-empty device because they ran in a device where the tests pass; it was not tried off one by one. In the lab's first app device apps looked it up, did not find it and drew the same. It was about 9 to 10 MB in an attrapp device (costs-default-1).",
+   "runs": "Kept on from boot in every almost-empty device the stand-in makes (light_device.TEST_JOBS).",
+   "job": "com.apple.fontservicesd",
+   "sources": [
+    "scripts/light_device.py"
+   ]
+  },
+  {
+   "name": "gamed",
+   "where": "device",
+   "brief": "A daemon SimSlim leaves on because UI test launches need it.",
+   "detail": "SimSlim's profile always leaves it on, as needed for timely XCUITest app launches. In the almost-empty device it is among the jobs that were on where the tests pass, not tried off one by one. It was about 36 to 41 MB during a UI test (costs-default-1).",
+   "runs": "Kept on from boot in every almost-empty device the stand-in makes (light_device.TEST_JOBS). SimSlim's profile leaves it on in a slim device.",
+   "job": "com.apple.gamed",
+   "sources": [
+    "scripts/light_device.py",
+    "profiles/light-slim.json",
+    "docs/knowledge/measurements.md"
+   ]
+  },
+  {
+   "name": "geod",
+   "where": "device",
+   "brief": "A daemon an app's own frameworks ask for; an almost-empty device starts it only when asked.",
+   "detail": "It is one of the daemons an app's own frameworks ask for, which start by themselves or on events in the runtime. The landing page counts it with location. A whole Simulator ran it at about 30 MB (status-referee-1).",
+   "runs": "Started on demand: with simctl.lightLazy, on by default, a copy of its job under the lab's label lets launchd start it only when something asks for it (empty_device.FRAMEWORK_DAEMONS).",
+   "job": "com.apple.geod",
+   "sources": [
+    "experiments/empty_device.py",
+    "scripts/light_device.py"
+   ]
+  },
+  {
+   "name": "healthappd",
+   "where": "device",
+   "brief": "A daemon of iOS seen among the heaviest processes of a stock Simulator.",
+   "detail": "In a stock iPhone kept booted since the day before (10.4 GB), it was among the thirteen heaviest after SpringBoard, 137 to 188 MB each.",
+   "runs": "SimSlim's profile turns it off in a slim device (health); the lab's notes do not say what starts it.",
+   "job": "com.apple.healthappd",
+   "sources": [
+    "docs/knowledge/host-facts.md"
+   ]
+  },
+  {
+   "name": "healthd",
+   "where": "device",
+   "brief": "A daemon an app's own frameworks ask for; an almost-empty device starts it only when asked.",
+   "detail": "It is one of the daemons an app's own frameworks ask for, which start by themselves or on events in the runtime. A whole Simulator ran it at 53 MB (status-referee-1).",
+   "runs": "Started on demand: with simctl.lightLazy, on by default, a copy of its job under the lab's label lets launchd start it only when something asks for it (empty_device.FRAMEWORK_DAEMONS). SimSlim's profile turns it off in a slim device (health).",
+   "job": "com.apple.healthd",
+   "sources": [
+    "experiments/empty_device.py",
+    "scripts/light_device.py"
+   ]
+  },
+  {
+   "name": "hidtap",
+   "where": "device",
+   "brief": "The lab's tap tool, spawned in a device to send a touch.",
+   "detail": "It connects to the compositor's HID event system as a client and sends a touch as from the device's built-in touch screen. In the shared device its tap goes to whichever app is in front.",
+   "runs": "Started by the lab's tools with `simctl spawn` when a tap is wanted.",
+   "sources": [
+    "docs/knowledge/techniques.md",
+    "LOG.md"
+   ]
+  },
+  {
+   "name": "homescreen",
+   "where": "device",
+   "brief": "The lab's home-screen process under its older name; it goes by SpringBoard since 7 December.",
+   "detail": "It is the lab's own process that takes SpringBoard's place in an attrapp device; the SpringBoard entry says what it does. Until 7 December its program was named homescreen, and a session's simulator tools saw an app named homescreen in front where a Simulator has SpringBoard, so it was renamed (threading-1). It weighed 16.7 to 18.3 MB with an app (app-two-1, app-threading-2).",
+   "runs": "Its launch job, dev.scratch.simulacrum.homescreen, runs it at load in every attrapp device.",
+   "job": "dev.scratch.simulacrum.homescreen",
+   "sources": [
+    "experiments/empty_device.py",
+    "site/collect.py",
+    "docs/knowledge/measurements.md"
+   ]
+  },
+  {
+   "name": "iconservicesagent",
+   "where": "device",
+   "brief": "IconServices' daemon, which draws app icons.",
+   "detail": "Without it each icon on the lab's home screen is a blank placeholder (home-run-1). It is 50.7 MB while it runs, starts only when asked, and allows being ended when idle.",
+   "runs": "With simctl.lightLazy its job is left on to be asked for, and it ran from boot in the costs journey's device (costs-default-1); the home screen journey keeps it on (home_device.ICON_JOBS).",
+   "job": "com.apple.iconservices.iconservicesagent",
+   "sources": [
+    "experiments/home_device.py",
+    "docs/knowledge/measurements.md",
+    "TODO.md"
+   ]
+  },
+  {
+   "name": "InputUI",
+   "where": "device",
+   "brief": "The keyboard's own process: the bar of suggestions, and in iOS 27 the keyboard arbiter.",
+   "detail": "UIKit draws the keyboard in the app, and InputUI shows the bar of suggestions above it as a scene in the app. It is a LaunchAngel: launchd starts it as soon as a process looks up the keyboard's service, which every app process does at launch. It is 73 to 74 MB after boot and 133 to 140 MB while an app types (kb-empty-7, -8, costs-before-1). In iOS 27 the arbiter in it must not be told which app is in front; such a call stopped it with a trap at every change of app until 5 December.",
+   "runs": "On with the keyboard (empty_device.KEYBOARD_JOBS, simctl.lightKeyboard, on by default), started at boot by the home-screen process's own launch; it cannot be made lazy. A whole Simulator runs it as one of iOS's own background apps.",
+   "job": "com.apple.InputUI",
+   "sources": [
+    "experiments/empty_device.py",
+    "docs/knowledge/host-facts.md",
+    "docs/knowledge/measurements.md"
+   ]
+  },
+  {
+   "name": "installcoordinationd",
+   "where": "device",
+   "brief": "The install coordinator, which installing an app needs.",
+   "detail": "CoreSimulator's bridge asks it when xcodebuild or simctl installs an app. Installing in the almost-empty device needs it, as found on 5 December. It was about 27 to 28 MB during a UI test (costs-default-1).",
+   "runs": "Kept on from boot in every almost-empty device the stand-in makes (light_device.TEST_JOBS).",
+   "job": "com.apple.installcoordinationd",
+   "sources": [
+    "scripts/light_device.py",
+    "docs/knowledge/techniques.md"
+   ]
+  },
+  {
+   "name": "installd",
+   "where": "device",
+   "brief": "The installer daemon; its bundle containers mark an app as installed.",
+   "detail": "Installing an app in the almost-empty device needs it with the install coordinator. An app counts as installed when installd's bundle container has its BundleMetadata.plist, and a container made with installd's metadata before a device's first boot is registered at that boot (bundle-1). It allows idle exit and starts again when next asked for (asks-empty-6).",
+   "runs": "Kept on from boot in every almost-empty device the stand-in makes (light_device.TEST_JOBS).",
+   "job": "com.apple.mobile.installd",
+   "sources": [
+    "scripts/light_device.py",
+    "docs/knowledge/techniques.md",
+    "docs/knowledge/host-facts.md"
+   ]
+  },
+  {
+   "name": "kbd",
+   "where": "device",
+   "brief": "A text input daemon that the landing page counts with the keyboard.",
+   "detail": "It is one of the jobs left on in the almost-empty device because they ran in a device where the tests pass; it was not tried off one by one. It was 38 MB while a UI test typed in an attrapp device (costs-default-1).",
+   "runs": "Kept on from boot in every almost-empty device the stand-in makes (light_device.TEST_JOBS).",
+   "job": "com.apple.TextInput.kbd",
+   "sources": [
+    "scripts/light_device.py"
+   ]
+  },
+  {
+   "name": "LimitedAccessPromptView",
+   "where": "device",
+   "brief": "ContactsUI's prompt for contacts' second step, an app of its own.",
+   "detail": "tccd asks for contacts in two steps, and the second is this prompt, shown as a remote alert. It writes the answer to tccd itself when it is tapped.",
+   "runs": "In an attrapp device the home-screen process starts it and gives it a remote-alert scene over the app, as SpringBoard does in a whole Simulator.",
+   "sources": [
+    "docs/knowledge/real-or-drawn.md",
+    "TODO.md",
+    "experiments/empty_device.py"
+   ]
+  },
+  {
+   "name": "liveactivitiesd",
+   "where": "device",
+   "brief": "ActivityKit's daemon, which tells its listeners of Live Activities.",
+   "detail": "An activity goes from the app through ActivityKit to liveactivitiesd, which told the lab's studio of a change 2 to 7 ms after the request. After 240 updates it calls an activity chatty and hands on at most one update a second. It tells a dismissed activity only as a content update.",
+   "runs": "It starts on events, so an almost-empty device does not have it; the lab's studio starts it (studio_device.ACTIVITY_JOBS). SimSlim's profile turns it off in a slim device (widgets).",
+   "job": "com.apple.liveactivitiesd",
+   "sources": [
+    "docs/knowledge/techniques.md",
+    "experiments/empty_device.py"
+   ]
+  },
+  {
+   "name": "locationd",
+   "where": "device",
+   "brief": "The location daemon, which also asks location's permission question.",
+   "detail": "An app that asks where it is, `simctl location` and `simctl privacy grant location` need it, 35 MB once an app asks (signals-empty-2). It asks its permission question through SpringBoard's alert service, and where nothing serves that it waits without end. It runs its motion code too, but a Simulator has no motion sensors, and it does not allow idle exit.",
+   "runs": "Kept on from boot in every almost-empty device since 5 December (light_device.TEST_JOBS); the home-screen process shows its questions.",
+   "job": "com.apple.locationd",
+   "sources": [
+    "scripts/light_device.py",
+    "docs/knowledge/host-facts.md",
+    "docs/knowledge/motion.md",
+    "docs/knowledge/measurements.md"
+   ]
+  },
+  {
+   "name": "logd",
+   "where": "device",
+   "brief": "One of the three logging jobs that keep a device's log.",
+   "detail": "With logd, diagnosticd and logd_helper on, the lab keeps the device's log of a run. The three cost about 14 to 28 MB together, logd about 7 to 10 MB (empty-device-6, costs-default-1).",
+   "runs": "On from boot in light and test devices (empty_device.LOG_JOBS), and in the shared device with simctl.sharedLog.",
+   "job": "com.apple.logd",
+   "sources": [
+    "experiments/empty_device.py",
+    "docs/knowledge/measurements.md"
+   ]
+  },
+  {
+   "name": "logd_helper",
+   "where": "device",
+   "brief": "One of the three logging jobs that keep a device's log.",
+   "detail": "With logd, diagnosticd and logd_helper on, the lab keeps the device's log of a run. The three cost about 14 to 28 MB together, logd_helper 2 to 7 MB (empty-device-6, costs-default-1).",
+   "runs": "On from boot in light and test devices (empty_device.LOG_JOBS), and in the shared device with simctl.sharedLog.",
+   "job": "com.apple.logd_helper",
+   "sources": [
+    "experiments/empty_device.py",
+    "docs/knowledge/measurements.md"
+   ]
+  },
+  {
+   "name": "lsd",
+   "where": "device",
+   "brief": "LaunchServices' daemon, which installing an app needs.",
+   "detail": "An install in the almost-empty device needs it, and FrontBoard's way to start an app from its identity needs it too. In the lab's first app device apps looked it up, did not find it, and drew the same. It is about 31 to 33 MB (costs-default-1).",
+   "runs": "Kept on from boot in every almost-empty device the stand-in makes (light_device.TEST_JOBS).",
+   "job": "com.apple.lsd",
+   "sources": [
+    "scripts/light_device.py",
+    "docs/knowledge/techniques.md"
+   ]
+  },
+  {
+   "name": "medialibraryd",
+   "where": "device",
+   "brief": "A daemon an app's own frameworks ask for; an almost-empty device starts it only when asked.",
+   "detail": "It is one of the daemons an app's own frameworks ask for, which start by themselves or on events in the runtime. A whole Simulator ran it at 36 MB (status-referee-1).",
+   "runs": "Started on demand: with simctl.lightLazy, on by default, a copy of its job under the lab's label lets launchd start it only when something asks for it (empty_device.FRAMEWORK_DAEMONS). SimSlim's profile turns it off in a slim device (photos).",
+   "job": "com.apple.medialibraryd",
+   "sources": [
+    "experiments/empty_device.py",
+    "scripts/light_device.py"
+   ]
+  },
+  {
+   "name": "mediaserverd",
+   "where": "device",
+   "brief": "A media daemon of a phone that does not run in a Simulator device.",
+   "detail": "The runtime's LaunchDaemons have no job for it, and what it does on a phone runs in the app.",
+   "runs": "Never runs in a Simulator device.",
+   "sources": [
+    "docs/knowledge/audio.md"
+   ]
+  },
+  {
+   "name": "MercuryPosterExtension",
+   "where": "device",
+   "brief": "An app extension of iOS's own that SpringBoard starts in a Simulator.",
+   "detail": "In a slim device with 70 more jobs unloaded it was one of five helpers that SpringBoard starts itself, 0.73 GB together (sim-floor-unload-1). A whole Simulator ran it at 75 to 92 MB (status-referee-1).",
+   "runs": "The lab's measurements show it only in whole and slim Simulators.",
+   "sources": [
+    "docs/knowledge/measurements.md"
+   ]
+  },
+  {
+   "name": "mobileassetd",
+   "where": "device",
+   "brief": "The daemon behind asset downloads, which starts at boot in an almost-empty device.",
+   "detail": "With its built-in download service it starts at boot in a new attrapp device and stays, some 100 MB, and who asks for them is not known (costs-before-1). It was 35 MB after boot (costs-default-1).",
+   "runs": "Started at boot by something not yet known; with simctl.lightLazy its job is left on to be asked for. SimSlim's profile turns it off in a slim device (other).",
+   "job": "com.apple.mobileassetd",
+   "sources": [
+    "TODO.md",
+    "site/collect.py"
+   ]
+  },
+  {
+   "name": "MobileGestaltHelper",
+   "where": "device",
+   "brief": "MobileGestalt's helper, which the install jobs need.",
+   "detail": "The install jobs of the almost-empty device need it on to work at all, as found on 5 December.",
+   "runs": "Kept on from boot in every almost-empty device the stand-in makes (light_device.TEST_JOBS).",
+   "job": "com.apple.mobilegestalt.xpc",
+   "sources": [
+    "scripts/light_device.py"
+   ]
+  },
+  {
+   "name": "MTLCompilerService",
+   "where": "device",
+   "brief": "A Metal helper that comes with a process that uses Metal; not a launch job.",
+   "detail": "It ran with every job but backboardd off, so it is not a launch job of its own. A process that uses Metal itself usually brings one with it, about 11 to 12 MB (empty-share-2, costs-default-1).",
+   "runs": "It comes with the processes that use Metal; no list keeps it.",
+   "sources": [
+    "docs/knowledge/techniques.md",
+    "docs/knowledge/measurements.md"
+   ]
+  },
+  {
+   "name": "nanoappregistryd",
+   "where": "device",
+   "brief": "Counted by the landing page among an Apple Watch's companion daemons.",
+   "detail": "The landing page names it under Apple Watch companions when it starts at a step of a journey.",
+   "runs": "The lab's notes do not say what starts it.",
+   "sources": [
+    "site/collect.py"
+   ]
+  },
+  {
+   "name": "nanobackupd",
+   "where": "device",
+   "brief": "Counted by the landing page among an Apple Watch's companion daemons.",
+   "detail": "The landing page names it under Apple Watch companions when it starts at a step of a journey.",
+   "runs": "The lab's notes do not say what starts it.",
+   "sources": [
+    "site/collect.py"
+   ]
+  },
+  {
+   "name": "nanomapscd",
+   "where": "device",
+   "brief": "One of an Apple Watch's companion daemons on the phone.",
+   "detail": "nanoregistrylaunchd starts it with the other watch companions, though its own job is off and no watch is paired. Together they were 378 MB at boot in a new almost-empty device and 260 MB a minute later (costs-before-1). With the launcher off none of them started, and nothing an app did missed them (costs-nowatch-1).",
+   "runs": "Off in new almost-empty devices since 8 December, unless simctl.lightWatch keeps nanoregistrylaunchd on. The shared device never had the launcher on.",
+   "sources": [
+    "experiments/empty_device.py",
+    "docs/knowledge/host-facts.md"
+   ]
+  },
+  {
+   "name": "nanoregistryd",
+   "where": "device",
+   "brief": "NanoRegistry's daemon, which answers questions about paired watches.",
+   "detail": "CoreSimulator's bridge asks it for paired watches first and answers `simctl status_bar` only after it has answered, in 0.7 s with it on and never without it. At boot it asks for nanoregistrylaunchd. It is about 34 to 35 MB.",
+   "runs": "Kept on with the status bar's jobs (empty_device.STATUS_JOBS) in light and test devices, and in the shared device with simctl.sharedStatusBar.",
+   "job": "com.apple.nanoregistryd",
+   "sources": [
+    "experiments/empty_device.py",
+    "docs/knowledge/techniques.md",
+    "scripts/shared_device.py"
+   ]
+  },
+  {
+   "name": "nanoregistrylaunchd",
+   "where": "device",
+   "brief": "The daemon that starts an Apple Watch's companion daemons on the phone.",
+   "detail": "nanoregistryd asks for it at boot, and it then starts ten watch companions though their own jobs are off: 378 MB at boot in a new almost-empty device and 260 MB a minute later (costs-before-1). With it off none of them started and nothing an app did missed them (costs-nowatch-1).",
+   "runs": "Off in new almost-empty devices since 8 December unless simctl.lightWatch is on (empty_device.WATCH_LAUNCHER); the shared device never had it on, and the lab's own xctest journeys with lazy start still leave it on.",
+   "job": "com.apple.nanoregistrylaunchd",
+   "sources": [
+    "experiments/empty_device.py",
+    "scripts/light_device.py",
+    "docs/knowledge/host-facts.md",
+    "TODO.md"
+   ]
+  },
+  {
+   "name": "nanosystemsettingsd",
+   "where": "device",
+   "brief": "One of an Apple Watch's companion daemons on the phone.",
+   "detail": "nanoregistrylaunchd starts it with the other watch companions, though its own job is off and no watch is paired. Together they were 378 MB at boot in a new almost-empty device and 260 MB a minute later (costs-before-1). With the launcher off none of them started, and nothing an app did missed them (costs-nowatch-1).",
+   "runs": "Off in new almost-empty devices since 8 December, unless simctl.lightWatch keeps nanoregistrylaunchd on. The shared device never had the launcher on.",
+   "sources": [
+    "experiments/empty_device.py",
+    "docs/knowledge/host-facts.md"
+   ]
+  },
+  {
+   "name": "nearbyd",
+   "where": "device",
+   "brief": "A daemon the Simulator runtime does not have.",
+   "detail": "The runtime has no nearbyd.",
+   "runs": "Never runs in a Simulator device.",
+   "sources": [
+    "docs/knowledge/peers.md"
+   ]
+  },
+  {
+   "name": "nfcd",
+   "where": "device",
+   "brief": "The NFC daemon of a phone; the runtime has no job for it, and the lab's library plays it.",
+   "detail": "CoreNFC is in the runtime as a file, but nfcd has no launch job. The lab's NFC library replaces the Simulator build's stubs of CoreNFC and answers in nfcd's place from tags described in a file.",
+   "runs": "Never runs in a device; the lab's library stands in for it inside the app.",
+   "sources": [
+    "docs/knowledge/nfc.md",
+    "docs/knowledge/real-or-drawn.md"
+   ]
+  },
+  {
+   "name": "notify-tool",
+   "where": "device",
+   "brief": "The lab's tool for changing a notification while it is shown.",
+   "detail": "It hands the notification server a push under an identifier of its own choosing and changes an app's banner style as Settings does. It holds CoreSimulatorBridge's entitlement for the first and Settings' for the second.",
+   "runs": "Run in the device by the lab's studio.",
+   "sources": [
+    "TODO.md",
+    "docs/knowledge/techniques.md"
+   ]
+  },
+  {
+   "name": "notifyd",
+   "where": "device",
+   "brief": "The daemon behind notify states and notifyutil in a device.",
+   "detail": "The install jobs need it to work at all, and CoreDevice's dtuhidd needs it. The device's notifyd keeps notify states such as the battery's, and drops a state when nothing in the device is registered for its name (state-opened-1). It is about 3 to 4 MB.",
+   "runs": "Kept on from boot in every almost-empty device the stand-in makes (light_device.TEST_JOBS). The shared device runs none, so `notifyutil` for a served device boots that device for real.",
+   "job": "com.apple.notifyd",
+   "sources": [
+    "scripts/light_device.py",
+    "docs/knowledge/phone-state.md",
+    "docs/knowledge/simctl-usage.md"
+   ]
+  },
+  {
+   "name": "NPKCompanionAgent",
+   "where": "device",
+   "brief": "One of an Apple Watch's companion daemons on the phone.",
+   "detail": "nanoregistrylaunchd starts it with the other watch companions, though its own job is off and no watch is paired. Together they were 378 MB at boot in a new almost-empty device and 260 MB a minute later (costs-before-1). With the launcher off none of them started, and nothing an app did missed them (costs-nowatch-1).",
+   "runs": "Off in new almost-empty devices since 8 December, unless simctl.lightWatch keeps nanoregistrylaunchd on. The shared device never had the launcher on.",
+   "sources": [
+    "experiments/empty_device.py",
+    "docs/knowledge/host-facts.md"
+   ]
+  },
+  {
+   "name": "nsurlsessiond",
+   "where": "device",
+   "brief": "The daemon that carries out background URL sessions.",
+   "detail": "A background session is its work, so a background task fails at once with -1 where its job is off. It holds CFNetwork's capture delegation yet wrote no archive entry for an app's download. With the lab's network library loaded into it, the library's rules and network kinds reached the download.",
+   "runs": "Off in an almost-empty device; a journey that needs background transfers turns its job on.",
+   "job": "com.apple.nsurlsessiond",
+   "sources": [
+    "docs/knowledge/network.md"
+   ]
+  },
+  {
+   "name": "pairedsyncd",
+   "where": "device",
+   "brief": "One of an Apple Watch's companion daemons on the phone.",
+   "detail": "nanoregistrylaunchd starts it with the other watch companions, though its own job is off and no watch is paired. Together they were 378 MB at boot in a new almost-empty device and 260 MB a minute later (costs-before-1). With the launcher off none of them started, and nothing an app did missed them (costs-nowatch-1).",
+   "runs": "Off in new almost-empty devices since 8 December, unless simctl.lightWatch keeps nanoregistrylaunchd on. The shared device never had the launcher on.",
+   "sources": [
+    "docs/knowledge/host-facts.md"
+   ]
+  },
+  {
+   "name": "pasted",
+   "where": "device",
+   "brief": "The pasteboard daemon.",
+   "detail": "It is one of the jobs left on in the almost-empty device because they ran in a device where the tests pass; it was not tried off one by one. It was about 29 to 31 MB in an attrapp device (costs-default-1).",
+   "runs": "Kept on from boot in every almost-empty device the stand-in makes (light_device.TEST_JOBS).",
+   "job": "com.apple.pasteboard.pasted",
+   "sources": [
+    "scripts/light_device.py"
+   ]
+  },
+  {
+   "name": "PhotosPicker",
+   "where": "device",
+   "brief": "The photo picker's view service.",
+   "detail": "FrontBoard starts it in the almost-empty device as in a whole Simulator, and its content needs the file provider daemon (views-empty-2, -3).",
+   "runs": "Started by FrontBoard when an app shows the photo picker.",
+   "sources": [
+    "docs/knowledge/host-facts.md"
+   ]
+  },
+  {
+   "name": "pkd",
+   "where": "device",
+   "brief": "PlugInKit's daemon, which an install over an installed app waits for.",
+   "detail": "RunningBoard asks it before it lets an app be replaced, so without it a second install into a new device failed. It is about 15 to 17 MB (costs-default-1).",
+   "runs": "Kept on from boot in every almost-empty device the stand-in makes (light_device.TEST_JOBS).",
+   "job": "com.apple.pluginkit.pkd",
+   "sources": [
+    "scripts/light_device.py",
+    "docs/knowledge/techniques.md"
+   ]
+  },
+  {
+   "name": "PosterBoard",
+   "where": "device",
+   "brief": "SpringBoard's wallpapers.",
+   "detail": "Something asks for it right after boot, and it then starts some twenty poster extensions; a device where it came up reached 1.8 GB (asks-empty-4). A whole Simulator ran it at 127 MB as one of iOS's own apps (status-referee-1).",
+   "runs": "Never on in an attrapp device: empty_device.NOT_ON_DEMAND keeps it off even with simctl.lightLazy. SimSlim's profile turns it off in a slim device (widgets).",
+   "job": "com.apple.PosterBoard",
+   "sources": [
+    "experiments/empty_device.py",
+    "docs/knowledge/measurements.md"
+   ]
+  },
+  {
+   "name": "PreviewShell",
+   "where": "device",
+   "brief": "An app of Xcode Previews that hosts scenes beside SpringBoard.",
+   "detail": "It links FrontBoard and SimFramebufferClient, but none of its 23 entitlements concerns the compositor, so it is no replacement for SpringBoard.",
+   "runs": "The lab read it in the runtime as a possible home screen and found it is not one.",
+   "sources": [
+    "docs/knowledge/techniques.md"
+   ]
+  },
+  {
+   "name": "profiled",
+   "where": "device",
+   "brief": "ManagedConfiguration's daemon, which writes the restrictions every keyboard reads.",
+   "detail": "An app's keyboard reads its MCMeta.plist at each drawing; without the daemon each read failed and the first keyboard in a new device did not settle. It is about 63 MB while it runs (light-created-empty-6).",
+   "runs": "On with the keyboard (empty_device.KEYBOARD_JOBS, simctl.lightKeyboard).",
+   "job": "com.apple.managedconfiguration.profiled",
+   "sources": [
+    "experiments/empty_device.py",
+    "docs/knowledge/host-facts.md"
+   ]
+  },
+  {
+   "name": "remindd",
+   "where": "device",
+   "brief": "A daemon an app's own frameworks ask for; an almost-empty device starts it only when asked.",
+   "detail": "It is one of the daemons an app's own frameworks ask for, which start by themselves or on events in the runtime. Before the copies, an app in the almost-empty device asked for it in vain (asks-empty-1). A whole Simulator ran it at 79 MB (status-referee-1).",
+   "runs": "Started on demand: with simctl.lightLazy, on by default, a copy of its job under the lab's label lets launchd start it only when something asks for it (empty_device.FRAMEWORK_DAEMONS). SimSlim's profile turns it off in a slim device (pim).",
+   "job": "com.apple.remindd",
+   "sources": [
+    "experiments/empty_device.py",
+    "scripts/light_device.py"
+   ]
+  },
+  {
+   "name": "runningboardd",
+   "where": "device",
+   "brief": "RunningBoard's daemon, which follows, keeps awake and ends processes.",
+   "detail": "FrontBoard takes a process that connects only when RunningBoard knows it, and it ends an app only for a client with the terminateprocess entitlement; without that, `simctl terminate` left the app running with nothing on the screen (terminate-1). It asks PlugInKit's daemon before it lets an app be replaced. Its suspending fails in a Simulator, so what it suspends stays.",
+   "runs": "On from boot in every attrapp device and the shared device (empty_device.APP_JOBS); it does not allow idle exit.",
+   "job": "com.apple.runningboardd",
+   "sources": [
+    "experiments/empty_device.py",
+    "docs/knowledge/techniques.md"
+   ]
+  },
+  {
+   "name": "SafariViewService",
+   "where": "device",
+   "brief": "The Safari view's view service.",
+   "detail": "FrontBoard starts it in the almost-empty device as in a whole Simulator (views-empty-2, -3).",
+   "runs": "Started by FrontBoard when an app shows a Safari view.",
+   "sources": [
+    "docs/knowledge/host-facts.md"
+   ]
+  },
+  {
+   "name": "Scanner",
+   "where": "device",
+   "brief": "The lab's code reader app, used for the camera stand-in.",
+   "detail": "Without the lab's camera library it is told it may not use the camera and shows nothing (camera-run-3). With it, it read a QR code and an EAN-13 from pictures the Mac sent at 0.63 GB, and its three UI tests passed at 0.86 GB.",
+   "runs": "One of the lab's test apps; the home-screen process puts the camera library into every app it opens.",
+   "sources": [
+    "TODO.md",
+    "LOG.md"
+   ]
+  },
+  {
+   "name": "securityd",
+   "where": "device",
+   "brief": "The keychain's daemon.",
+   "detail": "Without it every keychain call of an app answered -25291, no keychain (keychain-shared-1). In the almost-empty device a keychain item was added, read, changed and deleted, and was there after the app started again. It is about 26 to 27 MB and allows idle exit (asks-empty-6).",
+   "runs": "Kept on from boot in every almost-empty device the stand-in makes (light_device.TEST_JOBS). The shared device keeps it too (shared_device.KEYCHAIN_JOBS), and the devices served from it share its keychain.",
+   "job": "com.apple.securityd",
+   "sources": [
+    "scripts/shared_device.py",
+    "scripts/light_device.py",
+    "docs/knowledge/techniques.md"
+   ]
+  },
+  {
+   "name": "sharingd",
+   "where": "device",
+   "brief": "The sharing daemon behind the share sheet.",
+   "detail": "The share sheet's view service asks for it, and without it the sheet showed an empty card (views-empty-2). It has its list of extensions some 300 ms after it starts, so the first sheet after a start can miss an app's extension. A Simulator runs it from boot at about 110 MB.",
+   "runs": "Started on demand: with simctl.lightLazy, on by default, a copy of its job under the lab's label lets launchd start it only when something asks for it (empty_device.FRAMEWORK_DAEMONS). The home-screen process wakes it when an app with a share extension is installed or starts; SimSlim's profile leaves it on in a slim device.",
+   "job": "com.apple.sharingd",
+   "sources": [
+    "experiments/empty_device.py",
+    "docs/knowledge/techniques.md",
+    "profiles/light-slim.json"
+   ]
+  },
+  {
+   "name": "SharingUIService",
+   "where": "device",
+   "brief": "The share sheet's view service.",
+   "detail": "FrontBoard starts it in the almost-empty device as in a whole Simulator, and its content needs sharingd. It was 141 MB with the share sheet up (extprobe-empty-2).",
+   "runs": "Started by FrontBoard when an app shows the share sheet.",
+   "sources": [
+    "docs/knowledge/host-facts.md",
+    "docs/knowledge/measurements.md"
+   ]
+  },
+  {
+   "name": "Signals",
+   "where": "device",
+   "brief": "The lab's test app for location, notifications and pushes.",
+   "detail": "In the costs journey it is installed and opened, asks for location and notifications itself, which the device answers, and gets a push sent with simctl. The landing page counts it as an app that was shown.",
+   "runs": "One of the lab's test apps, opened in the costs journey.",
+   "sources": [
+    "experiments/costs_device.py",
+    "site/collect.py"
+   ]
+  },
+  {
+   "name": "SimulacrumProbe",
+   "where": "device",
+   "brief": "The lab's SwiftUI probe app.",
+   "detail": "It exercises SwiftUI over UIKit: a counter, text input, navigation, a sheet, a scrolling list and web content. Its scene was on the screen 1.2 to 1.4 s after `simctl spawn`, at 18 to 24 MB in an attrapp device. With nobody answering its first question in an early lab device it grew to 3.7 GB in three minutes (app-shell-1).",
+   "runs": "One of the lab's test apps, used in its journeys and previews.",
+   "sources": [
+    "LOG.md",
+    "docs/knowledge/measurements.md"
+   ]
+  },
+  {
+   "name": "Spotlight",
+   "where": "device",
+   "brief": "One of iOS's own apps, running in the background of a whole Simulator.",
+   "detail": "A whole Simulator booted with ThreadingMobile's demo ran it at 131 MB, one of four of iOS's apps in the background (status-referee-1). In a slim device it was one of five helpers that SpringBoard starts itself (sim-floor-unload-1).",
+   "runs": "The lab's measurements show it only in whole and slim Simulators.",
+   "sources": [
+    "docs/knowledge/measurements.md"
+   ]
+  },
+  {
+   "name": "SpringBoard",
+   "where": "device",
+   "brief": "The home screen: Apple's SpringBoard in a whole Simulator, the lab's home-screen process in attrapp devices.",
+   "detail": "In a whole or slim Simulator, Apple's SpringBoard runs the notification servers, owns the services for the keyboard arbiter, the system's alerts and remote alerts, and sets the rules for keys and buttons; it weighed 183 to 257 MB (signals-slim-1, sim-floor-minimize-2). In an attrapp device the lab's home-screen process takes its place, its services and its bundle identifier, and FrontBoard in it puts each app's scene on the screen under its own status bar. That process is about 17 to 25 MB, more with accessibility on, and it ends an app that grows past 2048 MB.",
+   "runs": "In an attrapp device the lab's launch job dev.scratch.simulacrum.homescreen runs it at load and Apple's job stays off; a whole or slim Simulator runs Apple's own.",
+   "job": "com.apple.SpringBoard",
+   "sources": [
+    "scripts/light_device.py",
+    "site/collect.py",
+    "docs/knowledge/host-facts.md",
+    "docs/knowledge/techniques.md"
+   ]
+  },
+  {
+   "name": "STExtractionService",
+   "where": "device",
+   "brief": "A service the landing page counts among asset downloads.",
+   "detail": "The landing page names it under asset downloads when it starts at a step of a journey. It was about 8 MB from boot in an attrapp device (costs-default-1).",
+   "runs": "It ran from boot in the costs journey's almost-empty device.",
+   "sources": [
+    "site/collect.py"
+   ]
+  },
+  {
+   "name": "storekitd",
+   "where": "device",
+   "brief": "A daemon an app's own frameworks ask for; an almost-empty device starts it only when asked.",
+   "detail": "It is one of the daemons an app's own frameworks ask for, which start by themselves or on events in the runtime. A whole Simulator ran it at 38 MB (status-referee-1).",
+   "runs": "Started on demand: with simctl.lightLazy, on by default, a copy of its job under the lab's label lets launchd start it only when something asks for it (empty_device.FRAMEWORK_DAEMONS). SimSlim's profile turns it off in a slim device (store).",
+   "job": "com.apple.storekitd",
+   "sources": [
+    "experiments/empty_device.py",
+    "scripts/light_device.py"
+   ]
+  },
+  {
+   "name": "symptomsd",
+   "where": "device",
+   "brief": "A daemon the Simulator runtime does not have.",
+   "detail": "The runtime has no symptomsd.",
+   "runs": "Never runs in a Simulator device.",
+   "sources": [
+    "docs/knowledge/peers.md"
+   ]
+  },
+  {
+   "name": "SystemProbe",
+   "where": "device",
+   "brief": "The lab's test app for the system's alerts, banners and buttons.",
+   "detail": "Its banner tests pass in the slim device, with SpringBoard, and in the almost-empty one. All eleven of its UI tests passed in the almost-empty device at 1.81 GB at the heaviest (banners-empty-all-1).",
+   "runs": "One of the lab's test apps, run with xcodebuild.",
+   "sources": [
+    "TODO.md"
+   ]
+  },
+  {
+   "name": "systemsoundserver-simd",
+   "where": "device",
+   "brief": "The runtime's one audio job, which plays system sounds.",
+   "detail": "It plays system sounds in a process of its own.",
+   "runs": "With simctl.lightLazy its job is among those left on to be asked for.",
+   "job": "com.apple.audio.systemsoundserver-simd",
+   "sources": [
+    "docs/knowledge/audio.md"
+   ]
+  },
+  {
+   "name": "systemstatusd",
+   "where": "device",
+   "brief": "The status daemon, which holds status bar values such as simctl status_bar's.",
+   "detail": "CoreSimulator's bridge publishes `simctl status_bar` values to it as the status-bar-overrides domain, which it hands only to a process entitled to that domain. A bar set this way stayed set after idle exit had ended it (idle-bar-1). It is about 24 MB.",
+   "runs": "Kept on with the status bar's jobs (empty_device.STATUS_JOBS), and in the shared device with simctl.sharedStatusBar.",
+   "job": "com.apple.systemstatusd",
+   "sources": [
+    "experiments/empty_device.py",
+    "docs/knowledge/techniques.md"
+   ]
+  },
+  {
+   "name": "SystemStatusUI",
+   "where": "device",
+   "brief": "The status bar's code, which attrapp monitor counts as the system's own interface.",
+   "detail": "In an attrapp device its code runs inside the home-screen process, where it lays `simctl status_bar` values over the bar.",
+   "runs": "Not a process of its own in an attrapp device.",
+   "sources": [
+    "scripts/monitor.py",
+    "experiments/empty_device.py"
+   ]
+  },
+  {
+   "name": "tccd",
+   "where": "device",
+   "brief": "The daemon that asks apps' permission questions: contacts, photos, calendars, microphone, motion, tracking.",
+   "detail": "It shows a question as a CFUserNotification at SpringBoard's alert service and names its buttons; where nothing serves that, it denies contacts and photos at once (asks-empty-1). It asks one question at a time, the next the moment the last is answered, and contacts in two steps, the second through a remote alert. The install jobs need it to work at all, and it allows idle exit.",
+   "runs": "Kept on from boot in every almost-empty device the stand-in makes (light_device.TEST_JOBS). The home-screen process shows its questions and, with simctl.lightPermissionAnswer at allow or deny, answers one that nobody taps within 10 seconds.",
+   "job": "com.apple.tccd",
+   "sources": [
+    "docs/knowledge/host-facts.md",
+    "scripts/light_device.py"
+   ]
+  },
+  {
+   "name": "testmanagerd",
+   "where": "device",
+   "brief": "XCTest's test daemon in the device.",
+   "detail": "An app under test finds it, and a UI test's runner has it switch automation mode on, load accessibility, start the app and read and touch it. It turns automation and application accessibility on when UI tests start and off when they end. It was about 51 MB during a UI test (costs-default-1).",
+   "runs": "Its job is in the runtime's Developer folder, which the lab's lists never switch off, so it starts on demand in an attrapp device.",
+   "job": "com.apple.testmanagerd",
+   "sources": [
+    "docs/knowledge/techniques.md",
+    "docs/knowledge/host-facts.md"
+   ]
+  },
+  {
+   "name": "ThreadingMobile",
+   "where": "device",
+   "brief": "A real app the lab runs as a reference, with its demo conversation.",
+   "detail": "Its unchanged Simulator build runs in an attrapp device at about 28 to 32 MB, and its scene is on the screen 2.3 to 3.7 s after `simctl spawn`. Five copies ran in one device at 0.51 GB, about 40 MB for each after the first. Copies under one bundle identifier are told apart by process.",
+   "runs": "An app the lab installs and opens in its devices and previews.",
+   "sources": [
+    "experiments/empty_device.py",
+    "docs/knowledge/measurements.md",
+    "docs/knowledge/techniques.md"
+   ]
+  },
+  {
+   "name": "trustd",
+   "where": "device",
+   "brief": "A daemon the install jobs need to work at all.",
+   "detail": "It is one of the jobs left on in the almost-empty device because they ran in a device where the tests pass; it was not tried off one by one. The landing page counts it with permissions and the keychain. It was about 12 MB in an attrapp device (costs-default-1).",
+   "runs": "Kept on from boot in every almost-empty device the stand-in makes (light_device.TEST_JOBS).",
+   "job": "com.apple.trustd",
+   "sources": [
+    "scripts/light_device.py"
+   ]
+  },
+  {
+   "name": "uikitdraw",
+   "where": "device",
+   "brief": "The lab's test program for drawing UIKit as a home-screen process.",
+   "detail": "Run as the home-screen process with only the compositor and the preferences daemon on, it showed a screen of UIKit views with glass on the device's own screenshot, at 15 MB (home-own-8).",
+   "runs": "Built and started by the lab's `empty_device.py home` action.",
+   "sources": [
+    "docs/knowledge/measurements.md"
+   ]
+  },
+  {
+   "name": "usernotificationsd",
+   "where": "device",
+   "brief": "The daemon an app's notification centre talks to.",
+   "detail": "`simctl push` reaches it through CoreSimulator's bridge too, and it asks the notification server, which SpringBoard runs, for the rest; alone it serves no app. The notification server starts it as it starts, about 17 s into a boot, at 64 MB (costs-before-1). It can come up late after a boot, so an app's first calls fail with error 4099.",
+   "runs": "On with notifications (empty_device.NOTIFICATION_JOBS, simctl.lightNotifications, on by default), started by the notification server in the home-screen process; idle exit ends it after a minute until an app asks again.",
+   "job": "com.apple.usernotificationsd",
+   "sources": [
+    "experiments/empty_device.py",
+    "docs/knowledge/host-facts.md",
+    "scripts/light_device.py"
+   ]
+  },
+  {
+   "name": "webinspectord",
+   "where": "device",
+   "brief": "WebKit's inspector daemon.",
+   "detail": "Its Network domain records a web view's loads, intercepts them and emulates conditions, which makes it the way left to a web view's traffic; not tried. It was about 10 MB from boot in an attrapp device (costs-default-1).",
+   "runs": "It ran from boot in the costs journey's almost-empty device; with simctl.lightLazy its job is left on to be asked for.",
+   "sources": [
+    "docs/knowledge/network.md"
+   ]
+  },
+  {
+   "name": "WidgetRenderer_Activities",
+   "where": "device",
+   "brief": "The system's renderer that draws Live Activities' views.",
+   "detail": "It draws the view that chronod had an app's widget extension make of a Live Activity's content, for the Lock Screen and the Dynamic Island. It is one of two renderer apps, with WidgetRenderer_Default.",
+   "runs": "It runs in a device booted with the lab's studio library, which starts liveactivitiesd and chronod.",
+   "sources": [
+    "docs/knowledge/real-or-drawn.md",
+    "TODO.md"
+   ]
+  },
+  {
+   "name": "WidgetRenderer_Default",
+   "where": "device",
+   "brief": "One of the system's two renderer apps for widgets and activities.",
+   "detail": "A whole Simulator ran it at 88 MB as one of iOS's own apps in the background (status-referee-1). In a slim device it was one of five helpers that SpringBoard starts itself (sim-floor-unload-1).",
+   "runs": "The lab's measurements show it in whole and slim Simulators, not in attrapp devices.",
+   "sources": [
+    "docs/knowledge/measurements.md",
+    "TODO.md"
+   ]
+  },
+  {
+   "name": "xctest",
+   "where": "device",
+   "brief": "A test process name that attrapp monitor counts among tests.",
+   "detail": "attrapp monitor counts it among tests, as it does any process whose name ends in -Runner.",
+   "runs": "Counted as a test process; the lab's notes do not say what starts it.",
+   "sources": [
+    "scripts/monitor.py"
+   ]
+  },
+  {
+   "name": "XCTestAgent",
+   "where": "device",
+   "brief": "A test process name that attrapp monitor counts among tests.",
+   "detail": "attrapp monitor counts it among tests, as it does any process whose name ends in -Runner.",
+   "runs": "Counted as a test process; the lab's notes do not say what starts it.",
+   "sources": [
+    "scripts/monitor.py"
+   ]
+  },
+  {
+   "name": "XCTProbe",
+   "where": "device",
+   "brief": "The lab's test fixture app for xcodebuild's unit and UI tests.",
+   "detail": "Its UI test that types runs through xcodebuild in the costs journey. Without the keyboard, a tap in its text field made it grow by about 50 MB a second to 2.1 GB (xctest-empty-9). It was 49 to 67 MB during UI tests (costs-default-1).",
+   "runs": "Installed and run by xcodebuild in the lab's test journeys.",
+   "sources": [
+    "experiments/costs_device.py",
+    "docs/knowledge/measurements.md"
+   ]
+  },
+  {
+   "name": "XCTProbeUITests-Runner",
+   "where": "device",
+   "brief": "The runner app of the lab's UI tests.",
+   "detail": "A UI test's runner is an app of its own, started off the screen with no scene, which has the test daemon switch automation on and drive the app under test. Two copies of one app cannot be driven by XCTest in one device: the second runner exits before connecting (same-device-1). It was about 51 MB (costs-default-1).",
+   "runs": "Started by xcodebuild through the home-screen process, which starts it in the background as SpringBoard does.",
+   "sources": [
+    "docs/knowledge/techniques.md",
+    "scripts/monitor.py"
+   ]
+  },
+  {
+   "name": "XCTRunner",
+   "where": "device",
+   "brief": "A test process name that attrapp monitor counts among tests.",
+   "detail": "attrapp monitor counts it among tests, as it does any process whose name ends in -Runner.",
+   "runs": "Counted as a test process; the lab's notes do not say what starts it.",
+   "sources": [
+    "scripts/monitor.py"
+   ]
+  }
+ ]
+}

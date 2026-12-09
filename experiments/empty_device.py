@@ -140,6 +140,47 @@ def footprint(pid):
     return round(int.from_bytes(buffer.raw[72:80], "little") / 1e6, 1)
 
 
+def started(pid):
+    """When a process started, in seconds since 1970 to the microsecond (proc_bsdinfo's pbi_start_tvsec and
+    pbi_start_tvusec); None when it is gone."""
+    buffer = ctypes.create_string_buffer(136)
+    if libproc.proc_pidinfo(pid, 3, 0, buffer, 136) != 136:     # PROC_PIDTBSDINFO
+        return None
+    return int.from_bytes(buffer.raw[120:128], "little") + int.from_bytes(buffer.raw[128:136], "little") / 1e6
+
+
+# CoreSimulator starts a device's render server and its three Metal hosts on the Mac just before the device's
+# launchd_sim, all four within a quarter of a second of it (four devices on 9 December: 0.21 to 0.23 s), and says
+# nowhere else whose they are: not in their arguments, their environment or their open files.
+BOOT_HELPERS = ("SimRenderServer", "SimMetalHost")
+DEVICE_PATH = re.compile(r"/(?:CoreSimulator/Devices|XCTestDevices)/([0-9A-F]{8}-(?:[0-9A-F]{4}-){3}[0-9A-F]{12})/")
+
+
+def owners(everything, start=None):
+    """Whose each of CoreSimulator's helpers on the Mac is: {pid: udid}, or None for a helper that is no running
+    device's. A render server and its Metal hosts are the device whose launchd_sim started within a second after them.
+    Another helper (sound, a stream, a launch host) starts when it is first wanted, so it is put down to a device only
+    when a single one runs. `start` gives a process's start time; `started` unless given."""
+    start = start or started
+    devices = {}
+    for pid, (_, name, arguments) in everything.items():
+        found = DEVICE_PATH.search(arguments) if name.startswith("launchd_sim") else None
+        booted = start(pid) if found else None
+        if booted is not None:
+            devices[found.group(1)] = booted
+    whose = {}
+    for pid, (_, name, _) in everything.items():
+        if not name.startswith(MAC_SIDE) or name.startswith("launchd_sim"):
+            continue
+        if name.startswith(BOOT_HELPERS):
+            at = start(pid)
+            after = [(booted - at, udid) for udid, booted in devices.items() if at is not None and 0 <= booted - at <= 1.0]
+            whose[pid] = min(after)[1] if after else None
+        else:
+            whose[pid] = next(iter(devices)) if len(devices) == 1 else None
+    return whose
+
+
 class Timebase(ctypes.Structure):
     _fields_ = [("numer", ctypes.c_uint32), ("denom", ctypes.c_uint32)]
 
@@ -289,15 +330,17 @@ def processes():
 
 
 def weigh(udid, before=None):
-    """What runs for the device: under its launchd_sim, and the helpers on the Mac that came with the boot.
+    """What runs for the device: under its launchd_sim, and the helpers on the Mac that are its own.
 
-    The helpers do not say whose they are. There is one SimRenderServer for each device that has a screen
-    up, in any device set, so with a single one on the Mac all helpers are this device's. With more, the
-    helpers that were not there before the boot are taken; that misses the ones that were, which happens
-    when the device is shown in Threading's panel or was rebooted within seconds.
+    The helpers do not say whose they are. A render server and its three Metal hosts are the device's whose
+    launchd_sim started just after them (`owners`), so another device booted meanwhile, by another session or by
+    xcodebuild, no longer counts here: until 9 December the helpers that were not there before the boot were taken,
+    which twice added another device's four to the shared route's journey (TODO T57). A helper that starts when it is
+    wanted, for sound or a stream, is taken when it is this device's or, with several devices up, when it is new
+    since `before`.
     """
     everything = processes()
-    alone = sum(1 for _, name, _ in everything.values() if name.startswith("SimRenderServer")) <= 1
+    whose = owners(everything)
     roots = [pid for pid, (_, name, arguments) in everything.items() if name.startswith("launchd_sim") and f"/Devices/{udid}/" in arguments]
     inside, queue = {}, list(roots)
     while queue:
@@ -307,8 +350,9 @@ def weigh(udid, before=None):
                 inside[pid] = name
                 queue.append(pid)
     outside = {pid: name for pid, (_, name, arguments) in everything.items()
-               if pid in roots or (any(name.startswith(helper) for helper in MAC_SIDE) and not name.startswith("launchd_sim") and pid not in inside
-                                   and (alone or before is None or pid not in before))
+               if pid in roots or (pid in whose and pid not in inside
+                                   and (whose[pid] == udid or (whose[pid] is None and not name.startswith(BOOT_HELPERS)
+                                                               and (before is None or pid not in before))))
                or (udid in arguments and pid not in inside and not name.startswith(("ps", "python", "Python", "simctl", "xcrun"))
                    and name not in ("bash", "zsh", "sh"))}     # a shell whose command line names the device is whoever is asking
     rows = lambda group: sorted(({"name": name, "megabytes": footprint(pid) or 0, "pid": pid} for pid, name in group.items()), key=lambda r: -r["megabytes"])

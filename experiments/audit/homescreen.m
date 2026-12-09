@@ -252,10 +252,24 @@
 - (NSArray *)allInstalledApplications;
 - (NSString *)displayName;
 - (BOOL)openApplicationWithBundleID:(NSString *)identifier;
-@end
-
-@interface UIImage (NotInTheSDK)
-+ (UIImage *)_applicationIconImageForBundleIdentifier:(NSString *)identifier format:(int)format scale:(CGFloat)scale;
+- (instancetype)initWithScreenType:(NSUInteger)type;
+- (instancetype)initWithApplicationWithBundleIdentifier:(NSString *)bundle;
+- (instancetype)initWithConfigurationOptions:(NSUInteger)options listLayoutProvider:(id)provider;
+- (void)setIcon:(id)icon;
+- (id)icon;
+- (NSString *)applicationBundleID;
+- (NSString *)displayNameForLocation:(NSString *)location;
+- (void)setLocation:(NSString *)location;
+- (void)setLegibilitySettings:(id)settings;
+- (id)legibilitySettings;
++ (id)defaultLegibilitySettings;
++ (id)legibilitySettingsForLegibilitySettings:(id)settings;
++ (id)colorBoxesForImage:(UIImage *)image;
+- (UIColor *)averageColor;
+- (double)contrast;
++ (id)legibilityEnvironmentForAverageColor:(UIColor *)color contrast:(double)contrast;
+- (CGSize)iconImageSize;
+- (CGRect)iconImageFrame;
 @end
 
 static void Say(NSString *step, id detail) {
@@ -290,6 +304,7 @@ static UIEdgeInsets Insets(NSObject *wrapper) {
 static NSObject *edgeInfo, *displayShape;
 static double cornerRadius;
 static NSUInteger artworkSubtype;
+static NSInteger deviceScreenType = -1;             // SpringBoardHome's screen type, which its grid of icons is laid out by
 
 // `configuration` is FrontBoard's description of the main display. The screen type is asked with it rather than
 // with SBHScreenTypeForCurrentDevice, which outside SpringBoard asks UIKit's main screen: this runs while UIKit
@@ -314,6 +329,7 @@ static void AskScreenFacts(NSObject *configuration) {
     NSObject *device = [NSClassFromString(@"UISMutableDeviceContext") defaultContext];
     [device setDeviceInfoValue:@(deviceRadius()) forKey:(__bridge NSString *)*radiusKey];
     NSUInteger type = screenType(device, display);
+    deviceScreenType = type;
     edgeInfo = [info sbh_displayEdgeInfoForScreenType:type];
     cornerRadius = radius ? radius(type) : 0;
     NSString *shape = NSBundle.mainBundle.infoDictionary[@"SimulacrumDisplayShapes"][@(type).stringValue];
@@ -838,9 +854,9 @@ static RemoteAlerts *remoteAlerts;
 
 // The page (TODO T56). Without HOMESCREEN_PAGE it is one colour, the system's background. With HOMESCREEN_PAGE=attrapp
 // it has attrapp's own background, and in a device of an agent's own (HOMESCREEN_ONE_APP) the installed apps on it in
-// a grid, each with the icon iOS draws for it and its name, opened with a tap. The background and the grid are the
-// lab's drawing (real-or-drawn.md); the icons are IconServices', as SpringBoard's are; a tap opens the app the way
-// `simctl launch` does, through FrontBoard's open-application service, which brings the request back to this process.
+// a grid, each in SpringBoard's own icon view, opened with a tap. The background and the grid are the lab's drawing
+// (real-or-drawn.md); each icon with its name is SpringBoardHome's, as on SpringBoard's pages; a tap opens the app the
+// way `simctl launch` does, through FrontBoard's open-application service, which brings the request back to this process.
 // The shared device shows the background alone, so that a served device's picture of its home screen is still its
 // screen: the apps on that screen are every served device's.
 static BOOL HiddenApp(NSString *bundle);
@@ -907,64 +923,56 @@ static CGImageRef Wallpaper(CGSize size, BOOL dark) {
     return drawn;
 }
 
-// An installed app on the page: its icon as IconServices draws it for a home screen (UIKit's icon format 2,
-// ImageDescriptor.HomeScreen), and its name under it. The icon dims while it is pressed.
-@interface AppTile : UIControl
-- (instancetype)initWithBundle:(NSString *)bundle name:(NSString *)name dark:(BOOL)dark;
-@property (nonatomic, readonly) CGFloat iconSize;
-@end
-
-@implementation AppTile {
-    NSString *_bundle;
-    UIImageView *_icon;
-    UILabel *_name;
-}
-
-- (instancetype)initWithBundle:(NSString *)bundle name:(NSString *)name dark:(BOOL)dark {
-    if (!(self = [super initWithFrame:CGRectZero])) return nil;
-    _bundle = bundle;
-    _icon = [[UIImageView alloc] initWithImage:[UIImage _applicationIconImageForBundleIdentifier:bundle format:2 scale:UIScreen.mainScreen.scale]];
-    _name = [UILabel new];
-    _name.text = name;
-    _name.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
-    _name.textAlignment = NSTextAlignmentCenter;
-    _name.lineBreakMode = NSLineBreakByTruncatingTail;
-    _name.textColor = dark ? UIColor.whiteColor : RGB(0x0e0e0c);
-    if (dark) {
-        _name.layer.shadowColor = UIColor.blackColor.CGColor;
-        _name.layer.shadowOpacity = 0.5;
-        _name.layer.shadowRadius = 1.5;
-        _name.layer.shadowOffset = CGSizeMake(0, 0.5);
+// The names on the page, made legible on its background as a wallpaper's are: PosterLegibilityKit's colour boxes give
+// the background's average colour and contrast, from which its legibility environment has UIKit's legibility provider
+// choose the style, dark names on a light page and light ones on a dark page; SpringBoardHome takes that as its own
+// legibility settings. (The environment made straight from a picture raises in iOS 27.2: it sends
+// initWithVariant:colorBoxes:, which its variant context does not have.) SpringBoardHome's default is the fallback.
+static id LegibilityOn(CGImageRef wallpaper) {
+    dlopen("/System/Library/PrivateFrameworks/PosterLegibilityKit.framework/PosterLegibilityKit", RTLD_NOW);
+    Class settings = NSClassFromString(@"SBHLegibilitySettings");
+    @try {
+        NSObject *boxes = [NSClassFromString(@"PLKColorBoxes") colorBoxesForImage:[UIImage imageWithCGImage:wallpaper]];
+        NSObject *environment = [NSClassFromString(@"PLKLegibilityEnvironmentBuilder") legibilityEnvironmentForAverageColor:[boxes averageColor] contrast:[boxes contrast]];
+        id chosen = [environment legibilitySettings];
+        if (chosen) return [settings legibilitySettingsForLegibilitySettings:chosen];
+    } @catch (NSException *exception) {
+        Say(@"home screen legibility", @{@"raised": exception.reason ?: exception.name});
     }
-    _icon.userInteractionEnabled = _name.userInteractionEnabled = NO;
-    [self addSubview:_icon];
-    [self addSubview:_name];
-    self.isAccessibilityElement = YES;
-    self.accessibilityLabel = name;
-    self.accessibilityTraits = UIAccessibilityTraitButton;
-    [self addTarget:self action:@selector(open) forControlEvents:UIControlEventTouchUpInside];
-    return self;
+    return [settings defaultLegibilitySettings];
 }
 
-- (CGFloat)iconSize {
-    return _icon.image.size.width > 0 ? _icon.image.size.width : 60;
+// Where an icon is, in SpringBoardHome's words: on the home screen's pages, its root folder. An NSString constant.
+static NSString *RootLocation(void) {
+    void **root = dlsym(RTLD_DEFAULT, "SBIconLocationRoot");
+    return root ? (__bridge NSString *)*root : nil;
 }
 
-- (void)layoutSubviews {
-    [super layoutSubviews];
-    CGFloat size = self.iconSize, width = self.bounds.size.width;
-    _icon.frame = CGRectMake((width - size) / 2, 0, size, size);
-    _name.frame = CGRectMake(0, size + 6, width, 15);
+// An installed app on the page: SpringBoard's own icon view (SpringBoardHome's SBIconView) for SpringBoardHome's icon of
+// an installed app, made by its bundle identifier as the runtime's CarPlay settings make theirs (an initializer that
+// raises in SpringBoard itself). The view draws what SpringBoard's does, by SpringBoardHome's grid for this screen type:
+// the app's icon from IconServices, its name under it, and a pressed icon. A tap comes back to the page, its action
+// delegate (iconTapped:).
+static UIView *IconView(NSString *bundle, id layout, id legibility, id delegate) {
+    id icon = nil;
+    @try {
+        icon = [[NSClassFromString(@"SBHApplicationIcon") alloc] initWithApplicationWithBundleIdentifier:bundle];
+    } @catch (NSException *exception) {
+        Say(@"home screen icon", @{@"bundle": bundle, @"raised": exception.reason ?: exception.name});
+    }
+    UIView *view = [[NSClassFromString(@"SBIconView") alloc] initWithConfigurationOptions:0 listLayoutProvider:layout];
+    if (!icon || !view) return nil;
+    if (RootLocation()) [view setLocation:RootLocation()];
+    [view setIcon:icon];
+    [view setDelegate:delegate];
+    if (legibility) [view setLegibilitySettings:legibility];
+    return view;
 }
 
-- (void)setHighlighted:(BOOL)highlighted {
-    [super setHighlighted:highlighted];
-    _icon.alpha = highlighted ? 0.6 : 1;
-}
-
-- (void)open {
-    NSString *bundle = _bundle;
-    Say(@"home screen tap", bundle);
+// Opens an app as a tap on its icon on SpringBoard's pages does.
+static void OpenApp(NSString *bundle) {
+    Say(@"home screen tap", bundle ?: @"");
+    if (!bundle) return;
     // Asked off the main thread: FrontBoard brings the request to this process's main thread to be answered.
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         Class class = NSClassFromString(@"LSApplicationWorkspace");
@@ -975,13 +983,13 @@ static CGImageRef Wallpaper(CGSize size, BOOL dark) {
     });
 }
 
-@end
-
 @implementation Home {
     UIView *_apps;                                   // the grid, in a device of an agent's own
     id _library;                                     // FrontBoard's library of installed apps, as SpringBoard's is
     NSArray *_watchers;
     NSString *_shown;                                // the size and appearance of the background on the page
+    id _layout;                                      // SpringBoardHome's layout of a page of icons for this screen
+    id _legibility;                                  // how the names are drawn on the background
 }
 
 - (void)loadView {
@@ -991,6 +999,9 @@ static CGImageRef Wallpaper(CGSize size, BOOL dark) {
     if (!AttrappPage()) return;
     view.layer.contentsGravity = kCAGravityResizeAspectFill;
     if (getenv("HOMESCREEN_ONE_APP")) {
+        dlopen("/System/Library/PrivateFrameworks/SpringBoardHome.framework/SpringBoardHome", RTLD_NOW);
+        Class provider = NSClassFromString(@"SBHDefaultIconListLayoutProvider");
+        _layout = deviceScreenType >= 0 ? [[provider alloc] initWithScreenType:deviceScreenType] : [provider new];
         _apps = [[UIView alloc] initWithFrame:view.bounds];
         [view addSubview:_apps];
         [self watchApps];
@@ -1045,10 +1056,19 @@ static CGImageRef Wallpaper(CGSize size, BOOL dark) {
 
 - (void)reloadApps {
     if (!_apps) return;
-    for (UIView *tile in _apps.subviews.copy) [tile removeFromSuperview];
+    for (UIView *icon in _apps.subviews.copy) [icon removeFromSuperview];
     NSArray *apps = [self installedApps];
-    for (NSDictionary *app in apps) [_apps addSubview:[[AppTile alloc] initWithBundle:app[@"bundle"] name:app[@"name"] dark:self.dark]];
+    for (NSDictionary *app in apps) {
+        UIView *icon = IconView(app[@"bundle"], _layout, _legibility, self);
+        if (icon) [_apps addSubview:icon];
+    }
     Say(@"home screen apps", [apps valueForKey:@"bundle"]);
+    UIView *first = _apps.subviews.firstObject;
+    if (first) Say(@"home screen icon view", @{@"class": NSStringFromClass(first.class), @"icon": NSStringFromClass([[first icon] class]),
+                                              @"name": [[first icon] displayNameForLocation:RootLocation()] ?: @"none",
+                                              @"size": NSStringFromCGSize(first.bounds.size), @"picture": NSStringFromCGRect([first iconImageFrame]),
+                                              @"screenType": @(deviceScreenType)});
+    else if (apps.count) Say(@"home screen icon view", @"SpringBoardHome made none");
     [self.view setNeedsLayout];
 }
 
@@ -1062,20 +1082,45 @@ static CGImageRef Wallpaper(CGSize size, BOOL dark) {
         if (wallpaper) {
             view.layer.contents = (__bridge id)wallpaper;
             _shown = shown;
+            if (_apps) {
+                _legibility = LegibilityOn(wallpaper);
+                for (UIView *icon in _apps.subviews) [icon setLegibilitySettings:_legibility];
+                Say(@"home screen legibility", Short(_legibility));
+            }
         }
     }
-    // Four to a row as on an iPhone's home screen, the space between them as wide as the margins.
+    // Four to a row as on an iPhone's home screen, the space between them as wide as the margins. Each icon's picture
+    // goes on the grid; its view is as large around it as SpringBoardHome makes it.
     _apps.frame = view.bounds;
-    NSArray *tiles = _apps.subviews;
-    if (!tiles.count) return;
-    CGFloat icon = [(AppTile *)tiles.firstObject iconSize], width = view.bounds.size.width;
+    NSArray *icons = _apps.subviews;
+    if (!icons.count) return;
+    CGFloat icon = [(UIView *)icons.firstObject iconImageSize].width, width = view.bounds.size.width;
     NSUInteger columns = 4;
     CGFloat gap = (width - columns * icon) / (columns + 1);
     CGFloat top = (view.safeAreaInsets.top > 0 ? view.safeAreaInsets.top : 59) + 16;
-    [tiles enumerateObjectsUsingBlock:^(UIView *tile, NSUInteger index, BOOL *stop) {
+    [icons enumerateObjectsUsingBlock:^(UIView *each, NSUInteger index, BOOL *stop) {
         CGFloat x = gap + (index % columns) * (icon + gap), y = top + (index / columns) * (icon + 32);
-        tile.frame = CGRectMake(x - gap / 2 + 3, y, icon + gap - 6, icon + 24);
+        CGRect picture = [each iconImageFrame];
+        each.frame = CGRectMake(x - picture.origin.x, y - picture.origin.y, each.bounds.size.width, each.bounds.size.height);
     }];
+}
+
+// An icon view asks its delegate who acts on a tap and who allows one, as SpringBoard's ask its icon manager; the
+// page does both.
+- (id)actionDelegateForIconView:(UIView *)iconView {
+    return self;
+}
+
+- (id)behaviorDelegateForIconView:(UIView *)iconView {
+    return self;
+}
+
+- (BOOL)iconShouldAllowTap:(UIView *)iconView {
+    return YES;
+}
+
+- (void)iconTapped:(UIView *)iconView {
+    OpenApp([[iconView icon] applicationBundleID]);
 }
 
 @end

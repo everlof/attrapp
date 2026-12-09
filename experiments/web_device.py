@@ -24,8 +24,16 @@ a web socket, a background download, and HTTP/2 and HTTP/3 against public server
                                             again with CFNetwork's preference for one process naming the app's pid,
                                             which nsurlsessiond reads; into evidence/LABEL, the device shut down again
 
+    web_device.py sockets LABEL FIXTURE [--port=5850]
+                                            the same device and app: its web socket with the recording on, as attrapp
+                                            puts the library in, and again with each kind of rule for it. Whether `har`
+                                            has the messages in the upgrade's entry, what each rule did, and which of
+                                            URLSession's loaders the app's task was of; into evidence/LABEL, the device
+                                            shut down again
+
 A web view loads in WebKit's networking process (an ExtensionKit extension of the runtime), a background session in
-nsurlsessiond, and a web socket in the app's own CFNetwork but not through a URLProtocol. Which of them the library
+nsurlsessiond, and a web socket in the app's own CFNetwork, which asks a URLProtocol for its opening (as `ws://…`, the
+app's task being made from a request) and not for its messages. Which of them the library
 reaches is read from the processes' own logs: the library says `attrapp-network: in …` where it is loaded, and CFNetwork
 says `Starting HAR logging` where it records.
 """
@@ -185,6 +193,7 @@ class Echo(socketserver.BaseRequestHandler):
                     self.write_down(dict(echoed=payload.decode(errors="replace")[:200]))
                     self.request.sendall(frame(payload, opcode))
                 elif opcode == 9:
+                    self.write_down(dict(pinged=len(payload)))
                     self.request.sendall(frame(payload, 10))
                 elif opcode == 8:
                     self.request.sendall(frame(payload[:2], 8))
@@ -524,6 +533,119 @@ def background(label, fixture, port):
     return result
 
 
+SOCKETS_SAID = 'eventMessage BEGINSWITH "attrapp-network: "'
+
+
+def sockets(label, fixture, port):
+    """The app's web socket, sent a line and read its echo, with the recording on: whether the library wrote its
+    messages down and `har` puts them into the entry of its upgrade, and what each kind of rule for it did: fail, answer
+    and play, the last with the echo server gone, so that what the app reads is what the recording says the server
+    sent. Which loader's task it was is what the library says once in the device's log."""
+    out = ROOT / "evidence" / label
+    out.mkdir(parents=True)                          # a label is used once
+    app = net.fixture_app(fixture)
+    bundle = plistlib.loads((app / "Info.plist").read_bytes())["CFBundleIdentifier"]
+    udid, state = xctest.device(DEVICE)
+    assert state == "Shutdown", f"{DEVICE} is {state}; shut it down first"
+    servers, home = serve(out, port), net.folder(udid)
+    result = dict(label=label, fixture=fixture, app=bundle, device=dict(name=DEVICE, udid=udid), library=str(net.newest().relative_to(ROOT)), rounds=[])
+    began = time.time()
+
+    def one_round(name):
+        last = ((said(udid, bundle) or {}).get("socket") or {}).get("round", 0)
+        asked = time.time()
+        window = lambda: f"{int(time.time() - asked) + 30}s"
+        xctest.simctl("spawn", udid, "notifyutil", "-p", NOTIFY + "socket", limit=60)
+        net.until(lambda: ((said(udid, bundle) or {}).get("socket") or {}).get("round", 0) > last, 60)
+        net.until(lambda: any(part_of(each["request"]["url"]) == "socket" for each in net.archive(udid, window(), bundle, since=asked)[0]["log"]["entries"]),
+                  20, step=2)
+        har, _ = net.archive(udid, window(), bundle, since=asked)
+        (out / f"{name}.har").write_text(json.dumps(har, indent=1) + "\n")
+        entries = [dict(url=each["request"]["url"], status=(each.get("response") or {}).get("status"), taskUUID=each.get("_taskUUID"),
+                        served=each.get("_served"), rule=(each.get("_attrapp") or {}).get("kind"), messages=each.get("_webSocketMessages"))
+                   for each in har["log"]["entries"] if part_of(each["request"]["url"]) == "socket"]
+        app_said = (said(udid, bundle) or {}).get("socket") or {}
+        result["rounds"].append(dict(round=name, rules=net.rules(home)[0], app=app_said, entries=entries))
+        say(f"{name}: the app said {json.dumps(app_said)}; the archive has {json.dumps(entries)[:1500]}")
+        return app_said, entries
+
+    try:
+        xctest.boot_empty(udid, list(xctest.TEST_JOBS), out, lazy="services")
+        installed = xctest.simctl("install", udid, str(app), limit=300)
+        assert installed.returncode == 0, f"install exited {installed.returncode}: {installed.stderr.strip()[:300]}"
+        net.clear(home)
+        (home / "sockets.ndjson").unlink(missing_ok=True)
+        result["on"] = net.command(udid, "on")
+        (net.container(udid, bundle) / "Documents/web.json").unlink(missing_ok=True)
+        launched = xctest.simctl("launch", "--terminate-running-process", udid, bundle, "-base", servers["base"], "-ws", servers["ws"], limit=120)
+        assert launched.returncode == 0, f"launch exited {launched.returncode}: {launched.stderr.strip()[:300]}"
+        assert net.until(lambda: "ready" in (said(udid, bundle) or {}), 90), "the app wrote nothing"
+        app_said, entries = one_round("recorded")
+        line = app_said.get("socket", "").removeprefix("echo ")
+        messages = [(each.get("type"), each.get("opcode"), each.get("data")) for each in (entries[0].get("messages") or [])] if len(entries) == 1 else None
+        result["recorded"] = dict(echoed=app_said.get("socket", "").startswith("echo hello"), upgrade=[each["status"] for each in entries],
+                                  messages=messages == [("send", 1, line), ("receive", 1, line), ("send", 8, "")])
+        # What a rule does to it: no connection; a server that will not open it; the recording played back as the whole
+        # network with the echo server gone, whose server in the app says what the echo server said then, not what an
+        # echo of this round's line would be.
+        def played_alone():
+            echo = servers["servers"][1]
+            echo.shutdown()
+            echo.server_close()
+            net.play(home, out / "recorded.har", only=True)
+
+        def played(came, found):
+            heard = [(each.get("type"), each.get("opcode"), each.get("data")) for each in (found[0].get("messages") or [])] if len(found) == 1 else None
+            return (came.get("socket") == f"echo {line}" and came.get("upgrade") == 101 and found[0]["served"] == "rule"
+                    and heard == [("send", 1, f"hello {came.get('round')}"), ("receive", 1, line), ("send", 8, "")])
+
+        changes = (("offline-by-rule", lambda: net.bad(home, "offline", "*/echo"), lambda came, found: came.get("socket") == "send failed -1009"),
+                   ("answered-by-rule", lambda: net.answer(home, "*/echo", status=503, body="not now"),
+                    lambda came, found: came.get("upgrade") == 503 and "failed" in came.get("socket", "")),
+                   ("played-back-alone", played_alone, played))
+        result["rules"] = {}
+        for name, change, expected in changes:
+            net.clear(home)
+            change()
+            app_said, entries = one_round(name)
+            result["rules"][name] = dict(app=app_said.get("socket"), upgrade=app_said.get("upgrade"), asExpected=expected(app_said, entries),
+                                         archive=[(each["status"], each["served"], each["rule"]) for each in entries])
+        net.clear(home)
+        shown = xctest.simctl("spawn", udid, "log", "show", "--last", f"{int(time.time() - began) + 30}s", "--style", "ndjson", "--info", "--debug",
+                              "--predicate", SOCKETS_SAID, limit=600)
+        # What the library said in the app: where it is, each reading of the rules, whether a web socket's opening
+        # request came to it, and which loader's web sockets it wrote down.
+        said_lines = [json.loads(line) for line in shown.stdout.splitlines() if line.startswith("{") and "eventMessage" in line]
+        result["librarySaid"] = [f"{each.get('timestamp', '')[11:23]} {each.get('eventMessage', '')[:300]}" for each in said_lines
+                                 if each.get("processImagePath", "").endswith("/Web")][:60]
+        result["loaders"] = sorted({each["eventMessage"][:300] for each in said_lines if "messages of web sockets of" in each.get("eventMessage", "")})
+        result["openingAsked"] = any("opening request comes to the library" in each.get("eventMessage", "") for each in said_lines)
+        for name in ("sockets.ndjson", "answered.ndjson"):
+            if (home / name).exists():
+                (out / name).write_text((home / name).read_text())
+        net.record(udid, False)
+        result["passed"] = (all(result["recorded"].values()) and result["recorded"]["upgrade"] == [101] and bool(result["loaders"])
+                            and all(each["asExpected"] for each in result["rules"].values()))
+    except (AssertionError, subprocess.SubprocessError, OSError, RuntimeError, TypeError, ValueError, KeyError) as error:
+        result["stopped"] = f"{type(error).__name__}: {error}"
+        say("stopped:", result["stopped"])
+    finally:
+        for server in servers["servers"]:
+            server.shutdown()
+            server.server_close()
+        try:
+            xctest.simctl("shutdown", udid, limit=300)
+        except subprocess.TimeoutExpired:
+            result["shutdown"] = "timed out"
+        xctest.leave_empty(udid)
+        result["secondsUp"] = round(time.time() - began, 1)
+        result["stateAtTheEnd"] = xctest.device(DEVICE)[1]
+        result.setdefault("passed", False)
+        (out / "result.json").write_text(json.dumps(result, indent=1, default=str) + "\n")
+        say(f"{DEVICE} is {result['stateAtTheEnd']} after {result['secondsUp']} s; {'passed' if result['passed'] else 'not passed'}; evidence/{label}/result.json")
+    return result
+
+
 def main():
     arguments = [a for a in sys.argv[1:] if not a.startswith("--")]
     options = dict(a[2:].split("=", 1) for a in sys.argv[1:] if a.startswith("--") and "=" in a)
@@ -536,6 +658,8 @@ def main():
         raise SystemExit(1 if "stopped" in result else 0)
     if arguments[:1] == ["background"] and len(arguments) == 3:
         raise SystemExit(0 if background(arguments[1], arguments[2], int(options.get("port", 5850)))["passed"] else 1)
+    if arguments[:1] == ["sockets"] and len(arguments) == 3:
+        raise SystemExit(0 if sockets(arguments[1], arguments[2], int(options.get("port", 5850)))["passed"] else 1)
     raise SystemExit(__doc__)
 
 

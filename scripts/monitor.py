@@ -8,9 +8,15 @@ A device is found by its launchd_sim among the Mac's processes, and its name, mo
 nothing is asked of CoreSimulator or simctl, and nothing is started or stopped. Its processes are those under that
 launchd_sim, weighed as Activity Monitor weighs them (phys_footprint: the memory a process owns, whether it is in
 RAM, compressed or swapped out, shared memory counted once), and sorted into apps, tests, the system's interface
-and background services. Resident sizes are not shown: summed over a device they count the system's shared
-libraries once for each process, 30 GB for a whole Simulator of 13 GB (memory-whole-1). Whether it is a whole Simulator, a slim one or almost empty is read from what
-the lab wrote for it. The page keeps the last ten minutes of each device's weight.
+and background services; beside them its launchd_sim and the helpers CoreSimulator started on the Mac for it, a render
+server and three Metal hosts, which are known to be its own by when they started (empty_device.owners). A helper that
+is no running device's is shown on its own. Resident sizes are not shown: summed over a device they count the system's
+shared libraries once for each process, 30 GB for a whole Simulator of 13 GB (memory-whole-1). Whether it is a whole
+Simulator, a slim one or almost empty is read from what the lab wrote for it.
+
+The page keeps the last ten minutes of each device: its weight, and when each of its processes started and ended,
+why it was started and how it ended, as the device's own launchd log says (TODO T57), with what the catalog of
+processes says of each (processes.py, also on /processes).
 """
 import collections
 import http.server
@@ -22,6 +28,7 @@ import threading
 import time
 
 import light_device
+import processes
 import shared_device
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -52,10 +59,11 @@ def level(udid, folder):
     return "slim" if light_device.switches(udid).exists() else "whole"
 
 
-def kind(name, arguments):
+def kind(name, arguments, label=""):
     if name.endswith("-Runner") or name in TESTS:
         return "tests"
-    if "/Containers/Bundle/Application/" in arguments or f"{ROOT}/devices/" in arguments and "/apps/" in arguments:
+    if "/Containers/Bundle/Application/" in arguments or f"{ROOT}/devices/" in arguments and "/apps/" in arguments \
+            or label.startswith("UIKitApplication:"):
         return "apps"
     if name in INTERFACE or "Poster" in name or "Widget" in name:
         return "interface"
@@ -63,8 +71,10 @@ def kind(name, arguments):
 
 
 def weigh(tool):
-    """Every device that runs now: its name and kind, and each of its processes with its weight and kind."""
+    """Every device that runs now, with its processes and its helpers on the Mac, each with its weight and kind; and
+    the helpers that are no running device's."""
     everything = tool.processes()
+    whose = tool.owners(everything)
     children = collections.defaultdict(list)
     for pid, (parent, _, _) in everything.items():
         children[parent].append(pid)
@@ -86,13 +96,19 @@ def weigh(tool):
             if megabytes is not None:
                 child_name, child_arguments = everything[child][1], everything[child][2]
                 rows.append(dict(pid=child, name=child_name, megabytes=megabytes, kind=kind(child_name, child_arguments)))
+        for helper in [pid, *(other for other, owner in whose.items() if owner == udid)]:
+            megabytes = tool.footprint(helper)
+            if megabytes is not None:
+                rows.append(dict(pid=helper, name=everything[helper][1], megabytes=megabytes, kind="mac"))
         rows.sort(key=lambda row: -row["megabytes"])
         devices.append(dict(udid=udid, name=device.get("name", udid), model=model(device), runtime=runtime(device), level=level(udid, folder),
-                            megabytes=round(sum(row["megabytes"] for row in rows), 1), processes=len(rows), rows=rows,
+                            booted=tool.started(pid), megabytes=round(sum(row["megabytes"] for row in rows), 1), processes=len(rows), rows=rows,
                             kinds={each: round(sum(row["megabytes"] for row in rows if row["kind"] == each), 1)
-                                   for each in ("apps", "tests", "interface", "services")}))
+                                   for each in ("apps", "tests", "interface", "services", "mac")}))
     devices.sort(key=lambda device: -device["megabytes"])
-    return devices
+    loose = [dict(pid=helper, name=everything[helper][1], megabytes=tool.footprint(helper) or 0)
+             for helper, owner in sorted(whose.items()) if owner is None]
+    return devices, loose
 
 
 class Monitor:
@@ -100,17 +116,71 @@ class Monitor:
 
     def __init__(self):
         self.tool, self.history, self.latest, self.lock = shared_device.lab(), collections.defaultdict(lambda: collections.deque(maxlen=KEPT)), None, threading.Lock()
+        self.lives, self.logs, self.jobs = collections.defaultdict(dict), {}, None
 
     def take(self):
-        devices, at = weigh(self.tool), time.time()
+        (devices, loose), at = weigh(self.tool), time.time()
         with self.lock:
             for device in devices:
                 self.history[device["udid"]].append((round(at), device["megabytes"]))
             for device in devices:
                 device["history"] = list(self.history[device["udid"]])
-            self.latest = dict(at=at, devices=devices, megabytes=round(sum(device["megabytes"] for device in devices), 1),
-                               processes=sum(device["processes"] for device in devices))
+                device["timeline"] = self.follow(device, at)
+            for gone in set(self.lives) - {device["udid"] for device in devices}:
+                del self.lives[gone]
+                self.logs.pop(gone, None)
+            names = {life["name"] for device in devices for life in device["timeline"]} | {helper["name"] for helper in loose}
+            self.latest = dict(at=at, window=KEPT * EVERY, devices=devices, loose=loose, megabytes=round(sum(device["megabytes"] for device in devices), 1),
+                               processes=sum(device["processes"] for device in devices), catalog=self.described(names))
         return self.latest
+
+    def follow(self, device, at):
+        """When each of the device's processes started and ended within the window, and why: from its launchd log, which
+        has every start with its reason and every end with how it came, also of a process that came and went between two
+        weighings; and from the weighings, which have the weight, and the start of a process that started before."""
+        lives = self.lives[device["udid"]]
+        log = self.logs.setdefault(device["udid"], processes.Log(device["udid"]))
+        for event in log.new():
+            life = lives.setdefault(event["pid"], dict(pid=event["pid"], name=event.get("name") or event["label"], start=None, end=None))
+            if event["event"] == "started":
+                life.update(start=event["at"], name=event["name"], reason=event["reason"], label=event["label"],
+                            kind=life.get("kind") or kind(event["name"], "", event["label"]))
+            else:
+                life.update(end=event["at"], how=event["how"], label=event["label"])
+                life.setdefault("kind", kind(life["name"], "", event["label"]))
+        here = set()
+        for row in device["rows"]:
+            here.add(row["pid"])
+            life = lives.setdefault(row["pid"], dict(pid=row["pid"], name=row["name"], start=None, end=None))
+            if life["start"] is None:
+                life["start"] = self.tool.started(row["pid"]) or at
+            life.update(name=row["name"], kind=row["kind"], megabytes=row["megabytes"], peak=max(life.get("peak", 0), row["megabytes"]), seen=at, end=None)
+        for pid, life in list(lives.items()):
+            if life["start"] is None:                     # an end whose start was before the log was read
+                del lives[pid]
+                continue
+            if pid not in here and life["end"] is None:
+                # Gone: when it was last weighed, or, if it never was, when it started; its log may still say exactly.
+                life["end"] = life.get("seen") or life["start"]
+            if life["end"] is not None and life["end"] < at - KEPT * EVERY:
+                del lives[pid]
+        return sorted(({key: value for key, value in life.items() if key != "seen"} for life in lives.values()), key=lambda life: life["start"])
+
+    def described(self, names):
+        """The catalog's entries for these names, each with what its launch jobs in the runtime say of it."""
+        if self.jobs is None:
+            try:
+                self.jobs = processes.jobs(self.tool.ask_uikit.runtime()[0])
+            except Exception:                             # no runtime mounted: the catalog alone
+                self.jobs = {}
+        described = {}
+        for name in names:
+            entry = dict(processes.known(name) or {})
+            if self.jobs.get(name):
+                entry["jobs"] = self.jobs[name]
+            if entry:
+                described[name] = entry
+        return described
 
     def keep_taking(self):
         """Weighs again every EVERY seconds, the first time EVERY seconds after the weighing the server started with."""
@@ -134,6 +204,8 @@ def serve(port=8766):
                     body, kind_of = json.dumps(monitor.latest).encode(), "application/json"
             elif self.path.split("?")[0] in ("/", "/index.html"):
                 body, kind_of = page(None).encode(), "text/html; charset=utf-8"
+            elif self.path.split("?")[0] == "/processes":
+                body, kind_of = processes.page().encode(), "text/html; charset=utf-8"
             else:
                 self.send_error(404)
                 return
@@ -174,21 +246,21 @@ PAGE = """<!doctype html>
   color-scheme: light;
   --page: #f9f9f7; --surface: #fcfcfb; --ink: #0b0b0b; --ink-2: #52514e; --muted: #898781;
   --grid: #e1e0d9; --axis: #c3c2b7; --ring: rgba(11,11,11,0.10);
-  --apps: #2a78d6; --tests: #eb6834; --interface: #1baf7a; --services: #eda100;
+  --apps: #2a78d6; --tests: #eb6834; --interface: #1baf7a; --services: #eda100; --mac: #8a8981;
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     color-scheme: dark;
     --page: #0d0d0d; --surface: #1a1a19; --ink: #f0efec; --ink-2: #c3c2b7; --muted: #898781;
     --grid: #2c2c2a; --axis: #383835; --ring: rgba(255,255,255,0.10);
-    --apps: #3987e5; --tests: #d95926; --interface: #199e70; --services: #c98500;
+    --apps: #3987e5; --tests: #d95926; --interface: #199e70; --services: #c98500; --mac: #9c9b93;
   }
 }
 :root[data-theme="dark"] {
   color-scheme: dark;
   --page: #0d0d0d; --surface: #1a1a19; --ink: #f0efec; --ink-2: #c3c2b7; --muted: #898781;
   --grid: #2c2c2a; --axis: #383835; --ring: rgba(255,255,255,0.10);
-  --apps: #3987e5; --tests: #d95926; --interface: #199e70; --services: #c98500;
+  --apps: #3987e5; --tests: #d95926; --interface: #199e70; --services: #c98500; --mac: #9c9b93;
 }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--page); color: var(--ink); font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
@@ -229,6 +301,20 @@ td.mb { width: 42%; }
 button.more { margin-top: 8px; background: none; border: 0; color: var(--ink-2); font: inherit; font-size: 13px; cursor: pointer; padding: 4px 0; }
 button.more:hover { color: var(--ink); text-decoration: underline; }
 .empty { color: var(--ink-2); padding: 40px 0; }
+header a { color: var(--ink-2); font-size: 13px; }
+.loose { color: var(--ink-2); font-size: 13px; margin: -8px 0 18px; }
+.timeline { margin-top: 16px; }
+.timeline .label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+.lane { display: grid; grid-template-columns: minmax(90px, 32%) 1fr; align-items: center; gap: 10px; min-height: 18px; font-size: 12px; }
+.lane .who { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-2); }
+.lane .who em { font-style: normal; color: var(--muted); }
+.lane .track { position: relative; height: 10px; border-radius: 3px; background: var(--grid); }
+.lane .run { position: absolute; top: 0; bottom: 0; min-width: 3px; border-radius: 3px; cursor: default; }
+.lane .run:hover { outline: 2px solid var(--ink); outline-offset: 1px; }
+.lanetip { position: fixed; z-index: 2; pointer-events: none; max-width: min(420px, 90vw); background: var(--surface); color: var(--ink); font-size: 12px;
+           line-height: 1.45; padding: 8px 10px; border-radius: 8px; box-shadow: 0 0 0 1px var(--ring), 0 4px 14px rgba(0,0,0,0.16); display: none; }
+.lanetip b { font-weight: 600; }
+.lanetip p { margin: 3px 0 0; color: var(--ink-2); }
 </style>
 </head>
 <body>
@@ -238,12 +324,25 @@ button.more:hover { color: var(--ink); text-decoration: underline; }
     <span class="hero" id="total">–</span>
     <span class="sub" id="summary"></span>
     <span class="when" id="when"></span>
+    <a id="catalog" href="/processes" hidden>Processerna vi känner till</a>
   </header>
+  <p class="loose" id="loose" hidden></p>
   <section class="devices" id="devices"></section>
 </main>
+<div class="lanetip" id="lanetip"></div>
 <script>
 const GIVEN = /*DATA*/null;
-const KINDS = [["apps", "Appar"], ["tests", "Tester"], ["interface", "Systemets gränssnitt"], ["services", "Bakgrundstjänster"]];
+const KINDS = [["apps", "Appar"], ["tests", "Tester"], ["interface", "Systemets gränssnitt"], ["services", "Bakgrundstjänster"],
+               ["mac", "CoreSimulator på Macen"]];
+const REASONS = {"speculative": "med enheten från start: jobbet ska köra direkt eller hållas igång",
+                 "ipc (mach)": "något frågade efter en Mach-tjänst den svarar på",
+                 "launch job demand": "något bad launchd starta den",
+                 "ipc (socket)": "något kopplade upp sig mot dess socket",
+                 "event publisher": "en händelse den väntar på kom",
+                 "xpc event": "en XPC-händelse den är anmäld för kom",
+                 "interval": "dess timer slog till (StartInterval)"};
+const LANES = 14;
+const openedLanes = new Set();
 const LEVELS = {empty: "◌ Nästan tom", slim: "◐ Slim", whole: "● Hel Simulator"};
 const opened = new Set();
 const gb = mb => mb >= 1000 ? (mb / 1000).toLocaleString("sv-SE", {maximumFractionDigits: 2, minimumFractionDigits: 2}) + " GB"
@@ -272,6 +371,54 @@ function spark(device) {
   </div>`;
 }
 
+// One lane per process name, a bar for each time it ran within the window: when it started and ended, and why, as the
+// device's launchd log says, with what the catalog says of it on hover.
+function timeline(device, data) {
+  const lives = device.timeline || [];
+  if (!lives.length) return "";
+  // The window, or the device's life when it booted within it, so that a boot fills the lanes.
+  const t1 = data.at, since = device.booted && device.booted > t1 - data.window, t0 = since ? device.booted - 1 : t1 - data.window;
+  const span = Math.max(1, t1 - t0);
+  // A process that comes back keeps its lane; copies that run at once (three Metal hosts) get one each.
+  const lanes = new Map();
+  for (const life of lives) {
+    const ends = (lanes.get(life.name) || []);
+    let lane = ends.find(runs => { const last = runs[runs.length - 1]; return last.end != null && last.end <= life.start; });
+    if (!lane) { lane = []; ends.push(lane); lanes.set(life.name, ends); }
+    lane.push(life);
+  }
+  const all = [...lanes.entries()].flatMap(([name, copies]) => copies.map((runs, i) => [i ? `${name} (${i + 1})` : name, runs]))
+                                  .sort((a, b) => a[1][0].start - b[1][0].start);
+  const shown = openedLanes.has(device.udid) ? all : all.slice(0, LANES);
+  const rows = shown.map(([name, runs]) => {
+    const bars = runs.map(life => {
+      const start = Math.max(t0, life.start), end = life.end == null ? t1 : Math.max(start, Math.min(t1, life.end));
+      return `<span class="run" style="left:${((start - t0) / span * 100).toFixed(2)}%;width:${((end - start) / span * 100).toFixed(2)}%;` +
+             `background:var(--${life.kind || "services"})" data-udid="${device.udid}" data-pid="${life.pid}"></span>`;
+    }).join("");
+    return `<div class="lane"><span class="who" title="${esc(name)}">${esc(name)}${runs.length > 1 ? ` <em>×${runs.length}</em>` : ""}</span>` +
+           `<span class="track">${bars}</span></div>`;
+  }).join("");
+  const when = since ? `sedan enheten startade ${clock(device.booted)}` : minutes(data.window);
+  return `<div class="timeline"><span class="label">Vad som kört ${when}, i den ordning det startade · håll över en stapel</span>
+    ${rows}
+    ${all.length > LANES ? `<button class="more lanes" data-udid="${device.udid}">${openedLanes.has(device.udid) ? "Visa färre" : `Visa alla ${all.length}`}</button>` : ""}
+  </div>`;
+}
+
+function described(life) {
+  const entry = (latest.catalog || {})[life.name] || {};
+  const lines = [`<b>${esc(life.name)}</b> · pid ${life.pid}`];
+  if (entry.brief) lines.push(`<p>${esc(entry.brief)}</p>`);
+  lines.push(`<p>Startade ${clock(life.start)}${life.reason ? ` · ${esc(REASONS[life.reason] || life.reason)}` : ""}</p>`);
+  lines.push(`<p>${life.end == null ? "Kör fortfarande" : `Slutade ${clock(life.end)}${life.how ? ` · ${esc(life.how)}` : ""}`}</p>`);
+  if (life.megabytes != null) lines.push(`<p>Väger ${gb(life.megabytes)}${life.peak > life.megabytes ? `, som mest ${gb(life.peak)}` : ""}</p>`);
+  if (entry.runs) lines.push(`<p>${esc(entry.runs)}</p>`);
+  else if (entry.jobs) lines.push(`<p>${esc(entry.jobs.map(job => job.label + (job.starts.length ? " startar själv (" + job.starts.join(", ") + ")"
+                                                         : job.services.length ? " startar när dess Mach-tjänst efterfrågas" : "")).join("; "))}</p>`);
+  return lines.join("");
+}
+
 function card(device) {
   const total = device.megabytes || 1;
   const stack = KINDS.filter(([k]) => device.kinds[k] > 0)
@@ -293,6 +440,7 @@ function card(device) {
     ${apps.length ? `<div class="apps">${apps.map(a => `<span>${esc(a.name)}<b>${gb(a.megabytes)}</b></span>`).join("")}</div>` : ""}
     <table>${rows}</table>
     ${device.rows.length > 12 ? `<button class="more" data-udid="${device.udid}">${opened.has(device.udid) ? "Visa färre" : `Visa alla ${device.rows.length} processer`}</button>` : ""}
+    ${timeline(device, latest)}
   </article>`;
 }
 
@@ -304,6 +452,11 @@ function draw(data) {
     ? `${data.devices.length} ${data.devices.length === 1 ? "Simulator" : "Simulatorer"} igång · ${data.processes} processer`
     : "";
   document.getElementById("when").textContent = (GIVEN ? "Mätt " : "Uppdaterad ") + clock(data.at);
+  document.getElementById("catalog").hidden = Boolean(GIVEN);
+  const loose = data.loose || [], looseBox = document.getElementById("loose");
+  looseBox.hidden = !loose.length;
+  looseBox.innerHTML = loose.length ? `CoreSimulator på Macen utan en enhet som kör, eller delat av flera: ` +
+    loose.map(h => `<span title="${esc(((data.catalog || {})[h.name] || {}).brief || "")}">${esc(h.name)} ${gb(h.megabytes)}</span>`).join(", ") : "";
   document.getElementById("devices").innerHTML = data.devices.length ? data.devices.map(card).join("")
     : `<p class="empty">Ingen Simulator är igång på den här Macen.</p>`;
 }
@@ -311,9 +464,22 @@ function draw(data) {
 document.addEventListener("click", event => {
   const button = event.target.closest("button.more");
   if (!button) return;
-  const udid = button.dataset.udid;
-  opened.has(udid) ? opened.delete(udid) : opened.add(udid);
+  const udid = button.dataset.udid, which = button.classList.contains("lanes") ? openedLanes : opened;
+  which.has(udid) ? which.delete(udid) : which.add(udid);
   draw(latest);
+});
+
+document.addEventListener("mouseover", event => {
+  const run = event.target.closest(".run"), tip = document.getElementById("lanetip");
+  if (!run || !latest) { tip.style.display = "none"; return; }
+  const device = latest.devices.find(d => d.udid === run.dataset.udid);
+  const life = device && (device.timeline || []).find(l => String(l.pid) === run.dataset.pid);
+  if (!life) { tip.style.display = "none"; return; }
+  tip.innerHTML = described(life);
+  tip.style.display = "block";
+  const box = run.getBoundingClientRect(), width = tip.offsetWidth, height = tip.offsetHeight;
+  tip.style.left = Math.max(8, Math.min(window.innerWidth - width - 8, box.left + box.width / 2 - width / 2)) + "px";
+  tip.style.top = (box.top - height - 8 > 8 ? box.top - height - 8 : box.bottom + 8) + "px";
 });
 
 document.addEventListener("mousemove", event => {

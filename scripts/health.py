@@ -5,6 +5,9 @@
                                             it. It names devices, agents and folders, and stays on this Mac
     attrapp health --report [--hours 168]   what may leave the Mac, for an issue in the project's repository: counts,
                                             versions and words from the lists in this file. Nothing is sent from here
+    attrapp health --bundle [FOLDER]        everything behind the findings in one zip, for a person the Mac's owner
+                                            hands it to: the journal's calls, CoreSimulator's log, the devices and
+                                            this copy's version among them. Not for an issue; nothing is sent from here
 
 Whoever sets attrapp up on a Mac is the one who knows it is there: an agent that only makes a device with
 `xcrun simctl create` is told nothing, by design. So the agent that installed it looks here after the installation
@@ -16,6 +19,7 @@ command line, a path, the name of a device, an app, a project or a person, and a
 device have no way into it; `fit` says so of every report before it is handed out, and raises where one has.
 """
 import ctypes
+import json
 import os
 import pathlib
 import platform
@@ -26,6 +30,7 @@ import shlex
 import statistics
 import subprocess
 import time
+import zipfile
 
 import journal
 import settings
@@ -60,10 +65,10 @@ AGENTS = (("claude-code", r"claude"), ("codex", r"codex"), ("cursor", r"cursor")
 OTHER = "other"
 # A value of a setting that is a word; any other text a setting holds is not repeated.
 SETTINGS = ("off", "slim", "empty", "preview", "shared", "ask", "allow", "deny")
-# What else a report's text may be: a version, an Apple model, a runtime, a commit or the installation's number, a
-# device's model, and the class of an error of Python's or the stand-in's.
+# What else a report's text may be: a version, an Apple model, a runtime, a commit, its date or the installation's
+# number, a device's model, and the class of an error of Python's or the stand-in's.
 ERROR = r"[A-Z][A-Za-z]{2,40}(Error|Exception|Exit|Interrupt|Warning)"
-SHAPES = (r"\d+(\.\d+){0,3}", r"[A-Za-z]+\d+,\d+", r"(iOS|watchOS|tvOS|visionOS|xrOS) \d+(\.\d+){0,2}", r"[0-9a-f]{7,40}",
+SHAPES = (r"\d+(\.\d+){0,3}", r"[A-Za-z]+\d+,\d+", r"(iOS|watchOS|tvOS|visionOS|xrOS) \d+(\.\d+){0,2}", r"[0-9a-f]{7,40}", r"\d{4}-\d\d-\d\d",
           r"(iPhone|iPad|Apple Watch|Apple TV|Apple Vision)[ A-Za-z0-9()-]{0,40}", ERROR)
 WORDS = {*COMMANDS, *ANSWERS, *WAYS, *WHYS, *LEVELS, *PROGRAMS, *SETTINGS, *TOOLS, OTHER, "a shell", *(name for name, _ in AGENTS),
          *(name for name, _ in FAILURES)}
@@ -140,14 +145,30 @@ def model():
         return None
 
 
+def runtime_name(identifier):
+    """A Simulator runtime as people write it: "iOS 27.2" for com.apple.CoreSimulator.SimRuntime.iOS-27-2, else None."""
+    named = re.search(r"SimRuntime\.(\w+)-(\d+)-(\d+)", str(identifier or ""))
+    return f"{named.group(1)} {named.group(2)}.{named.group(3)}" if named else None
+
+
+def shown(path):
+    """A path as a line in a shell's file would write it: from $HOME where it is in the home folder."""
+    try:
+        return f"$HOME/{pathlib.Path(path).relative_to(pathlib.Path.home())}"
+    except ValueError:
+        return str(path)
+
+
+def git(*arguments):
+    """What git says of this copy of attrapp; "" where it says nothing, as of a copy that is no clone."""
+    try:
+        return subprocess.run(["git", "-C", str(settings.ROOT), *arguments], capture_output=True, text=True, timeout=30).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
 def machine():
     """The Mac and what is installed on it, from its own files; git is the one program that is run."""
-    def git(*arguments):
-        try:
-            return subprocess.run(["git", "-C", str(settings.ROOT), *arguments], capture_output=True, text=True, timeout=30).stdout.strip()
-        except (OSError, subprocess.SubprocessError):
-            return ""
-
     try:
         developer = pathlib.Path("/var/db/xcode_select_link").resolve()
         xcode = plistlib.loads((developer.parent / "version.plist").read_bytes()).get("CFBundleShortVersionString")
@@ -157,17 +178,18 @@ def machine():
     runtimes = {pathlib.Path(path).stem for pattern in (*RUNTIMES, str(pathlib.Path.home() / RUNTIMES[1].lstrip("/"))) for path in glob.glob(pattern)}
     for path in glob.glob(str(journal.SIMULATORS / "*/device.plist")):          # and the ones the Mac's devices are on
         try:
-            named = re.search(r"SimRuntime\.(\w+)-(\d+)-(\d+)", str(plistlib.loads(pathlib.Path(path).read_bytes()).get("runtime", "")))
+            named = runtime_name(plistlib.loads(pathlib.Path(path).read_bytes()).get("runtime"))
         except (OSError, ValueError):
             continue
         if named:
-            runtimes.add(f"{named.group(1)} {named.group(2)}.{named.group(3)}")
+            runtimes.add(named)
     runtimes = sorted(runtimes)
     try:
         memory = round(os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") / 2 ** 30)
     except (OSError, ValueError):
         memory = None
-    return dict(attrapp=dict(commit=git("rev-parse", "--short", "HEAD") or None, changed=bool(git("status", "--porcelain", "--untracked-files=no"))),
+    return dict(attrapp=dict(commit=git("rev-parse", "--short", "HEAD") or None, date=git("log", "-1", "--format=%cs") or None,
+                             changed=bool(git("status", "--porcelain", "--untracked-files=no"))),
                 mac=dict(macOS=platform.mac_ver()[0] or None, model=model(), memoryGB=memory, cores=os.cpu_count(), xcode=xcode, runtimes=runtimes))
 
 
@@ -193,7 +215,8 @@ def booted():
     try:
         import monitor
         import shared_device
-        return monitor.weigh(shared_device.lab())
+        devices, _ = monitor.weigh(shared_device.lab())   # and the Mac's helpers that are no running device's
+        return devices
     except Exception:                                 # a process that left while it was looked at, or a Mac without the lab's tools
         return []
 
@@ -341,7 +364,7 @@ def fit(made):
 
 
 # The names of a report's own fields, which are this file's and nobody's data.
-FIELDS = {"report", "installation", "hours", "attrapp", "commit", "changed", "mac", "macOS", "model", "memoryGB", "cores", "xcode", "runtimes", "standIn",
+FIELDS = {"report", "installation", "hours", "attrapp", "commit", "date", "changed", "mac", "macOS", "model", "memoryGB", "cores", "xcode", "runtimes", "standIn",
           "installed", "firstOnPath", "thisCopy", "journalOn", "days", "settings", "calls", "total", "answers", "commands", "ownFaults", "refusedBySimctl", "crashes",
           "handedOnSeconds", "typical", "slowestTenth", "madeLight", "lightErrors", "failed", "failedErrors", "unsupported", "unsupportedSpawn", "callers", "versions", "devices", "seen", "ways", "whys",
           "madeTheSimulatorsOwnBy", "sharedDeviceCameUp", "coreSimulator", "simctlConnected", "throughTheStandIn", "around", "programs", "boots",
@@ -367,9 +390,16 @@ def findings(hours=168.0, directory=None, data=None):
         say("broken", "There is no stand-in for xcrun on PATH.", "No simctl call reaches attrapp: every device is a whole Simulator.",
             "`attrapp simctl install`, and see that its folder comes before /usr/bin on PATH.")
     elif not standing["firstOnPath"]:
+        line = f'export PATH="{shown(pathlib.Path(status.get("standIn")).parent)}:$PATH"'
+        # A login shell, as Terminal's are, runs macOS's path_helper (/etc/zprofile, /etc/profile), which puts the
+        # system's folders back in front of what ~/.zshenv set. ~/.zprofile and ~/.bash_profile are read after it.
+        where = ("~/.bash_profile" if pathlib.Path(os.environ.get("SHELL", "")).name == "bash" else
+                 "~/.zshenv, for the shells agents start, and of ~/.zprofile, for Terminal's, where macOS's path_helper puts /usr/bin back in "
+                 "front of what ~/.zshenv set")
         say("broken", f"The stand-in is at {status.get('standIn')}, but PATH finds {status.get('xcrunOnPath')} first.",
             "A shell like this one runs the real xcrun: no call from it reaches attrapp.",
-            "Put the stand-in's folder before /usr/bin on PATH where shells and agents get theirs; `attrapp simctl status` says how it stands.")
+            f"Add `{line}` as the last line of {where}. Then open a new Terminal window and start the app your agents run in again; "
+            "`attrapp simctl status` says how it stands.")
     if standing["installed"] and not standing["thisCopy"]:
         say("broken", f"The stand-in at {status.get('standIn')} runs another copy of attrapp than this one, or this one before it was moved.",
             "Calls go to that copy and its journal, or to the real xcrun if it is gone; what is said here is of this copy's journal.",
@@ -377,6 +407,16 @@ def findings(hours=168.0, directory=None, data=None):
     if standing["installed"] and not standing["journal"]:
         say("look", "The journal is off (simctl.journal).", "Calls are served as before, and nothing is written down: there is nothing here to go by.",
             "`attrapp settings simctl.journal true`, unless the Mac's owner turned it off.")
+    # Light devices and the shared device have run on one runtime only, and the stand-in leaves a device on any other
+    # as Apple makes it. Where no runtime could be found at all, nothing is said.
+    import light_device
+    mac, wanted = (data.get("machine") or {}).get("mac") or {}, runtime_name(light_device.RUNTIME)
+    if standing["installed"] and mac.get("runtimes") and wanted not in mac["runtimes"]:
+        say("look", f"This Mac's Simulator runtimes are {', '.join(mac['runtimes'])}" + (f", with Xcode {mac['xcode']}" if mac.get("xcode") else "")
+            + f"; none is {wanted}.",
+            f"Light devices and the shared device have run on {wanted} only, so every new device here stays a whole Simulator and attrapp "
+            "only writes the calls down.",
+            f"Install Xcode with the {wanted} Simulator runtime and make the devices on it; until then attrapp saves no memory on this Mac.")
     if standing["installed"] and standing["journal"] and not found and around and around["simctl"]["connected"]:
         say("look", f"CoreSimulator saw {around['simctl']['connected']} simctl clients in these hours and the journal has no call.",
             "simctl is used on this Mac and none of it comes through the stand-in: the agents' shells have another PATH.",
@@ -436,7 +476,9 @@ def findings(hours=168.0, directory=None, data=None):
             "On a Mac that is busy the stand-in's Python takes that long to start.", "Nothing; it is here so that a slow simctl is not a mystery.")
     order = {"broken": 0, "look": 1, "note": 2}
     seen.sort(key=lambda each: order[each["weight"]])
+    machine_now = data.get("machine") or {}
     return dict(verdict="broken" if "broken" in pressing else "look" if "look" in pressing else "well", hours=hours,
+                attrapp=machine_now.get("attrapp"), mac=machine_now.get("mac"),
                 standIn=dict(installed=standing["installed"], firstOnPath=standing["firstOnPath"], thisCopy=standing["thisCopy"], days=standing["days"],
                              override=status.get("override"),
                              route=status.get("route"), light=status.get("light")),
@@ -445,4 +487,148 @@ def findings(hours=168.0, directory=None, data=None):
                 runningNow=[dict(name=device["name"], level=device.get("level"), megabytes=device.get("megabytes"), processes=device.get("processes"))
                             for device in data["booted"]],
                 findings=seen,
-                next="`attrapp health --report` prints what may be put to the project: show it to the Mac's owner first, and send it only on a yes.")
+                next="`attrapp health --report` prints what may be put to the project: show it to the Mac's owner first, and send it only on a yes. "
+                     "`attrapp health --bundle` puts everything behind these findings into one file, for a person the owner hands it to.")
+
+
+# A bundle's files, in the order its summary lists them.
+FILES = (("summary.txt", "this"),
+         ("findings.json", "`attrapp health`: every finding, with the calls behind it"),
+         ("report.json", "`attrapp health --report`: what may go into a GitHub issue"),
+         ("attrapp.json", "this copy of attrapp, its settings and where its stand-in is"),
+         ("calls.jsonl", "every call the stand-in got in these hours, one a line"),
+         ("coresimulator.log", "CoreSimulator's own log of these hours"),
+         ("devices.json", "the Mac's Simulator devices, and what attrapp made of each"),
+         ("running.json", "what runs now, process by process"),
+         ("monitor.html", "the same as `attrapp monitor` shows it, where a device runs"))
+
+
+def version():
+    """This copy of attrapp as somebody who follows the project wants it: the commit and its subject, where it was
+    cloned from, when it was brought up to date, and the files changed since. A report has the commit, its date and
+    whether anything was changed, and no more."""
+    return dict(commit=git("rev-parse", "--short", "HEAD") or None, date=git("log", "-1", "--format=%cs") or None,
+                subject=git("log", "-1", "--format=%s") or None,
+                origin=re.sub(r"//[^/@]+@", "//", git("remote", "get-url", "origin")) or None,      # a token in the address stays out
+                updated=git("reflog", "-10", "--date=iso", "--format=%gd %gs").splitlines(),
+                changed=git("status", "--porcelain", "--untracked-files=no").splitlines())
+
+
+def simulators():
+    """Every Simulator device on the Mac as CoreSimulator keeps it, with what attrapp wrote when it made one light."""
+    import light_device
+    found = []
+    for path in sorted(journal.SIMULATORS.glob("*/device.plist")):
+        try:
+            device = plistlib.loads(path.read_bytes())
+        except (OSError, ValueError):
+            continue
+        found.append(dict(udid=path.parent.name, name=device.get("name"), model=str(device.get("deviceType", "")).rsplit(".", 1)[-1],
+                          runtime=runtime_name(device.get("runtime")) or device.get("runtime"),
+                          state={1: "shut down", 3: "booted"}.get(device.get("state"), device.get("state")), attrapp=light_device.state(path.parent.name)))
+    return found
+
+
+def simulator_log(began, most=32 * 2 ** 20):
+    """CoreSimulator's own log from `began` on, its latest `most` characters where there are more; "" where it
+    cannot be read or has nothing of those hours."""
+    try:
+        text = journal.CORE_SIMULATOR.read_text(errors="replace")
+    except OSError:
+        return ""
+    year, moments = time.localtime().tm_year, {}
+    for line in re.finditer(r"^(\w{3} [ \d]\d \d\d:\d\d:\d\d) ", text, re.M):
+        stamp = line.group(1)
+        if stamp not in moments:
+            try:
+                # The log has no year; a line of late December may be read in January.
+                moment = time.mktime(time.strptime(f"{year} {stamp}", "%Y %b %d %H:%M:%S"))
+                moments[stamp] = moment if moment < time.time() + 86400 else time.mktime(time.strptime(f"{year - 1} {stamp}", "%Y %b %d %H:%M:%S"))
+            except (ValueError, OverflowError):
+                moments[stamp] = None
+        if moments[stamp] is not None and moments[stamp] >= began:
+            return text[line.start():][-most:]
+    return ""
+
+
+def monitor_page():
+    """`attrapp monitor`'s page of what runs now, as a file of its own; None where it cannot be made."""
+    try:
+        import monitor
+        return monitor.page(monitor.Monitor().take())
+    except Exception:                                 # a process that left while it was looked at, or a Mac without the lab's tools
+        return None
+
+
+def summary(found, made, data, now):
+    """A bundle's first file, in words: the verdict, this copy of attrapp, the Mac, and each finding with what to do."""
+    mac, standing, counted = (data.get("machine") or {}).get("mac") or {}, found["standIn"], found["calls"]
+    if not standing["installed"]:
+        stand_in = "not installed"
+    elif not standing["firstOnPath"]:
+        stand_in = "installed, but PATH finds another xcrun first"
+    else:
+        stand_in = f"first on PATH for {standing['days']} days" + ("" if standing["thisCopy"] else ", and it runs another copy of attrapp")
+    lines = [
+        f"attrapp health, {time.strftime('%Y-%m-%d %H:%M')}, of the last {found['hours']:g} hours: {found['verdict']}", "",
+        "attrapp       " + ", ".join(part for part in ((now["commit"] or "not a clone") + (f" of {now['date']}" if now["date"] else ""),
+                                                       now["changed"] and f"{len(now['changed'])} files changed since",
+                                                       now["origin"] and f"from {now['origin']}") if part),
+        "Mac           " + " · ".join(str(part) for part in (mac.get("model"), mac.get("memoryGB") and f"{mac['memoryGB']} GB",
+                                                            mac.get("macOS") and f"macOS {mac['macOS']}", mac.get("xcode") and f"Xcode {mac['xcode']}",
+                                                            ", ".join(mac.get("runtimes") or ())) if part),
+        f"Stand-in      {stand_in} · light {standing['light']} · route {standing['route']}" + (" · override on" if standing["override"] else ""),
+        f"Calls         {counted['total']}" + (": " + ", ".join(f"{name} {count}" for name, count in counted["answers"].items()) if counted["total"] else "")
+        + ("; its own faults: " + ", ".join(f"{name} {count}" for name, count in counted["ownFaults"].items()) if counted["ownFaults"] else ""),
+        "Running       " + ("; ".join(f"{device['name']}, {device['level']}, {round(device['megabytes'] or 0)} MB, {device['processes']} processes"
+                                      for device in found["runningNow"]) or "no device"),
+        f"Installation  {made.get('installation')}, as its reports have it", "",
+        "Findings" if found["findings"] else "No findings."]
+    for each in found["findings"]:
+        lines += [f"{each['weight']:<6}{each['seen']}", f"      {each['do']}"]
+    lines += ["", "In this file"] + [f"{name:<19}{what}" for name, what in FILES]
+    return "\n".join(lines) + "\n"
+
+
+def bundle(hours=168.0, directory=None, folder=None):
+    """Everything behind the findings in one zip file, for a person the Mac's owner hands it to, such as the colleague
+    who asked them to try attrapp. Unlike a report it holds what the journal and the Mac say in their own words, the
+    calls' command lines, folders and the names of devices and apps among them, so it is no issue's. It goes into
+    `folder`, else onto the Desktop, else into the folder this runs in."""
+    data = gathered(hours, directory)
+    found, made, now = findings(hours, directory, data), report(hours, directory, data), version()
+    try:
+        switches = settings.value("simctl")          # attrapp's own settings, and of them only these
+    except ValueError:
+        switches = None
+    files = {"summary.txt": summary(found, made, data, now), "findings.json": dumped(found), "report.json": dumped(made),
+             "attrapp.json": dumped(dict(version=now, settings=switches, standIn=data["standIn"]["status"])),
+             "calls.jsonl": "".join(json.dumps(call, ensure_ascii=False, default=str) + "\n" for call in data["calls"]),
+             "coresimulator.log": simulator_log(time.time() - hours * 3600), "devices.json": dumped(simulators()), "running.json": dumped(data["booted"])}
+    page = monitor_page() if data["booted"] else None
+    if page:
+        files["monitor.html"] = page
+    name = "attrapp-health-" + time.strftime("%Y-%m-%d-%H%M")
+    places = [pathlib.Path(folder).expanduser()] if folder else [pathlib.Path.home() / "Desktop", pathlib.Path.cwd()]
+    for place in places:
+        try:
+            path, number = place / f"{name}.zip", 1
+            while path.exists():
+                number += 1
+                path = place / f"{name}-{number}.zip"
+            with zipfile.ZipFile(path, "x", zipfile.ZIP_DEFLATED) as archive:
+                for member, text in files.items():
+                    archive.writestr(f"{path.stem}/{member}", text)
+            break
+        except OSError:
+            if place == places[-1]:
+                raise                                # a Desktop the shell may not write goes on to the next place
+    return dict(file=str(path), megabytes=round(path.stat().st_size / 2 ** 20, 1), verdict=found["verdict"],
+                attrapp=dict(commit=now["commit"], date=now["date"], changed=bool(now["changed"])),
+                findings=[f"{each['weight']}: {each['seen']}" for each in found["findings"]],
+                next="Send the file to whoever asked for it, in a chat or a mail. It holds the calls' command lines, folders and the names of "
+                     "devices and apps, so it is not for a GitHub issue; `attrapp health --report` is.")
+
+
+def dumped(value):
+    return json.dumps(value, indent=2, ensure_ascii=False, default=str) + "\n"

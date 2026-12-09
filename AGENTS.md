@@ -13,8 +13,12 @@ not work, and you are the only one who knows where to look.
   `xcrun simctl` on the Mac whose `PATH` has that folder first goes through attrapp, which writes the call down
   and hands it on. Every other `xcrun` goes to Apple's as before.
 - `attrapp settings simctl.light empty` makes each new iPhone device boot almost empty, whoever makes it.
-- attrapp uses private API of Apple's frameworks and has run on few Macs. `attrapp simctl uninstall` takes the
-  script away again.
+- The two `export PATH` lines make shells look in `~/.local/bin` first, so that they find that script before
+  Apple's `xcrun`; every other command is found where it was. `~/.zshenv` is for the shells agents start, and
+  `~/.zprofile` for Terminal's, which run macOS's `path_helper` after `~/.zshenv` and would put `/usr/bin` first.
+- attrapp uses private API of Apple's frameworks and has run on few Macs, all with Xcode 27.2: on another iOS
+  runtime it makes no device light and only writes the calls down. `attrapp simctl uninstall` takes the script
+  away again.
 
 Ask before the first of them, unless it is exactly what you were asked for.
 
@@ -32,7 +36,7 @@ findings, each with what was seen, what it means and what to do about it.
 | Verdict | What it says | What you do |
 |---|---|---|
 | `broken` | No call reaches attrapp: the stand-in is not the `xcrun` that `PATH` finds. | Put it right as the finding says, and tell your user. |
-| `look` | Something went wrong in attrapp, or most devices are made around it. | Read the calls the finding names. Put right what is the Mac's own, a `PATH` or a sandbox. The rest is for the project, below. |
+| `look` | Something went wrong in attrapp, most devices are made around it, or the Mac has no runtime a light device runs on. | Read the calls the finding names. Put right what is the Mac's own, a `PATH` or a sandbox; another Xcode is your user's to decide on. The rest is for the project, below. |
 | `well` | Nothing to put right. Findings of weight `note` may follow. | Nothing. A sentence to your user if they asked how it goes. |
 
 Tell your user what you found in a sentence or two, not the whole answer. If attrapp is in the way of their work
@@ -49,7 +53,7 @@ one, and sends nothing. A report holds counts, versions and words from fixed lis
 - how many calls of each simctl command were served, handed on, refused or failed, and why by kind;
 - how many simctl clients went around the stand-in, and how devices were made and served;
 - which of attrapp's settings are on;
-- the Mac's model, memory, macOS, Xcode and Simulator runtimes, and attrapp's commit;
+- the Mac's model, memory, macOS, Xcode and Simulator runtimes, and attrapp's commit and its date;
 - which coding agents called, by product and version;
 - what the devices that run now weigh;
 - a random number, kept beside the journal, by which two reports can be told to be from one Mac.
@@ -63,3 +67,14 @@ and no command line. Whatever is not on the lists is written as `other`.
   your own words what the report leaves out.
 - When: once after the first week, and when something broke that you could not put right.
 - Never attach the journal itself, the `journal` folder. It has command lines, folders and names.
+
+## Hand it to a person, when your user asks
+
+Your user may be trying attrapp for somebody they know, such as a colleague who wants to hear how it went.
+`attrapp health --bundle` puts everything behind the findings into one zip file on the Desktop: the findings, the
+report, the calls in the journal, CoreSimulator's own log, the Mac's devices, what runs now, and which commit of
+attrapp this is. Unlike a report it holds command lines, folders and the names of devices and apps.
+
+- Make one when your user asks for it, and tell them where it is. They send it to that person themselves, in a
+  chat or a mail.
+- It is not for an issue, and neither is anything from it that a report leaves out.

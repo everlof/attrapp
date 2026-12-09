@@ -3,9 +3,13 @@
 // made, and what each came to is printed as one line of JSON. It is how attrapp's network library is tried without a
 // boot.
 //
-//   probe BASE TLS PIN      http://127.0.0.1:PORT, https://127.0.0.1:PORT+1 and the SHA-256 of the https server's
-//                           certificate, which one of the sessions pins
+//   probe BASE TLS PIN [WS [WSS]]
+//                           http://127.0.0.1:PORT, https://127.0.0.1:PORT+1 and the SHA-256 of the https server's
+//                           certificate, which one of the sessions pins; with WS, an echo server's ws:// URL, a web
+//                           socket in each of URLSession's loaders in each round as well; with WSS, the same over TLS
+//                           with the pinned certificate, in sessions that pin it
 #import <Foundation/Foundation.h>
+#import <objc/runtime.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -76,18 +80,86 @@ static NSDictionary *Connected(NSURL *base) {
     return status == 0 ? @{@"connected": @YES} : @{@"connected": @NO, @"errno": @(failed)};
 }
 
+@interface NSURLSessionTask (ProbeReads)
+- (NSUUID *)_uniqueIdentifier;                              // what CFNetwork's archive calls a task
+@end
+
+@interface NSURLSessionConfiguration (ProbeLoader)
+- (void)set_usesNWLoader:(BOOL)uses;                        // Network.framework's loader in place of CFNetwork's
+@end
+
+// A web socket as URLSession opens one, from its URL or from a request: a text and a binary message, each sent and its
+// echo read, a ping, and the app's close. Which loader's task it was, and its name: CFNetwork's archive's for a task of
+// CFNetwork's, what it says of itself for one of Network.framework's, which has no such name.
+static NSDictionary *Socket(NSURLSession *session, NSURL *url, BOOL fromARequest) {
+    NSURLSessionWebSocketTask *task = fromARequest ? [session webSocketTaskWithRequest:[NSURLRequest requestWithURL:url]] : [session webSocketTaskWithURL:url];
+    [task resume];
+    NSMutableDictionary *came = [NSMutableDictionary dictionaryWithObject:@(object_getClassName(task)) forKey:@"class"];
+    if ([task respondsToSelector:@selector(_uniqueIdentifier)]) came[@"task"] = [task _uniqueIdentifier].UUIDString ?: @"";
+    else came[@"object"] = task.description;
+    NSMutableArray *got = [NSMutableArray array];
+    unsigned char bytes[] = {0, 1, 2, 255};
+    NSArray *messages = @[[[NSURLSessionWebSocketMessage alloc] initWithString:@"hello over a web socket"],
+                          [[NSURLSessionWebSocketMessage alloc] initWithData:[NSData dataWithBytes:bytes length:sizeof bytes]]];
+    __block NSError *failed;
+    BOOL (^waited)(void (^)(dispatch_semaphore_t)) = ^BOOL(void (^asked)(dispatch_semaphore_t)) {
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        asked(done);
+        return dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC)) == 0 && !failed;
+    };
+    for (NSURLSessionWebSocketMessage *message in messages) {
+        BOOL echoed = waited(^(dispatch_semaphore_t done) {
+            [task sendMessage:message completionHandler:^(NSError *error) {
+                failed = error;
+                dispatch_semaphore_signal(done);
+            }];
+        }) && waited(^(dispatch_semaphore_t done) {
+            [task receiveMessageWithCompletionHandler:^(NSURLSessionWebSocketMessage *answer, NSError *error) {
+                if (answer.type == NSURLSessionWebSocketMessageTypeString) [got addObject:answer.string ?: @""];
+                else if (answer) [got addObject:[answer.data base64EncodedStringWithOptions:0]];
+                failed = error;
+                dispatch_semaphore_signal(done);
+            }];
+        });
+        if (!echoed) break;
+    }
+    NSDate *pinged = [NSDate date];
+    if (!failed) came[@"pong"] = @(waited(^(dispatch_semaphore_t done) {
+        [task sendPingWithPongReceiveHandler:^(NSError *error) {
+            failed = error;
+            dispatch_semaphore_signal(done);
+        }];
+    }));
+    if (came[@"pong"]) came[@"pongSeconds"] = @(round(-pinged.timeIntervalSinceNow * 100) / 100);
+    [task cancelWithCloseCode:NSURLSessionWebSocketCloseCodeNormalClosure reason:[@"bye" dataUsingEncoding:NSUTF8StringEncoding]];
+    came[@"got"] = got;
+    if (failed) came[@"error"] = @(failed.code);
+    return came;
+}
+
 int main(int count, char **arguments) {
     @autoreleasepool {
-        if (count != 4) {
-            fprintf(stderr, "probe BASE TLS PIN\n");
+        if (count < 4 || count > 6) {
+            fprintf(stderr, "probe BASE TLS PIN [WS [WSS]]\n");
             return 2;
         }
         NSURL *base = [NSURL URLWithString:@(arguments[1])], *tls = [NSURL URLWithString:@(arguments[2])];
+        NSURL *ws = count >= 5 ? [NSURL URLWithString:@(arguments[4])] : nil, *wss = count == 6 ? [NSURL URLWithString:@(arguments[5])] : nil;
         Pinner *pinner = [Pinner new];
         pinner.pin = @(arguments[3]);
         NSURLSession *shared = NSURLSession.sharedSession;
         NSURLSession *ephemeral = [NSURLSession sessionWithConfiguration:NSURLSessionConfiguration.ephemeralSessionConfiguration];
         NSURLSession *pinned = [NSURLSession sessionWithConfiguration:NSURLSessionConfiguration.ephemeralSessionConfiguration delegate:pinner delegateQueue:nil];
+        NSURLSessionConfiguration *loader = NSURLSessionConfiguration.ephemeralSessionConfiguration;
+        if ([loader respondsToSelector:@selector(set_usesNWLoader:)]) [loader set_usesNWLoader:YES];
+        NSURLSession *network = [NSURLSession sessionWithConfiguration:loader];
+        // The web sockets over TLS trust the certificate by a delegate of their own, so that the requests' count of the
+        // questions to the pin stays theirs.
+        Pinner *socketPinner = [Pinner new];
+        socketPinner.pin = pinner.pin;
+        NSURLSession *pinnedSockets = [NSURLSession sessionWithConfiguration:NSURLSessionConfiguration.ephemeralSessionConfiguration delegate:socketPinner
+                                                               delegateQueue:nil];
+        NSURLSession *networkPinned = [NSURLSession sessionWithConfiguration:loader delegate:socketPinner delegateQueue:nil];
         char line[256];
         printf("{\"ready\": %d}\n", getpid());
         fflush(stdout);
@@ -145,6 +217,12 @@ int main(int count, char **arguments) {
             if (dispatch_group_wait(group, dispatch_time(DISPATCH_TIME_NOW, 90 * NSEC_PER_SEC))) round[@"stopped"] = @"not every request ended in 90 s";
             round[@"pinAsked"] = @(pinner.asked);
             round[@"socket"] = Connected(base);
+            // CFNetwork hands the protocols the opening of a task made from a URL as http, of one made from a request
+            // with its own ws or wss URL: one of each.
+            if (ws) round[@"webSocket"] = Socket(ephemeral, ws, NO);
+            if (ws) round[@"webSocketNW"] = Socket(network, ws, NO);
+            if (wss) round[@"webSocketTLS"] = Socket(pinnedSockets, wss, YES);
+            if (wss) round[@"webSocketTLSNW"] = Socket(networkPinned, wss, YES);
             NSData *said;
             @synchronized (round) {
                 said = [NSJSONSerialization dataWithJSONObject:round options:NSJSONWritingSortedKeys error:NULL];

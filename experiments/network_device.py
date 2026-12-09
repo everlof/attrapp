@@ -2,14 +2,16 @@
 """An app's network in a Simulator: every http and https request kept as CFNetwork itself keeps it, and answered
 by rule: an answer changed, a recording played back, a bad network (TODO T48).
 
-    network_device.py build LABEL           attrapp's network library (experiments/network/attrapp-network.m and
-                                            attrapp-answers.m) and the probe tool, built for the iOS Simulator, into
+    network_device.py build LABEL           attrapp's network library (experiments/network/attrapp-network.m,
+                                            attrapp-answers.m, attrapp-path.m, attrapp-sockets.m and
+                                            attrapp-replay.m) and the probe tool, built for the iOS Simulator, into
                                             build/network-LABEL. Boots nothing
     network_device.py probe LABEL LIBRARY [--port=5840]
                                             build LIBRARY's probe tool run against the Simulator runtime with the
                                             library in it, as an ordinary process with no device, while the lab's
-                                            servers answer: a round of requests with no rules and one for each kind
-                                            of rule, checked, into evidence/LABEL. Boots nothing
+                                            servers answer: a round of requests and a web socket in each of
+                                            URLSession's loaders with no rules and once for each kind of rule, checked,
+                                            into evidence/LABEL. Boots nothing
     network_device.py serve FOLDER [--port=5830]
                                             the lab's test servers on the Mac until stopped: JSON over http on PORT and
                                             over https on PORT+1, with a certificate made for them in FOLDER. Boots
@@ -52,6 +54,11 @@ by rule: an answer changed, a recording played back, a bad network (TODO T48).
                                             the servers and then against its own recording played back: what CFNetwork's
                                             archive holds of a picture, a compressed body, a large body, an upload and a
                                             redirection, and whether each comes back the same; into evidence/LABEL
+    network_device.py sockets LABEL LIBRARY [--port=5830]
+                                            boot the same device and run the probe tool in it with the library and the
+                                            recording on: its web sockets in both of URLSession's loaders, over ws and
+                                            wss, and whether the archive has each one's messages in its upgrade's entry;
+                                            into evidence/LABEL
 
 `attrapp network DEVICE …` is `command` here.
 
@@ -124,9 +131,9 @@ def until(test, limit, step=0.5):
 
 
 LIBRARY = "attrapp-network.dylib"
-SOURCES = ("attrapp-network.m", "attrapp-answers.m", "attrapp-path.m")
+SOURCES = ("attrapp-network.m", "attrapp-answers.m", "attrapp-path.m", "attrapp-sockets.m", "attrapp-replay.m")
 CLANG = ["/usr/bin/xcrun", "--sdk", "iphonesimulator", "clang", "-target", "arm64-apple-ios17.0-simulator", "-fobjc-arc", "-Wall", "-Werror",
-         "-framework", "Foundation", "-framework", "Security"]
+         "-framework", "Foundation", "-framework", "Security", "-framework", "Network"]
 
 
 def build(label):
@@ -320,6 +327,11 @@ def window(last):
 
 
 def started(entry):
+    """When a request began, by the Mac's clock. An app whose clock is moved (TODO T51) stamps its entries with its own
+    time, CFNetwork's and the library's alike, so the library writes the Mac's beside it, and `archive` gives a
+    CFNetwork entry the time of its line in the log, which is the Mac's."""
+    if isinstance(entry.get("_macTime"), (int, float)):
+        return float(entry["_macTime"])
     try:
         return datetime.datetime.fromisoformat(entry["startedDateTime"]).timestamp()
     except (KeyError, TypeError, ValueError):
@@ -333,14 +345,17 @@ def served(entry):
         return "rule"
     if entry.get("serverIPAddress"):
         return "server"
+    if (entry.get("_attrapp") or {}).get("kind") == "messages":    # a web socket whose upgrade is not in the archive
+        return "server" if any(each.get("type") == "receive" for each in entry.get("_webSocketMessages", [])) else "nobody"
     return "cache" if entry.get("_fetchType") == "Local Cache" else "nobody"
 
 
-def answered(home, last="10m", app=None):
-    """What the library answered itself, which CFNetwork never saw: one HAR entry a line, beside the rules."""
+def answered(home, last="10m", app=None, name="answered.ndjson"):
+    """What the library answered itself, which CFNetwork never saw: one HAR entry a line, beside the rules. With
+    web.ndjson, what the web inspector's host wrote down of the apps' web views (webinspector_device.py)."""
     since = time.time() - window(last)
     try:
-        lines = (home / "answered.ndjson").read_text().splitlines()
+        lines = (home / name).read_text().splitlines()
     except OSError:
         return []
     entries = []
@@ -352,6 +367,34 @@ def answered(home, last="10m", app=None):
         if isinstance(entry, dict) and started(entry) >= since and (not app or entry.get("_bundle") == app):
             entries.append(entry)
     return entries
+
+
+def messages(home, last="10m", app=None):
+    """What the library wrote down of web sockets' messages (attrapp-sockets.m), which CFNetwork's archive does not
+    hold: {task: dict(url, process, pid, named, messages)}, each message as Chrome's archives have it, in the order sent.
+    A task of CFNetwork's loader is named as the archive names it; one of Network.framework's by its process and what
+    it says of itself ("Task <its session>.<its number>"), `named` false."""
+    since = time.time() - window(last)
+    try:
+        lines = (home / "sockets.ndjson").read_text().splitlines()
+    except OSError:
+        return {}
+    found = {}
+    for line in lines:
+        try:
+            message = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(message, dict) or message.get("macTime", message.get("time", 0)) < since or (app and message.get("_bundle") != app):
+            continue
+        task = found.setdefault(message.get("task") or f"{message.get('pid')} {message.get('object')}",
+                                dict(url=message.get("url"), process=message.get("process"), pid=message.get("pid"), named=bool(message.get("task")),
+                                     messages=[], macTime=message.get("macTime")))
+        task["messages"].append({key: value for key, value in message.items()
+                                 if key not in ("task", "object", "url", "process", "pid", "_bundle", "macTime")})
+    for task in found.values():
+        task["messages"].sort(key=lambda each: each.get("time", 0))
+    return found
 
 
 def archive(udid, last="10m", app=None, since=0.0):
@@ -378,6 +421,12 @@ def archive(udid, last="10m", app=None, since=0.0):
         except ValueError:
             continue
         entry["_process"] = dict(name=event.get("processImagePath", "").rsplit("/", 1)[-1], pid=process)
+        # The log's time is the Mac's, and CFNetwork writes the entry when the load is over, `time` milliseconds after it began.
+        try:
+            logged = datetime.datetime.strptime(event.get("timestamp", ""), "%Y-%m-%d %H:%M:%S.%f%z").timestamp()
+            entry["_macTime"] = round(logged - float(entry.get("time") or 0) / 1000, 3)
+        except (TypeError, ValueError):
+            pass
         if not app or entry["_process"]["name"] == name or entry.get("_sourceApplicationBundleIdentifier") == app:
             entries.append(entry)
     # CFNetwork writes an entry of its own for a task that the library answered: no server, and the cache's copy of an
@@ -391,11 +440,31 @@ def archive(udid, last="10m", app=None, since=0.0):
             real["_attrapp"] = dict(how, time=own.get("time"))
         else:
             entries.append(own)
+    # A web socket's messages go into the entry of its upgrade, which the archive names by the same task. One whose
+    # upgrade is not in the archive gets an entry of its own: it opened before the recording or before the time asked
+    # for, or it is a task of Network.framework's loader, whose upgrade CFNetwork does not record (netsockets-1).
+    sockets = messages(folder(udid), last, app)
+    for entry in entries:
+        found = sockets.pop(entry.get("_taskUUID"), None) if entry.get("_taskUUID") else None
+        if found:
+            entry["_webSocketMessages"] = found["messages"]
+    for task, found in sockets.items():
+        began = datetime.datetime.fromtimestamp(found["messages"][0].get("time", 0)).astimezone().isoformat(timespec="milliseconds")
+        why = ("CFNetwork's archive has no entry of this web socket's upgrade for the time asked" if found["named"] else
+               "a web socket of Network.framework's loader, whose upgrade CFNetwork does not record")
+        entries.append(dict(startedDateTime=began, time=0, request=dict(method="GET", url=found["url"], headers=[]), response=dict(status=0, headers=[]),
+                            _taskUUID=task if found["named"] else None, _webSocketMessages=found["messages"],
+                            _process=dict(name=found["process"], pid=found["pid"]), _attrapp=dict(kind="messages", why=why),
+                            **({"_macTime": found["macTime"]} if found.get("macTime") is not None else {})))
+    # What WebKit's networking process loads for a web view is not in CFNetwork's archive, which cannot record there: the
+    # web inspector's host writes each load of a page down beside the library's own answers.
+    entries += answered(folder(udid), last, app, "web.ndjson")
     entries = [entry for entry in entries if started(entry) >= since]
     for entry in entries:
         entry["_served"] = served(entry)
     entries.sort(key=started)
-    return dict(log=dict(version="1.2", creator=dict(name="CFNetwork and attrapp's network library, read by attrapp", version="1"), entries=entries)), lines
+    return dict(log=dict(version="1.2", creator=dict(name="CFNetwork, attrapp's network library and WebKit's inspector, read by attrapp", version="1"),
+                         entries=entries)), lines
 
 
 # The rules.
@@ -521,21 +590,27 @@ def whole(response):
 
 
 def play(home, archive_file, only=False, app=None):
-    """An HTTP archive, as `har` prints it, played back: each request that it holds is answered from it. With `only`
-    the archive is the whole network, and any other request fails as with no connection. An answer whose body was cut
-    when it was recorded is not played."""
+    """An HTTP archive, as `har` prints it, played back: each request that it holds is answered from it, and each web
+    socket that it holds with its messages is played by a server in the app. With `only` the archive is the whole
+    network, and any other request fails as with no connection. An answer whose body was cut when it was recorded is
+    not played."""
     path = pathlib.Path(archive_file).expanduser()
     try:
         entries = json.loads(path.read_text())["log"]["entries"]
-        answered_ones = [entry for entry in entries if isinstance(entry.get("response"), dict) and int(entry["response"].get("status") or 0) >= 100]
+        # A web socket's upgrade (101) is no answer to play: what follows it is played from its messages, if it has them.
+        answered_ones = [entry for entry in entries if isinstance(entry.get("response"), dict) and int(entry["response"].get("status") or 0) >= 100
+                         and int(entry["response"]["status"]) != 101]
         usable = [(entry["request"]["method"].upper(), entry["request"]["url"]) for entry in answered_ones if whole(entry["response"])]
         cut = sorted({f"{entry['request']['method'].upper()} {entry['request']['url']}" for entry in answered_ones if not whole(entry["response"])})
+        sockets = sum(1 for entry in entries if entry.get("_webSocketMessages") and entry["request"]["url"])
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
         raise ValueError(f"{archive_file} is not an HTTP archive ({type(error).__name__})") from error
-    if not usable:
-        raise ValueError(f"{archive_file} holds no request with a whole answer")
+    if not usable and not sockets:
+        raise ValueError(f"{archive_file} holds no request with a whole answer and no web socket with its messages")
     rule = add(home, dict(kind="play", url="*", others="offline" if only else None, app=app), ("archive", path))
     said = dict(rule, answers=len(usable), requests=len(set(usable)))
+    if sockets:
+        said["webSockets"] = sockets             # played from a server in the app (network/attrapp-replay.m)
     if cut:
         said["notPlayed"] = dict(why="the body was cut at the recording's limit; record again with a higher --megabytes", requests=cut)
     return said
@@ -571,7 +646,8 @@ def said(udid, bundle):
 def summary(har):
     return [dict(method=entry["request"]["method"], url=entry["request"]["url"], status=(entry.get("response") or {}).get("status"),
                  sent=(entry["request"].get("postData") or {}).get("text"), got=((entry.get("response") or {}).get("content") or {}).get("text"),
-                 app=entry.get("_sourceApplicationBundleIdentifier"), process=entry["_process"]["name"], served=entry.get("_served"))
+                 app=entry.get("_sourceApplicationBundleIdentifier"), process=entry["_process"]["name"], served=entry.get("_served"),
+                 **({"messages": len(entry["_webSocketMessages"])} if "_webSocketMessages" in entry else {}))
             for entry in har["log"]["entries"]]
 
 
@@ -693,6 +769,38 @@ def kind(udid, words=(), app=None):
     return dict(name=name, kind=kind_words(wanted), value=wanted, **kept)
 
 
+def web_host(udid, on, megabytes=1.0):
+    """The web views' host (webinspector_device.py): a process of its own for the device, which attaches through the
+    device's webinspectord to every page of every app that has the library making web views inspectable, records what
+    each loads and answers it by the rules and the kind. Started with the recording or the first rule, ended with
+    `off`; the library goes into the device's folder of libraries beside the network library, so an app that is open
+    already is reached once it is opened again. Each web view's first navigation waits for the host, up to 2 s, while
+    the host runs (11 to 14 ms in webinspector-atlaunch-2)."""
+    import signal
+    import webinspector_device as wi                 # here: it imports this module
+    held = folder(udid) / "web" / "host.json"
+    try:
+        pid = int(json.loads(held.read_text())["pid"])
+        os.kill(pid, 0)
+    except (OSError, ValueError, KeyError, TypeError):
+        pid = None
+    link = xctest.SIMULATORS / udid / "data/Library/attrapp/insert" / wi.LIBRARY
+    if not on:
+        if pid:
+            os.kill(pid, signal.SIGINT)              # the host takes its hold file and its notes away as it ends
+        (folder(udid) / "web" / "hold").unlink(missing_ok=True)    # and when it did not end well, the web views wait no more
+        link.unlink(missing_ok=True)
+        return dict(on=False, ended=pid)
+    library = wi.newest()
+    placed = xctest.insert(udid, library)
+    if not pid:
+        (folder(udid) / "web").mkdir(parents=True, exist_ok=True)
+        with open(folder(udid) / "web" / "host.log", "a") as log:
+            pid = subprocess.Popen([sys.executable, str(HERE / "webinspector_device.py"), "host", udid, f"--megabytes={megabytes}", "--hold=2"],
+                                   stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True).pid
+    return dict(on=True, host=pid, library=str(library), inApps="those opened from now on" if placed else "none: the device has no folder of libraries")
+
+
 def command(udid, action, what=(), app=None, last="10m", minutes=60, method=None, status=200, headers=(), body=None, body_file=None, after=None,
             rate=None, only=False, megabytes=1.0):
     """`attrapp network DEVICE ACTION …` for a booted device: what it did, for a rule the rules that hold now, and for
@@ -701,7 +809,7 @@ def command(udid, action, what=(), app=None, last="10m", minutes=60, method=None
     if action == "har" and not what:
         return archive(udid, last, app)[0]
     if action == "off" and not what:
-        return record(udid, False)
+        return dict(record(udid, False), webViews=web_host(udid, False))
     if action == "clear" and all(each.isdigit() for each in what):
         return dict(cleared=clear(home, [int(each) for each in what]), rules=rules(home)[0])
     if action == "rules" and not what:
@@ -709,7 +817,7 @@ def command(udid, action, what=(), app=None, last="10m", minutes=60, method=None
     if action == "kind" and (not what or what == ["none"]):
         return dict(kind=kind(udid, what, app=app))
     if action == "kind":
-        return dict(kind=kind(udid, what, app=app), library=in_apps(udid))
+        return dict(kind=kind(udid, what, app=app), library=in_apps(udid), webViews=web_host(udid, True))
     if action == "on" and not what:
         done = dict(recording=record(udid, True, minutes=minutes, limit=megabytes * (1 << 20)))
     elif action == "answer" and len(what) == 1:
@@ -725,10 +833,37 @@ def command(udid, action, what=(), app=None, last="10m", minutes=60, method=None
         raise ValueError({"answer": "answer takes one URL", "bad": f"bad takes one of {', '.join(BAD)}, then a URL if not every request",
                           "pass": "pass takes one URL", "play": "play takes one archive", "clear": "clear takes rule numbers, or nothing for all"}
                          .get(action, f"{action} takes nothing more"))
-    return dict(done, rules=rules(home)[0], library=in_apps(udid))
+    return dict(done, rules=rules(home)[0], library=in_apps(udid), webViews=web_host(udid, True, megabytes))
 
 
 # The library with no device.
+
+def echoes(folder, port):
+    """The web socket echo servers in threads of this process: ws on PORT, and wss on PORT+1 with the https server's
+    certificate from FOLDER, which the probe tool's pinning sessions trust."""
+    import socketserver
+    import web_device
+    socketserver.ThreadingTCPServer.allow_reuse_address = True    # the last run's connections may still hold the port
+    web_device.Echo.record = folder / "server.log"
+    plain = socketserver.ThreadingTCPServer(("127.0.0.1", port), web_device.Echo)
+    secure = socketserver.ThreadingTCPServer(("127.0.0.1", port + 1), web_device.Echo)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(*reversed(certificate(folder)[:2]))
+    secure.socket = context.wrap_socket(secure.socket, server_side=True)
+    for server in (plain, secure):
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    return f"ws://127.0.0.1:{port}/echo", f"wss://127.0.0.1:{port + 1}/echo", (plain, secure)
+
+
+# The tool's web sockets: in CFNetwork's loader and in Network.framework's, over ws and over wss.
+SOCKETS = {"cfnetwork": "webSocket", "network": "webSocketNW", "cfnetwork over TLS": "webSocketTLS", "network over TLS": "webSocketTLSNW"}
+# A web socket's recording that the probe plays back: the tool's messages, and a server that said something else.
+PLAYED = [dict(type="send", opcode=1, data="hello over a web socket", time=1.0), dict(type="receive", opcode=1, data="played: hello", time=1.1),
+          dict(type="send", opcode=2, data="AAEC/w==", time=1.2), dict(type="receive", opcode=2, data=base64.b64encode(b"played").decode(), time=1.3),
+          dict(type="send", opcode=9, data="", time=1.4), dict(type="receive", opcode=10, data="", time=1.5),
+          dict(type="send", opcode=8, data="bye", time=1.6, _closeCode=1000)]
+PLAYED_GOT = ["played: hello", base64.b64encode(b"played").decode()]
 
 def probe(label, build_label, port):
     """The probe tool run against the Simulator runtime as an ordinary process, with the library in it: a round of
@@ -741,10 +876,14 @@ def probe(label, build_label, port):
     assert (built / LIBRARY).exists() and (built / "probe").exists(), f"build/network-{build_label} has no library and probe; run `build` first"
     servers, home = serve(out, port), out / "rules"
     base, tls = servers["base"], servers["tls"]
-    environment = dict(ask_uikit.environment(out), DYLD_INSERT_LIBRARIES=str(built / LIBRARY), ATTRAPP_NETWORK=str(home))
+    # The web socket echo servers beside them. A process outside a device reads no device's preferences, so the tool is
+    # told in its environment that CFNetwork records, as `on` says it in a device, and the library writes its web
+    # sockets' messages down.
+    ws, wss, echoing = echoes(out, port + 2)
+    environment = dict(ask_uikit.environment(out), DYLD_INSERT_LIBRARIES=str(built / LIBRARY), ATTRAPP_NETWORK=str(home), ATTRAPP_NETWORK_RECORDING="1")
     result = dict(label=label, library=f"build/network-{build_label}", rounds=[], checks=[])
     with open(out / "probe-stderr.txt", "w") as errors:
-        tool = subprocess.Popen([str(built / "probe"), base, tls, servers["pin"]], env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        tool = subprocess.Popen([str(built / "probe"), base, tls, servers["pin"], ws, wss], env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=errors, text=True)
 
     def round_of(name):
@@ -772,6 +911,20 @@ def probe(label, build_label, port):
         first = came
         check("with no rules the server's certificate is refused where it is not pinned", came_to(came, "untrusted", error=-1202), came.get("untrusted"))
         asked = came["pinAsked"]
+        sockets = {loader: came.get(name, {}) for loader, name in SOCKETS.items()}
+        check("a web socket in each of URLSession's loaders, over ws and over wss: its text and binary message echoed",
+              all(each.get("got") == ["hello over a web socket", "AAEC/w=="] and "error" not in each for each in sockets.values())
+              and all(each.get("class") == ("NWURLSessionWebSocketTask" if loader.startswith("network") else "__NSURLSessionWebSocketTask")
+                      for loader, each in sockets.items()), sockets)
+        written = messages(home)
+        said = {loader: written.get(each.get("task") or f"{tool.pid} {each.get('object')}", {}).get("messages", []) for loader, each in sockets.items()}
+        # In this tool URLSession hands a ping's pong to the app about one time in seven, with or without the library and
+        # in both loaders (netprobe-13, and the tool alone); the ping and pong are written down exactly when it does.
+        expected = lambda pong: ([("send", 1, "hello over a web socket"), ("receive", 1, "hello over a web socket"), ("send", 2, "AAEC/w=="),
+                                  ("receive", 2, "AAEC/w==")] + ([("send", 9, ""), ("receive", 10, "")] if pong else []) + [("send", 8, "bye")])
+        check("each of their messages is written down while CFNetwork records, by the task's name or what it says of itself, as Chrome's archives have them",
+              all([(each.get("type"), each.get("opcode"), each.get("data")) for each in said[loader]] == expected(sockets[loader].get("pong"))
+                  and said[loader][-1].get("_closeCode") == 1000 for loader in sockets), said)
 
         answer(home, f"{base}/hello.json", body=json.dumps(dict(message="from a rule")))
         answer(home, "*/basket", method="POST", status=503, body="busy")
@@ -807,12 +960,19 @@ def probe(label, build_label, port):
         check("a slowed https request still asks the session's own pin", came_to(came, "pinned", 200, SECRET, least=1.0) and came["pinAsked"] == asked + 1, came)
         check("a slowed https request is still refused where nothing pins", came_to(came, "untrusted", error=-1202), came.get("untrusted"))
         check("a slowed redirection is followed", came_to(came, "moved", 200, real["moved"], least=2.0), came.get("moved"))
+        check("a web socket is not slowed: it goes out as with no rule, in either loader, over ws and wss",
+              all((came.get(name) or {}).get("got") == ["hello over a web socket", "AAEC/w=="] for name in SOCKETS.values()),
+              {name: came.get(name) for name in SOCKETS.values()})
 
         clear(home)
         bad(home, "lost")
         let_pass(home, f"{base}/hello.json")
         came = round_of("an exception")
         check("a request that is let pass goes out, before a wider rule", came_to(came, "plain", 200, real["plain"]) and came_to(came, "post", error=-1005), came)
+        check("a rule fails a web socket that CFNetwork's loader opens, over ws and wss, as it fails a request; Network.framework's loader asks no "
+              "rule for one", all((came.get(name) or {}).get("error") == -1005 for name in ("webSocket", "webSocketTLS"))
+              and all((came.get(name) or {}).get("got") == ["hello over a web socket", "AAEC/w=="] for name in ("webSocketNW", "webSocketTLSNW")),
+              {name: came.get(name) for name in SOCKETS.values()})
 
         clear(home)
         answer(home, f"{base}/moved", status=302, headers=["Location: /hello.json"])
@@ -835,20 +995,35 @@ def probe(label, build_label, port):
         entries.append(dict(request=dict(method="GET", url=f"{base}/pixel.png", headers=[]),
                             response=dict(status=200, headers=[dict(name="Content-Type", value="image/png")],
                                           content=dict(text=base64.b64encode(PIXEL).decode(), encoding="base64", mimeType="image/png"))))
+        # And a web socket to each echo server, whose server said something else than an echo, as `har` writes one.
+        for url in (ws, wss):
+            entries.append(dict(request=dict(method="GET", url=url, headers=[]), response=dict(status=101, headers=[]), _webSocketMessages=PLAYED))
         (out / "recorded.har").write_text(json.dumps(dict(log=dict(version="1.2", entries=entries)), indent=1) + "\n")
         stop(servers)
         play(home, out / "recorded.har", only=True)
         came = round_of("played back, the servers gone")
         check("a played request is answered as recorded, with no server", came_to(came, "post", 200, real["post"]) and came_to(came, "pinned", 200, SECRET), came)
+        check("a played web socket of CFNetwork's loader is answered as recorded, over ws and wss, by a server in the app; Network.framework's goes out",
+              all((came.get(name) or {}).get("got") == PLAYED_GOT for name in ("webSocket", "webSocketTLS"))
+              and all((came.get(name) or {}).get("got") == ["hello over a web socket", "AAEC/w=="] for name in ("webSocketNW", "webSocketTLSNW")),
+              {name: came.get(name) for name in SOCKETS.values()})
+        played_tasks = {(came.get(name) or {}).get("task"): url for name, url in (("webSocket", ws), ("webSocketTLS", wss))}
+        written, own = messages(home), {entry.get("_taskUUID"): entry for entry in answered(home)}
+        check("its messages are written down under the URL the app gave it, and its opening as played by the rule",
+              all(written.get(task, {}).get("url") == url and len(written[task]["messages"]) >= 5 and own.get(task, {}).get("request", {}).get("url") == url
+                  and own[task].get("_attrapp", {}).get("socket") and own[task].get("response", {}).get("status") == 101 for task, url in played_tasks.items()),
+              {task: dict(written=written.get(task, {}).get("url"), entry=own.get(task, {}).get("_attrapp")) for task in played_tasks})
         check("a request that the archive does not hold fails as with no connection", came_to(came, "moved", error=-1009), came.get("moved"))
         check("a played picture is the bytes that were recorded", came_to(came, "picture", 200) and came["picture"].get("sha256") == first["picture"]["sha256"],
               came.get("picture"))
         came = round_of("played back again")
         check("a request recorded twice gets its later answer after the first", came_to(came, "plain", 200, "the second answer"), came.get("plain"))
+        check("a web socket recorded once is played again", all((came.get(name) or {}).get("got") == PLAYED_GOT for name in ("webSocket", "webSocketTLS")),
+              {name: came.get(name) for name in ("webSocket", "webSocketTLS")})
         # The network's kind, which a process outside a device takes from its environment when it starts.
         rules_before = rules(home)[0]
         clear(home)
-        offline = subprocess.run([str(built / "probe"), base, tls, servers["pin"]], input="go\n", capture_output=True, text=True, timeout=120,
+        offline = subprocess.run([str(built / "probe"), base, tls, servers["pin"], ws, wss], input="go\n", capture_output=True, text=True, timeout=120,
                                  env=dict(environment, ATTRAPP_NETWORK_KIND=str(kind_value(["offline", "loopback"]))))
         came = json.loads(offline.stdout.splitlines()[-1]) if offline.stdout.strip() else {}
         result["rounds"].append(dict(name="the kind offline, the loopback too", rules=[], came=came))
@@ -856,6 +1031,12 @@ def probe(label, build_label, port):
               all(came_to(came, name, error=-1009) for name in ("plain", "post", "pinned", "large", "upload", "download")), came)
         check("and a socket of the tool's own is told there is no way there", came.get("socket") == dict(connected=False, errno=51), came.get("socket"))
         check("with no kind such a socket connects", first.get("socket") == dict(connected=True), first.get("socket"))
+        offline_sockets = [came.get(name, {}) for name in SOCKETS.values()]
+        offline_pid = json.loads(offline.stdout.splitlines()[0]).get("ready") if offline.stdout.strip() else None
+        names = set(messages(home))
+        check("a web socket fails as with no connection in either loader, over ws and wss, and nothing of it is written down",
+              all(each.get("error") == -1009 and (each.get("task") or f"{offline_pid} {each.get('object')}") not in names for each in offline_sockets),
+              offline_sockets)
         keep(home, rules_before, rules(home)[1])
         own = answered(home)
         kinds = sorted({entry.get("_attrapp", {}).get("kind") for entry in own})
@@ -872,8 +1053,9 @@ def probe(label, build_label, port):
             tool.wait(timeout=30)
         except subprocess.TimeoutExpired:
             tool.kill()
-        for server in servers["servers"]:
+        for server in (*servers["servers"], *echoing):
             server.shutdown()
+            server.server_close()
         result["passed"] = "stopped" not in result and all(each["passed"] for each in result["checks"])
         (out / "result.json").write_text(json.dumps(result, indent=1) + "\n")
         say(f"{sum(each['passed'] for each in result['checks'])} of {len(result['checks'])} checks passed; evidence/{label}/result.json")
@@ -1151,6 +1333,87 @@ def bodies(label, build_label, port, megabytes=1.0):
     return result
 
 
+def sockets(label, build_label, port):
+    """The probe tool's web sockets in the lab's device, with the library and the recording on: in CFNetwork's loader
+    and in Network.framework's, over ws and over wss. Whether CFNetwork's archive has an upgrade of each, and whether
+    `har` puts each one's messages into it."""
+    out = ROOT / "evidence" / label
+    out.mkdir(parents=True)                          # a label is used once
+    built = ROOT / "build" / f"network-{build_label}"
+    assert (built / LIBRARY).exists() and (built / "probe").exists(), f"build/network-{build_label} has no library and probe; run `build` first"
+    udid, state = xctest.device(DEVICE)
+    assert state == "Shutdown", f"{DEVICE} is {state}; shut it down first"
+    servers, home = serve(out, port), folder(udid)
+    ws, wss, echoing = echoes(out, port + 2)
+    result = dict(label=label, library=f"build/network-{build_label}", device=dict(name=DEVICE, udid=udid), sockets={}, checks=[])
+    began = time.time()
+
+    def check(what, passed, saw):
+        result["checks"].append(dict(what=what, passed=bool(passed), saw=saw))
+        say(f"{'ok  ' if passed else 'FAIL'} {what}: {json.dumps(saw, default=str)[:600]}")
+
+    try:
+        xctest.boot_empty(udid, list(xctest.TEST_JOBS), out)
+        clear(home)
+        (home / "sockets.ndjson").unlink(missing_ok=True)
+        result["recording"] = record(udid, True)
+        done = subprocess.run(xctest.SIMCTL + ["spawn", udid, str(built / "probe"), servers["base"], servers["tls"], servers["pin"], ws, wss], input="go\n",
+                              env=dict(os.environ, SIMCTL_CHILD_DYLD_INSERT_LIBRARIES=str(built / LIBRARY)), capture_output=True, text=True, timeout=300)
+        lines = [json.loads(line) for line in done.stdout.splitlines() if line.startswith("{")]
+        assert len(lines) == 2, f"the probe said {done.stdout[-300:]!r} and {done.stderr[-300:]!r}"
+        came, pid = lines[1], lines[0].get("ready")
+        time.sleep(3)                                # CFNetwork writes an entry as its load ends; the log may take a moment more
+        har, _ = archive(udid, f"{int(time.time() - began) + 30}s", since=began)
+        har["log"]["entries"] = [entry for entry in har["log"]["entries"] if entry["_process"]["name"] == "probe"]
+        (out / "sockets.har").write_text(json.dumps(har, indent=1) + "\n")
+        place = lambda url: url.split("://", 1)[-1]  # CFNetwork's task made from a URL says http where it was given ws
+        named = {came.get(name, {}).get("task") for name in SOCKETS.values()} - {None}
+        for loader, name in SOCKETS.items():
+            socket = came.get(name, {})
+            url = wss if "TLS" in name else ws
+            entries = [dict(url=entry["request"]["url"], status=(entry.get("response") or {}).get("status"), task=entry.get("_taskUUID"),
+                            kind=(entry.get("_attrapp") or {}).get("kind"), messages=[(each.get("type"), each.get("opcode")) for each in entry.get("_webSocketMessages", [])])
+                       for entry in har["log"]["entries"] if place(entry["request"]["url"]) == place(url)]
+            result["sockets"][loader] = dict(tool=socket, entries=entries)
+            expected = [("send", 1), ("receive", 1), ("send", 2), ("receive", 2)] + ([("send", 9), ("receive", 10)] if socket.get("pong") else []) + [("send", 8)]
+            echoed = socket.get("got") == ["hello over a web socket", "AAEC/w=="]
+            if socket.get("task"):                   # CFNetwork's loader: its upgrade is in the archive, named by the same task
+                holding = [entry for entry in entries if entry["task"] == socket["task"]]
+                check(f"{loader}: echoed, and its messages in the entry of its upgrade", echoed and len(holding) == 1 and holding[0]["status"] == 101
+                      and holding[0]["messages"] == expected, dict(tool=socket, entries=entries))
+            else:                                    # Network.framework's: CFNetwork records no upgrade of it
+                holding = [entry for entry in entries if entry["kind"] == "messages" and entry["url"] == url]
+                check(f"{loader}: echoed, no upgrade of it in CFNetwork's archive, and its messages in an entry of their own",
+                      echoed and len(holding) == 1 and holding[0]["messages"] == expected
+                      and not any(entry["status"] == 101 and entry["task"] not in named for entry in entries), dict(tool=socket, entries=entries))
+        shown = xctest.simctl("spawn", udid, "log", "show", "--last", f"{int(time.time() - began) + 30}s", "--style", "ndjson", "--predicate",
+                              f'processID == {int(pid or 0)} AND eventMessage BEGINSWITH "attrapp-network: "', limit=600)
+        result["librarySaid"] = sorted({json.loads(line).get("eventMessage", "")[:300] for line in shown.stdout.splitlines()
+                                        if line.startswith("{") and "eventMessage" in line})
+        if (home / "sockets.ndjson").exists():
+            (out / "sockets.ndjson").write_text((home / "sockets.ndjson").read_text())
+        record(udid, False)
+    except (AssertionError, subprocess.SubprocessError, OSError, RuntimeError, TypeError, ValueError, KeyError) as error:
+        result["stopped"] = f"{type(error).__name__}: {error}"
+        say("stopped:", result["stopped"])
+    finally:
+        for server in (*servers["servers"], *echoing):
+            server.shutdown()
+            server.server_close()
+        try:
+            xctest.simctl("shutdown", udid, limit=300)
+        except subprocess.TimeoutExpired:
+            result["shutdown"] = "timed out"
+        xctest.leave_empty(udid)
+        result["secondsUp"] = round(time.time() - began, 1)
+        result["stateAtTheEnd"] = xctest.device(DEVICE)[1]
+        result["passed"] = "stopped" not in result and bool(result["checks"]) and all(each["passed"] for each in result["checks"])
+        (out / "result.json").write_text(json.dumps(result, indent=1, default=str) + "\n")
+        say(f"{DEVICE} is {result['stateAtTheEnd']} after {result['secondsUp']} s; {sum(each['passed'] for each in result['checks'])} of "
+            f"{len(result['checks'])} checks passed; evidence/{label}/result.json")
+    return result
+
+
 def tests(label, fixture, port):
     """The network as a fixture for an app's UI test: Fetch's requests are recorded once, the servers end, the
     recording is played back, and xcodebuild runs the UI test that expects the recorded answers. Nothing here hands
@@ -1259,6 +1522,8 @@ def main():
     if arguments[:1] == ["bodies"] and len(arguments) == 3:
         result = bodies(arguments[1], arguments[2], int(options.get("port", 5830)), float(options.get("megabytes", 1)))
         raise SystemExit(1 if "stopped" in result else 0)
+    if arguments[:1] == ["sockets"] and len(arguments) == 3:
+        raise SystemExit(0 if sockets(arguments[1], arguments[2], int(options.get("port", 5830)))["passed"] else 1)
     raise SystemExit(__doc__)
 
 

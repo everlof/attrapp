@@ -1,0 +1,56 @@
+# Flight, the lab's fixture for the flight recorder (TODO T55): an app written as any is, with things to touch and a
+# server to ask. xcodegen makes the project from this; experiments/xctest_device.py builds it, and
+# experiments/flight_device.py records a flight of it and plays the flight into a new installation.
+name: Flight
+options:
+  bundleIdPrefix: dev.scratch.simulacrum
+  deploymentTarget:
+    iOS: "17.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    CODE_SIGN_IDENTITY: "-"
+    DEVELOPMENT_TEAM: ""
+    TARGETED_DEVICE_FAMILY: "1"
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  Flight:
+    type: application
+    platform: iOS
+    sources: [App]
+    info:
+      path: App/Info.plist
+      properties:
+        UILaunchScreen: {}
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        CFBundleURLTypes:
+          - CFBundleURLName: dev.scratch.simulacrum.flight
+            CFBundleURLSchemes: [attrappflight]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.scratch.simulacrum.flight
+        GENERATE_INFOPLIST_FILE: NO
+  FlightUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [UITests]
+    dependencies:
+      - target: Flight
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.scratch.simulacrum.flight.uitests
+        GENERATE_INFOPLIST_FILE: YES
+schemes:
+  Flight:
+    build:
+      targets:
+        Flight: all
+        FlightUITests: [test]
+    test:
+      targets:
+        - name: FlightUITests
+          parallelizable: false
