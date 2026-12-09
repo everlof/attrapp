@@ -1,0 +1,8 @@
+{
+ "name": "label",
+ "about": "A shelf label that holds a line of text and a JSON record of MIME type application/json.",
+ "type": "mifare-ultralight",
+ "identifier": "04B5A1C2D3E481",
+ "records": [{"text": "Shelf 14", "language": "en"}, {"mime": "application/json", "data": "{\"shelf\":14,\"items\":3}"}],
+ "capacity": 492
+}

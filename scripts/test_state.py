@@ -37,12 +37,14 @@ class Device(unittest.TestCase):
         patcher = mock.patch.object(state_device.xctest, "simctl", side_effect=self.simctl)
         patcher.start()
         self.addCleanup(patcher.stop)
-        self.held = {}
+        self.held, self.keeps = {}, True             # whether something in the device is registered for the names
 
     def simctl(self, *arguments, limit=300):
-        self.calls.append(arguments)
         if arguments[2:3] == ("notifyutil",) and "-g" in arguments:
             return answered("".join(f"{key} {self.held.get(key, 0)}\n" for key in arguments[4::2]))
+        self.calls.append(arguments)
+        if arguments[2:4] == ("notifyutil", "-s") and self.keeps:
+            self.held[arguments[4]] = int(arguments[5])
         return answered()
 
     def test_low_power_and_heat_are_the_states_foundation_reads(self):
@@ -63,6 +65,40 @@ class Device(unittest.TestCase):
         self.assertEqual(state_device.current("UDID"), dict(battery="100% full", lowpower="on", thermal="serious"))
         self.held = {}
         self.assertEqual(state_device.current("UDID"), dict(battery="none", lowpower="off", thermal="nominal"))
+
+    def test_a_state_that_nothing_in_the_device_keeps_gets_a_notifyutil_that_waits_on_it(self):
+        self.keeps = False
+
+        def waiter(udid, key):
+            self.keeps = True                        # from now on the state holds
+            waited.append((udid, key))
+        waited = []
+        with mock.patch.object(state_device, "waiter", side_effect=waiter):
+            said = state_device.apply("UDID", ("battery", (40, "unplugged")))
+            self.assertEqual(waited, [("UDID", "com.apple.system.powersources.percent")])
+            self.assertEqual(said, dict(keptBy="a notifyutil left waiting in the device", statusBar="set"))
+            self.assertEqual(state_device.current("UDID")["battery"], "40% unplugged")
+            # Once kept, the next change needs no other; nor does a state that is taken away.
+            self.assertEqual(state_device.apply("UDID", ("battery", (12, "charging"))), dict(statusBar="set"))
+            self.assertEqual(state_device.apply("UDID", ("lowpower", False)), {})
+            self.assertEqual(len(waited), 1)
+
+    def test_a_battery_puts_the_library_where_the_home_screen_finds_it(self):
+        placed = dict(path="/somewhere/attrapp-battery.dylib", inApps="those opened from now on in this device")
+        with mock.patch.object(state_device, "booted", return_value="UDID"), mock.patch.object(state_device, "newest", return_value="/somewhere/attrapp-battery.dylib"), \
+                mock.patch.object(state_device.xctest, "into_apps", return_value=placed) as into:
+            self.assertNotIn("batteryLibrary", state_device.change("device", ["lowpower", "on", "battery", "none"]))
+            into.assert_not_called()
+            self.assertEqual(state_device.change("device", ["battery", "40"])["batteryLibrary"], placed)
+            into.assert_called_once_with("UDID", "/somewhere/attrapp-battery.dylib")
+
+    def test_a_disk_is_one_apps_and_goes_to_the_disk_tool(self):
+        import disk_device
+        with mock.patch.object(disk_device, "change", return_value=dict(now=dict(disk="full"))) as change:
+            self.assertEqual(state_device.change("My Phone", ["disk", "dev.example.shop", "free", "4M"]), dict(now=dict(disk="full")))
+            change.assert_called_once_with("My Phone", "dev.example.shop", ["free", "4M"])
+        with self.assertRaises(ValueError):
+            state_device.change("My Phone", ["disk"])
 
     def test_a_failing_notifyutil_is_said(self):
         state_device.xctest.simctl.side_effect = lambda *arguments, limit=300: answered("no notifyd", 1)

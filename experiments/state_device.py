@@ -6,13 +6,21 @@
     state_device.py set DEVICE [WHAT …]     changes the state of a booted Simulator device, the lab's or anybody's, and
                                             says what it is now. WHAT is any of: battery PERCENT [unplugged|charging|full],
                                             battery none, lowpower on|off, thermal nominal|fair|serious|critical,
-                                            memory-warning. Boots nothing; `attrapp state` is this
+                                            memory-warning. A battery also puts the library where the device's home-screen
+                                            process finds it for the apps it opens from then on, if the device is one of
+                                            attrapp's. `disk BUNDLE full|free BYTES|normal` is one app's disk
+                                            (disk_device.py). Boots nothing; `attrapp state` is this
     state_device.py run LABEL LIBRARY FIXTURE
                                             boot the lab's almost-empty device, install FIXTURE's app (a build of
                                             experiments/state/app by `xctest_device.py build`), open it as it is and with
                                             the library, and change the state a step at a time. What the app says after
                                             each step, a picture of the screen, the app's log and the device's weight go
                                             to evidence/LABEL; the device is shut down again
+    state_device.py opened LABEL FIXTURE [DEVICE]
+                                            boot the lab's almost-empty device (or the lab device named), set a battery,
+                                            and open FIXTURE's app as any app is opened, with nothing handed to it: the
+                                            device's home-screen process puts the library into it. What the app says then
+                                            and after three changes goes to evidence/LABEL; the device is shut down again
     state_device.py tests LABEL FIXTURE     the app's UI test through `xcodebuild test-without-building`, in the
                                             almost-empty device with Low Power Mode on and the heat serious, set before
                                             the test runs. No library: neither needs one
@@ -82,6 +90,17 @@ def build(label):
     return made.returncode
 
 
+def newest():
+    """The newest build of the battery library, built now if there is none or its source is newer."""
+    builds = sorted((ROOT / "build").glob(f"state-*/{LIBRARY}"), key=lambda path: path.stat().st_mtime)
+    if builds and builds[-1].stat().st_mtime >= (HERE / "state" / "attrapp-battery.m").stat().st_mtime:
+        return builds[-1]
+    label = time.strftime("auto-%Y%m%d-%H%M%S")
+    if build(label):
+        raise RuntimeError(f"the battery library did not build; build/state-{label}/build.txt says why")
+    return ROOT / "build" / f"state-{label}" / LIBRARY
+
+
 def parse(words):
     """WHAT … as (what, value) steps, in the order given."""
     steps, words = [], list(words)
@@ -131,6 +150,34 @@ def notify(udid, key, value):
         raise RuntimeError(f"notifyutil in the device exited {done.returncode}: {(done.stderr or done.stdout).strip()[:300]}")
 
 
+def read(udid, key):
+    got = xctest.simctl("spawn", udid, "notifyutil", "-g", key, limit=60).stdout.strip().rpartition(" ")[2]
+    return int(got) if got.isdigit() else 0
+
+
+def waiter(udid, key):
+    """A notifyutil left in the device that waits on a name, and so keeps the name's state; it ends with the device."""
+    subprocess.Popen(xctest.SIMCTL + ["spawn", udid, "notifyutil", "-w", key], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def hold(udid, key, value):
+    """A notify state set so that it lasts. notifyd keeps a name's state only while something in the device is registered
+    for the name: on a phone the daemon that owns it is. In a Simulator nothing is for the battery until an app with
+    the library runs, so a battery set before the app is opened was gone when it started (state-opened-1). Where the
+    state does not hold, a notifyutil that waits on the name is left in the device."""
+    notify(udid, key, value)
+    if not value or read(udid, key) == value:
+        return {}
+    waiter(udid, key)
+    for _ in range(40):
+        notify(udid, key, value)
+        if read(udid, key) == value:
+            return dict(keptBy="a notifyutil left waiting in the device")
+        time.sleep(0.25)
+    return dict(keptBy="nothing: the state is lost until an app that asks for it runs")
+
+
 def memory_warning(udid):
     """What Simulator.app's menu item does: the file that libdispatch in each of the device's processes watches, touched."""
     named = xctest.simctl("getenv", udid, "SIMULATOR_MEMORY_WARNINGS", limit=60).stdout.strip()
@@ -144,9 +191,9 @@ def memory_warning(udid):
 def apply(udid, step):
     what, value = step
     if what == "lowpower":
-        notify(udid, KEYS["lowpower"], int(value))
+        return hold(udid, KEYS["lowpower"], int(value))
     elif what == "thermal":
-        notify(udid, KEYS["thermal"], THERMAL[value])
+        return hold(udid, KEYS["thermal"], THERMAL[value])
     elif what == "memory-warning":
         return dict(touched=memory_warning(udid))
     elif value is None:
@@ -154,10 +201,9 @@ def apply(udid, step):
         return dict(statusBar="left as it was")
     else:
         level, state = value
-        notify(udid, KEYS["battery"], VALID | level | (CHARGING if state == "charging" else 0) | (FULL if state == "full" else 0))
+        kept = hold(udid, KEYS["battery"], VALID | level | (CHARGING if state == "charging" else 0) | (FULL if state == "full" else 0))
         bar = xctest.simctl("status_bar", udid, "override", "--batteryState", STATUS_BAR[state], "--batteryLevel", str(level), limit=60)
-        return dict(statusBar="set" if bar.returncode == 0 else f"not set: {(bar.stderr or bar.stdout).strip()[:200]}")
-    return {}
+        return dict(kept, statusBar="set" if bar.returncode == 0 else f"not set: {(bar.stderr or bar.stdout).strip()[:200]}")
 
 
 def current(udid):
@@ -175,13 +221,23 @@ def current(udid):
 
 
 def change(device, words):
-    """`attrapp state DEVICE [WHAT …]`: each change in turn, then what the device holds."""
+    """`attrapp state DEVICE [WHAT …]`: each change in turn, then what the device holds. `disk BUNDLE …` is one app's
+    disk, which is disk_device.py's: full, with some bytes left, or the Mac's again."""
+    if list(words[:1]) == ["disk"]:
+        if len(words) < 2:
+            raise ValueError("disk takes the app's bundle identifier, then full, free BYTES or normal; with the identifier alone, what the app has")
+        import disk_device
+        return disk_device.change(device, words[1], words[2:])
     steps = parse(words)
     udid = booted(device)
     done = []
     for step in steps:
         done.append(dict(what=step[0], value=step[1], **apply(udid, step)))
-    return dict(device=udid, changed=done, now=current(udid))
+    result = dict(device=udid, changed=done, now=current(udid))
+    if any(what == "battery" and value for what, value in steps):
+        # An app is told of the battery only with the library in it; the rest of the state needs nothing in the app.
+        result["batteryLibrary"] = xctest.into_apps(udid, newest())
+    return result
 
 
 def end(result, out, udid, name, began):
@@ -280,6 +336,41 @@ def run(label, build_label, fixture):
     return result
 
 
+def opened(label, fixture, name):
+    """The battery for an app that nothing hands the library: it is set in the device first, which links the library
+    where the home-screen process finds it, and the app is then opened as any is."""
+    out = ROOT / "evidence" / label
+    out.mkdir(parents=True)                          # a label is used once
+    app = fixture_app(fixture)
+    bundle = plistlib.loads((app / "Info.plist").read_bytes())["CFBundleIdentifier"]
+    udid, state = xctest.device(name)
+    assert state == "Shutdown", f"{name} is {state}; shut it down first"
+    result = dict(label=label, fixture=fixture, app=bundle, device=dict(name=name, udid=udid), weights={}, steps=[])
+    before, began = set(xctest.tool.processes()), time.time()
+    try:
+        xctest.boot_empty(udid, list(xctest.TEST_JOBS), out)
+        result["weights"]["afterBoot"] = xctest.weight(udid, before)
+        installed = xctest.simctl("install", udid, str(app), limit=300)
+        assert installed.returncode == 0, f"install exited {installed.returncode}: {installed.stderr.strip()[:300]}"
+        result["set"] = change(udid, ["battery", "40", "unplugged"])
+        assert result["set"]["batteryLibrary"]["inApps"].startswith("those opened"), f"the home screen takes no libraries: {result['set']['batteryLibrary']}"
+        launched = xctest.simctl("launch", udid, bundle, limit=120)
+        assert launched.returncode == 0, f"launch exited {launched.returncode}: {launched.stderr.strip()[:300]}"
+        assert until(lambda: says(udid, bundle, dict(battery="battery: 40% unplugged")), 60), f"the app said {gauges(udid, bundle)}"
+        result["atLaunch"] = gauges(udid, bundle)
+        say("opened as any app is:", result["atLaunch"])
+        for index, (words, expected) in enumerate(TOUR[:3]):
+            step(out, udid, bundle, index, words, expected, result["steps"])
+        result["weights"]["withTheApp"] = xctest.weight(udid, before)
+        result["passed"] = all(entry["seen"] for entry in result["steps"])
+    except (AssertionError, subprocess.SubprocessError, OSError, RuntimeError) as error:
+        result["stopped"] = f"{type(error).__name__}: {error}"
+        say("stopped:", result["stopped"])
+    finally:
+        end(result, out, udid, name, began)
+    return result
+
+
 def tests(label, fixture):
     out = ROOT / "evidence" / label
     out.mkdir(parents=True)                          # a label is used once
@@ -325,6 +416,9 @@ def main():
         return
     if arguments[:1] == ["run"] and len(arguments) == 4:
         result = run(*arguments[1:])
+        raise SystemExit(0 if result.get("passed") else 1)
+    if arguments[:1] == ["opened"] and len(arguments) in (3, 4):
+        result = opened(arguments[1], arguments[2], arguments[3] if len(arguments) == 4 else xctest.NAMES["empty"])
         raise SystemExit(0 if result.get("passed") else 1)
     if arguments[:1] == ["tests"] and len(arguments) == 3:
         result = tests(*arguments[1:])

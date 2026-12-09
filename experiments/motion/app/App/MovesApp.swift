@@ -1,0 +1,249 @@
+import CoreMotion
+import OSLog
+import SwiftUI
+import UIKit
+
+// What an app is told of the phone's motion, written as apps ask: every CMMotionManager update with a handler on a
+// queue of its own, the pedometer since the app opened, the relative altitude, the activity, and shakes through the
+// window's motionEnded, the way SwiftUI apps catch them. Nothing is checked for availability first, as many apps do
+// not; what each class says of it is shown. Each change is in the log, and twice a second in Documents/moves.json for
+// experiments/motion_device.py.
+@main
+struct MovesApp: App {
+    @StateObject private var moves = Moves()
+
+    var body: some Scene {
+        WindowGroup {
+            ContentView(moves: moves)
+        }
+    }
+}
+
+extension Notification.Name {
+    static let shaken = Notification.Name("dev.scratch.simulacrum.moves.shaken")
+}
+
+// UIKit hands a shake to the first responder and up the chain to the window; SwiftUI has no handler of its own.
+extension UIWindow {
+    open override func motionEnded(_ motion: UIEvent.EventSubtype, with event: UIEvent?) {
+        if motion == .motionShake {
+            NotificationCenter.default.post(name: .shaken, object: nil)
+        }
+        super.motionEnded(motion, with: event)
+    }
+}
+
+private func degrees(_ radians: Double) -> Double { radians * 180 / .pi }
+
+private func rounded(_ value: Double, _ places: Double = 3) -> Double {
+    let scale = pow(10, places)
+    return (value * scale).rounded() / scale
+}
+
+private func triple(_ x: Double, _ y: Double, _ z: Double) -> [Double] { [rounded(x), rounded(y), rounded(z)] }
+
+final class Moves: ObservableObject {
+    private let log = Logger(subsystem: "dev.scratch.simulacrum.moves", category: "motion")
+    private let manager = CMMotionManager()
+    private let pedometer = CMPedometer()
+    private let altimeter = CMAltimeter()
+    private let activities = CMMotionActivityManager()
+    private let queue = OperationQueue()
+    private let opened = Date()
+    private let lock = NSLock()
+
+    // What came, kept by the handlers on their queue and read by the timer on the main queue.
+    private var counts = ["accelerometer": 0, "gyro": 0, "magnetometer": 0, "deviceMotion": 0, "pedometer": 0, "altitude": 0, "activity": 0]
+    private var acceleration: CMAcceleration?
+    private var peak = 0.0
+    private var rotation: CMRotationRate?
+    private var field: CMMagneticField?
+    private var motion: CMDeviceMotion?
+    private var walked: CMPedometerData?
+    private var walkedError: Int?
+    private var altitude: CMAltitudeData?
+    private var activity: CMMotionActivity?
+    private var lastTimestamp = 0.0
+    private var shakes = 0
+    private var timer: Timer?
+
+    @Published var available = "available: …"
+    @Published var accelerometer = "accelerometer: …"
+    @Published var gyro = "gyro: …"
+    @Published var attitude = "attitude: …"
+    @Published var gravity = "gravity: …"
+    @Published var steps = "steps: …"
+    @Published var height = "altitude: …"
+    @Published var moving = "activity: …"
+    @Published var shaken = "shakes: 0"
+    @Published var permission = "motion permission: …"
+
+    init() {
+        queue.name = "moves"
+        queue.maxConcurrentOperationCount = 1
+        manager.accelerometerUpdateInterval = 0.05
+        manager.gyroUpdateInterval = 0.05
+        manager.magnetometerUpdateInterval = 0.1
+        manager.deviceMotionUpdateInterval = 1.0 / 30
+        manager.startAccelerometerUpdates(to: queue) { [weak self] data, _ in
+            guard let self, let data else { return }
+            self.took("accelerometer", data.timestamp) {
+                self.acceleration = data.acceleration
+                let a = data.acceleration
+                self.peak = max(self.peak, (a.x * a.x + a.y * a.y + a.z * a.z).squareRoot())
+            }
+        }
+        manager.startGyroUpdates(to: queue) { [weak self] data, _ in
+            guard let self, let data else { return }
+            self.took("gyro", data.timestamp) { self.rotation = data.rotationRate }
+        }
+        manager.startMagnetometerUpdates(to: queue) { [weak self] data, _ in
+            guard let self, let data else { return }
+            self.took("magnetometer", data.timestamp) { self.field = data.magneticField }
+        }
+        manager.startDeviceMotionUpdates(using: .xArbitraryZVertical, to: queue) { [weak self] data, _ in
+            guard let self, let data else { return }
+            self.took("deviceMotion", data.timestamp) { self.motion = data }
+        }
+        pedometer.startUpdates(from: opened) { [weak self] data, error in
+            guard let self else { return }
+            self.took("pedometer", nil) {
+                if let data { self.walked = data }
+                self.walkedError = (error as NSError?)?.code
+            }
+        }
+        altimeter.startRelativeAltitudeUpdates(to: queue) { [weak self] data, _ in
+            guard let self, let data else { return }
+            self.took("altitude", data.timestamp) { self.altitude = data }
+        }
+        activities.startActivityUpdates(to: queue) { [weak self] data in
+            guard let self, let data else { return }
+            self.took("activity", nil) { self.activity = data }
+        }
+        NotificationCenter.default.addObserver(forName: .shaken, object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            self.lock.lock()
+            self.shakes += 1
+            self.lock.unlock()
+            self.log.notice("shaken")
+            self.read(because: "shake")
+        }
+        timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.read(because: "timer") }
+        read(because: "launch")
+    }
+
+    private func took(_ kind: String, _ timestamp: TimeInterval?, _ keep: () -> Void) {
+        lock.lock()
+        counts[kind, default: 0] += 1
+        if let timestamp { lastTimestamp = timestamp }
+        keep()
+        lock.unlock()
+    }
+
+    private func read(because reason: String) {
+        lock.lock()
+        let counts = counts, acceleration = acceleration, rotation = rotation, field = field, motion = motion, walked = walked,
+            walkedError = walkedError, altitude = altitude, activity = activity, shakes = shakes, peak = peak, lastTimestamp = lastTimestamp
+        self.peak = 0
+        lock.unlock()
+
+        let availability = ["accelerometer": manager.isAccelerometerAvailable, "gyro": manager.isGyroAvailable,
+                            "magnetometer": manager.isMagnetometerAvailable, "deviceMotion": manager.isDeviceMotionAvailable,
+                            "steps": CMPedometer.isStepCountingAvailable(), "floors": CMPedometer.isFloorCountingAvailable(),
+                            "altitude": CMAltimeter.isRelativeAltitudeAvailable(), "activity": CMMotionActivityManager.isActivityAvailable()]
+        available = "available: " + ["accelerometer", "gyro", "magnetometer", "deviceMotion", "steps", "floors", "altitude", "activity"]
+            .map { "\($0) \(availability[$0]! ? "yes" : "no")" }.joined(separator: ", ")
+        var now: [String: Any] = ["after": reason, "available": availability, "counts": counts, "shakes": shakes,
+                                  "uptime": rounded(ProcessInfo.processInfo.systemUptime), "lastTimestamp": rounded(lastTimestamp)]
+        if let a = acceleration {
+            accelerometer = String(format: "accelerometer: %.2f %.2f %.2f", a.x, a.y, a.z)
+            now["acceleration"] = triple(a.x, a.y, a.z)
+            now["peak"] = rounded(peak)
+        } else {
+            accelerometer = "accelerometer: none (\(counts["accelerometer"]!))"
+        }
+        if let r = rotation {
+            gyro = String(format: "gyro: %.2f %.2f %.2f", r.x, r.y, r.z)
+            now["rotation"] = triple(r.x, r.y, r.z)
+        } else {
+            gyro = "gyro: none"
+        }
+        if let f = field { now["field"] = triple(f.x, f.y, f.z) }
+        if let m = motion {
+            let pitch = degrees(m.attitude.pitch), roll = degrees(m.attitude.roll), yaw = degrees(m.attitude.yaw)
+            attitude = String(format: "attitude: pitch %.0f roll %.0f yaw %.0f", pitch, roll, yaw)
+            gravity = String(format: "gravity: %.2f %.2f %.2f", m.gravity.x, m.gravity.y, m.gravity.z)
+            now["attitude"] = [rounded(pitch, 1), rounded(roll, 1), rounded(yaw, 1)]
+            now["gravity"] = triple(m.gravity.x, m.gravity.y, m.gravity.z)
+            now["user"] = triple(m.userAcceleration.x, m.userAcceleration.y, m.userAcceleration.z)
+            now["deviceRotation"] = triple(m.rotationRate.x, m.rotationRate.y, m.rotationRate.z)
+        } else {
+            attitude = "attitude: none"
+            gravity = "gravity: none"
+        }
+        if let w = walked {
+            let up = w.floorsAscended?.intValue ?? 0, down = w.floorsDescended?.intValue ?? 0
+            steps = String(format: "steps: %d, %.0f m, floors %d up %d down", w.numberOfSteps.intValue, w.distance?.doubleValue ?? 0, up, down)
+            now["steps"] = w.numberOfSteps.intValue
+            now["distance"] = rounded(w.distance?.doubleValue ?? 0, 1)
+            now["floorsUp"] = up
+            now["floorsDown"] = down
+            now["cadence"] = rounded(w.currentCadence?.doubleValue ?? 0, 2)
+        } else {
+            steps = "steps: none" + (walkedError.map { " (error \($0))" } ?? "")
+        }
+        if let walkedError { now["pedometerError"] = walkedError }
+        if let h = altitude {
+            height = String(format: "altitude: %+.1f m, %.2f kPa", h.relativeAltitude.doubleValue, h.pressure.doubleValue)
+            now["altitude"] = rounded(h.relativeAltitude.doubleValue, 2)
+            now["pressure"] = rounded(h.pressure.doubleValue, 3)
+        } else {
+            height = "altitude: none"
+        }
+        if let a = activity {
+            let names = [(a.stationary, "stationary"), (a.walking, "walking"), (a.running, "running"), (a.automotive, "automotive"),
+                         (a.cycling, "cycling"), (a.unknown, "unknown")].filter { $0.0 }.map { $0.1 }
+            let words = names.isEmpty ? "nothing" : names.joined(separator: "+")
+            moving = "activity: \(words)"
+            now["activity"] = words
+            now["activitySince"] = rounded(a.startDate.timeIntervalSince1970, 1)
+        } else {
+            moving = "activity: none"
+        }
+        shaken = "shakes: \(shakes)"
+        let status = ["not determined", "restricted", "denied", "authorized"][min(CMPedometer.authorizationStatus().rawValue, 3)]
+        permission = "motion permission: \(status)"
+        now["permission"] = status
+        if reason != "timer" {
+            log.notice("moves after \(reason, privacy: .public): \(self.attitude, privacy: .public); \(self.steps, privacy: .public); \(self.moving, privacy: .public); \(self.shaken, privacy: .public)")
+        }
+        if let data = try? JSONSerialization.data(withJSONObject: now, options: [.sortedKeys]),
+           let folder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
+            try? data.write(to: folder.appendingPathComponent("moves.json"), options: .atomic)
+        }
+    }
+}
+
+struct ContentView: View {
+    @ObservedObject var moves: Moves
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Moves").font(.largeTitle.bold())
+            Text(moves.available).font(.footnote).accessibilityIdentifier("available")
+            Text(moves.attitude).accessibilityIdentifier("attitude")
+            Text(moves.gravity).accessibilityIdentifier("gravity")
+            Text(moves.accelerometer).accessibilityIdentifier("accelerometer")
+            Text(moves.gyro).accessibilityIdentifier("gyro")
+            Text(moves.steps).accessibilityIdentifier("steps")
+            Text(moves.height).accessibilityIdentifier("altitude")
+            Text(moves.moving).accessibilityIdentifier("activity")
+            Text(moves.shaken).accessibilityIdentifier("shakes")
+            Text(moves.permission).font(.footnote).accessibilityIdentifier("permission")
+            Spacer()
+        }
+        .font(.body.monospacedDigit())
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(24)
+    }
+}

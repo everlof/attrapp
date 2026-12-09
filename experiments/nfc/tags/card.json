@@ -1,0 +1,13 @@
+{
+ "name": "card",
+ "about": "An ISO 7816 card (ISO 14443-4, type A) with one application, F0010203040506, which answers a READ BINARY and nothing else. A command that no exchange is for is answered 6D00, instruction not supported.",
+ "type": "iso7816",
+ "identifier": "08AABBCC",
+ "aids": ["F0010203040506"],
+ "historicalBytes": "8031C073",
+ "exchanges": [
+  {"command": "00A4040007F0010203040506", "response": "9000"},
+  {"command": "00B0000010", "response": "48656C6C6F2066726F6D20746865206361726490 00"}
+ ],
+ "otherwise": "6D00"
+}

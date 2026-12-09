@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>dev.scratch.simulacrum.nearby.mac</string>
+	<key>CFBundleName</key>
+	<string>nearby-mac</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>The lab's Mac-side peer finds the installations of Nearby on the local network.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_nearbylab._tcp</string>
+		<string>_nearbyp2p._tcp</string>
+		<string>_nearbyns._tcp</string>
+		<string>_nearby-lab._tcp</string>
+		<string>_nearby-lab._udp</string>
+	</array>
+</dict>
+</plist>

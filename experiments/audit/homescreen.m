@@ -37,6 +37,7 @@
 //
 // One line of JSON per step goes to stdout.
 #import <UIKit/UIKit.h>
+#import <CoreImage/CoreImage.h>
 #import <IOSurface/IOSurfaceRef.h>
 #import <dlfcn.h>
 #import <objc/runtime.h>
@@ -248,6 +249,13 @@
 - (NSString *)requesterIdentifier;
 - (NSInteger)shouldPresentPresentable:(id)presentable withPresentedPresentables:(NSArray *)presented responsiblePresentable:(id __autoreleasing *)responsible;
 - (NSInteger)shouldOverlapPresentable:(id)presentable withPresentable:(id)other;
+- (NSArray *)allInstalledApplications;
+- (NSString *)displayName;
+- (BOOL)openApplicationWithBundleID:(NSString *)identifier;
+@end
+
+@interface UIImage (NotInTheSDK)
++ (UIImage *)_applicationIconImageForBundleIdentifier:(NSString *)identifier format:(int)format scale:(CGFloat)scale;
 @end
 
 static void Say(NSString *step, id detail) {
@@ -502,10 +510,11 @@ static BOOL DrawLayerInto(IOSurfaceRef surface, uint32_t context, uint64_t layer
 // is opaque (host-facts.md, "Captures"), and so is this: the surface's colours as they are, in the order a PNG has
 // them, red first where the surface has blue first, and an alpha of 255. Nothing of it outlives the call: 12.6 MB of
 // pixels and the PNG made of them.
-// The home screen with no app on it, as a PNG at a path: the page in its one colour, and over it the bar the compositor
-// drew into its own surface, blue first and with its alpha multiplied in, at the bar's place. Every pixel opaque, as a
-// Simulator's screenshot has them (WritePicture, below).
-static BOOL WriteHomePicture(IOSurfaceRef bar, size_t barTop, size_t width, size_t height, UIColor *colour, NSString *path) {
+// The home screen with no app on it, as a PNG at a path: the page in its one colour, or its background filled to the
+// picture as the page's layer fills the screen with it, and over it the bar the compositor drew into its own surface,
+// blue first and with its alpha multiplied in, at the bar's place. Every pixel opaque, as a Simulator's screenshot has
+// them (WritePicture, below).
+static BOOL WriteHomePicture(IOSurfaceRef bar, size_t barTop, size_t width, size_t height, UIColor *colour, CGImageRef wallpaper, NSString *path) {
     CGFloat red = 1, green = 1, blue = 1, alpha = 1;
     [colour getRed:&red green:&green blue:&blue alpha:&alpha];
     uint8_t page[3] = {(uint8_t)lround(red * 255), (uint8_t)lround(green * 255), (uint8_t)lround(blue * 255)};
@@ -514,6 +523,16 @@ static BOOL WriteHomePicture(IOSurfaceRef bar, size_t barTop, size_t width, size
         NSMutableData *pixels = [NSMutableData dataWithLength:width * height * 4];
         uint8_t *to = pixels.mutableBytes;
         for (size_t index = 0; index < width * height; index++, to += 4) to[0] = page[0], to[1] = page[1], to[2] = page[2], to[3] = 255;
+        if (wallpaper) {
+            CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+            CGContextRef context = CGBitmapContextCreate(pixels.mutableBytes, width, height, 8, width * 4, space, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+            CGContextSetInterpolationQuality(context, kCGInterpolationHigh);
+            double fill = MAX((double)width / CGImageGetWidth(wallpaper), (double)height / CGImageGetHeight(wallpaper));
+            double across = CGImageGetWidth(wallpaper) * fill, down = CGImageGetHeight(wallpaper) * fill;
+            CGContextDrawImage(context, CGRectMake((width - across) / 2, (height - down) / 2, across, down), wallpaper);
+            CGContextRelease(context);
+            CGColorSpaceRelease(space);
+        }
         if (bar) {
             size_t across = MIN(IOSurfaceGetWidth(bar), width), down = IOSurfaceGetHeight(bar), stride = IOSurfaceGetBytesPerRow(bar);
             IOSurfaceLock(bar, kIOSurfaceLockReadOnly, NULL);
@@ -817,11 +836,246 @@ static RemoteAlerts *remoteAlerts;
 }
 @end
 
-@implementation Home
+// The page (TODO T56). Without HOMESCREEN_PAGE it is one colour, the system's background. With HOMESCREEN_PAGE=attrapp
+// it has attrapp's own background, and in a device of an agent's own (HOMESCREEN_ONE_APP) the installed apps on it in
+// a grid, each with the icon iOS draws for it and its name, opened with a tap. The background and the grid are the
+// lab's drawing (real-or-drawn.md); the icons are IconServices', as SpringBoard's are; a tap opens the app the way
+// `simctl launch` does, through FrontBoard's open-application service, which brings the request back to this process.
+// The shared device shows the background alone, so that a served device's picture of its home screen is still its
+// screen: the apps on that screen are every served device's.
+static BOOL HiddenApp(NSString *bundle);
+
+static BOOL AttrappPage(void) {
+    const char *page = getenv("HOMESCREEN_PAGE");
+    return page && !strcmp(page, "attrapp");
+}
+
+static UIColor *RGB(uint32_t rgb) {
+    return [UIColor colorWithRed:((rgb >> 16) & 0xff) / 255.0 green:((rgb >> 8) & 0xff) / 255.0 blue:(rgb & 0xff) / 255.0 alpha:1];
+}
+
+// Soft fields of colour, blurred: attrapp's yellow going through amber, orange and a deep brown to black (yellow
+// straight into black turns olive), or into cream for a light screen. Each field is an ellipse, in fractions of the
+// screen's width and height for its centre and of its width for its radii, turned by an angle. Chosen on 8 December
+// from sketches (TODO T56).
+typedef struct { CGFloat x, y, rx, ry, angle; uint32_t rgb; } Field;
+static const Field DarkFields[] = {
+    {0.95, 0.95, 0.75, 0.42, -0.5, 0xffd60a}, {0.55, 0.78, 0.55, 0.30, -0.6, 0xff9f0a}, {0.15, 0.62, 0.45, 0.22, -0.4, 0xb3360b},
+    {0.05, 0.30, 0.40, 0.25, 0.3, 0x3a1606}, {1.00, 0.58, 0.30, 0.20, -0.5, 0xe0620a}, {0.95, 0.40, 0.35, 0.18, -0.5, 0x4a1a05},
+    {0.88, 0.74, 0.22, 0.14, -0.5, 0xfff3b0}};
+static const Field LightFields[] = {
+    {0.95, 0.95, 0.75, 0.42, -0.5, 0xffd60a}, {0.50, 0.80, 0.55, 0.30, -0.6, 0xffb86b}, {0.10, 0.62, 0.45, 0.22, -0.4, 0xffd9b0},
+    {0.10, 0.20, 0.50, 0.30, 0.3, 0xfff1c2}, {0.88, 0.70, 0.22, 0.14, -0.5, 0xffffff}};
+
+// Drawn once for each size and appearance, at one pixel to a point, which the blur makes no worse: 1.4 MB for an
+// iPhone 18 Pro, where the screen's own pixels would be 12.6 MB. The page's layer fills the screen with it.
+static CGImageRef Wallpaper(CGSize size, BOOL dark) {
+    static NSMutableDictionary *made;
+    NSString *key = [NSString stringWithFormat:@"%.0fx%.0f-%@", size.width, size.height, dark ? @"dark" : @"light"];
+    if (made[key]) return (__bridge CGImageRef)made[key];
+    size_t width = (size_t)ceil(size.width), height = (size_t)ceil(size.height);
+    if (!width || !height) return NULL;
+    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef context = CGBitmapContextCreate(NULL, width, height, 8, 0, space, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+    CGContextTranslateCTM(context, 0, height);
+    CGContextScaleCTM(context, 1, -1);                    // the origin at the top left, as UIKit has it
+    CGContextSetFillColorWithColor(context, RGB(dark ? 0x0b0a09 : 0xfffaf0).CGColor);
+    CGContextFillRect(context, CGRectMake(0, 0, width, height));
+    const Field *fields = dark ? DarkFields : LightFields;
+    size_t count = dark ? sizeof DarkFields / sizeof *DarkFields : sizeof LightFields / sizeof *LightFields;
+    for (size_t index = 0; index < count; index++) {
+        Field field = fields[index];
+        CGContextSaveGState(context);
+        CGContextTranslateCTM(context, field.x * width, field.y * height);
+        CGContextRotateCTM(context, field.angle);
+        CGContextSetFillColorWithColor(context, RGB(field.rgb).CGColor);
+        CGContextFillEllipseInRect(context, CGRectMake(-field.rx * width, -field.ry * width, 2 * field.rx * width, 2 * field.ry * width));
+        CGContextRestoreGState(context);
+    }
+    CGImageRef sharp = CGBitmapContextCreateImage(context);
+    CIImage *image = [CIImage imageWithCGImage:sharp];
+    CIImage *blurred = [[image.imageByClampingToExtent imageByApplyingGaussianBlurWithSigma:0.20 * width] imageByCroppingToRect:image.extent];
+    CIContext *renderer = [CIContext contextWithOptions:@{kCIContextUseSoftwareRenderer: @YES, kCIContextWorkingColorSpace: (__bridge id)space,
+                                                          kCIContextOutputColorSpace: (__bridge id)space}];
+    CGImageRef drawn = [renderer createCGImage:blurred fromRect:image.extent];
+    CGImageRelease(sharp);
+    CGContextRelease(context);
+    CGColorSpaceRelease(space);
+    if (!drawn) return NULL;
+    if (!made) made = [NSMutableDictionary dictionary];
+    made[key] = (__bridge_transfer id)drawn;
+    return drawn;
+}
+
+// An installed app on the page: its icon as IconServices draws it for a home screen (UIKit's icon format 2,
+// ImageDescriptor.HomeScreen), and its name under it. The icon dims while it is pressed.
+@interface AppTile : UIControl
+- (instancetype)initWithBundle:(NSString *)bundle name:(NSString *)name dark:(BOOL)dark;
+@property (nonatomic, readonly) CGFloat iconSize;
+@end
+
+@implementation AppTile {
+    NSString *_bundle;
+    UIImageView *_icon;
+    UILabel *_name;
+}
+
+- (instancetype)initWithBundle:(NSString *)bundle name:(NSString *)name dark:(BOOL)dark {
+    if (!(self = [super initWithFrame:CGRectZero])) return nil;
+    _bundle = bundle;
+    _icon = [[UIImageView alloc] initWithImage:[UIImage _applicationIconImageForBundleIdentifier:bundle format:2 scale:UIScreen.mainScreen.scale]];
+    _name = [UILabel new];
+    _name.text = name;
+    _name.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
+    _name.textAlignment = NSTextAlignmentCenter;
+    _name.lineBreakMode = NSLineBreakByTruncatingTail;
+    _name.textColor = dark ? UIColor.whiteColor : RGB(0x0e0e0c);
+    if (dark) {
+        _name.layer.shadowColor = UIColor.blackColor.CGColor;
+        _name.layer.shadowOpacity = 0.5;
+        _name.layer.shadowRadius = 1.5;
+        _name.layer.shadowOffset = CGSizeMake(0, 0.5);
+    }
+    _icon.userInteractionEnabled = _name.userInteractionEnabled = NO;
+    [self addSubview:_icon];
+    [self addSubview:_name];
+    self.isAccessibilityElement = YES;
+    self.accessibilityLabel = name;
+    self.accessibilityTraits = UIAccessibilityTraitButton;
+    [self addTarget:self action:@selector(open) forControlEvents:UIControlEventTouchUpInside];
+    return self;
+}
+
+- (CGFloat)iconSize {
+    return _icon.image.size.width > 0 ? _icon.image.size.width : 60;
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat size = self.iconSize, width = self.bounds.size.width;
+    _icon.frame = CGRectMake((width - size) / 2, 0, size, size);
+    _name.frame = CGRectMake(0, size + 6, width, 15);
+}
+
+- (void)setHighlighted:(BOOL)highlighted {
+    [super setHighlighted:highlighted];
+    _icon.alpha = highlighted ? 0.6 : 1;
+}
+
+- (void)open {
+    NSString *bundle = _bundle;
+    Say(@"home screen tap", bundle);
+    // Asked off the main thread: FrontBoard brings the request to this process's main thread to be answered.
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        Class class = NSClassFromString(@"LSApplicationWorkspace");
+        SEL shared = NSSelectorFromString(@"defaultWorkspace");
+        NSObject *workspace = [class respondsToSelector:shared] ? ((id (*)(id, SEL))[class methodForSelector:shared])(class, shared) : nil;
+        BOOL opened = [workspace respondsToSelector:@selector(openApplicationWithBundleID:)] && [(id)workspace openApplicationWithBundleID:bundle];
+        dispatch_async(dispatch_get_main_queue(), ^{ Say(@"home screen opened", @{@"bundle": bundle, @"opened": @(opened)}); });
+    });
+}
+
+@end
+
+@implementation Home {
+    UIView *_apps;                                   // the grid, in a device of an agent's own
+    id _library;                                     // FrontBoard's library of installed apps, as SpringBoard's is
+    NSArray *_watchers;
+    NSString *_shown;                                // the size and appearance of the background on the page
+}
+
 - (void)loadView {
     UIView *view = [[UIView alloc] initWithFrame:UIScreen.mainScreen.bounds];
     view.backgroundColor = UIColor.systemBackgroundColor;
     self.view = view;
+    if (!AttrappPage()) return;
+    view.layer.contentsGravity = kCAGravityResizeAspectFill;
+    if (getenv("HOMESCREEN_ONE_APP")) {
+        _apps = [[UIView alloc] initWithFrame:view.bounds];
+        [view addSubview:_apps];
+        [self watchApps];
+        [self reloadApps];
+    }
+    [self registerForTraitChanges:@[UITraitUserInterfaceStyle.class] withAction:@selector(appearanceChanged)];
+}
+
+- (BOOL)dark {
+    return self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark;
+}
+
+- (void)appearanceChanged {
+    [self.view setNeedsLayout];
+    [self reloadApps];                               // the icons and their names follow the appearance
+}
+
+- (void)watchApps {
+    _library = [NSClassFromString(@"FBSApplicationLibrary") new];
+    __weak Home *weakSelf = self;
+    void (^changed)(id) = ^(id applications) { dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf reloadApps]; }); };
+    NSMutableArray *watchers = [NSMutableArray array];
+    for (NSString *name in @[@"observeDidAddApplicationsWithBlock:", @"observeDidRemoveApplicationsWithBlock:",
+                             @"observeDidReplaceApplicationsWithBlock:", @"observeDidUpdateApplicationsWithBlock:"]) {
+        SEL selector = NSSelectorFromString(name);
+        if (![_library respondsToSelector:selector]) continue;
+        id watcher = ((id (*)(id, SEL, id))[_library methodForSelector:selector])(_library, selector, changed);
+        if (watcher) [watchers addObject:watcher];
+    }
+    _watchers = watchers;
+}
+
+// The apps that were installed, by their names: the system's own are in the runtime and stay off the page, as on a
+// home screen whose system apps were put away into the App Library. An app tagged hidden stays off it, as on
+// SpringBoard's.
+- (NSArray<NSDictionary *> *)installedApps {
+    NSMutableArray *apps = [NSMutableArray array];
+    NSArray *all = [_library respondsToSelector:@selector(allInstalledApplications)] ? [_library allInstalledApplications] : @[];
+    for (NSObject *info in all) {
+        NSString *bundle = [info respondsToSelector:@selector(bundleIdentifier)] ? [(id)info bundleIdentifier] : nil;
+        NSString *path = [info respondsToSelector:@selector(bundleURL)] ? [(id)info bundleURL].path : nil;
+        id tags = [info respondsToSelector:@selector(tags)] ? [(id)info tags] : nil;
+        if (!bundle || ![path containsString:@"/Containers/Bundle/Application/"]) continue;
+        if (([tags isKindOfClass:NSArray.class] || [tags isKindOfClass:NSSet.class]) && [tags containsObject:@"hidden"]) continue;
+        if (HiddenApp(bundle)) continue;
+        NSString *name = [info respondsToSelector:@selector(displayName)] ? [(id)info displayName] : nil;
+        [apps addObject:@{@"bundle": bundle, @"name": name.length ? name : bundle}];
+    }
+    [apps sortUsingComparator:^NSComparisonResult(NSDictionary *one, NSDictionary *other) { return [one[@"name"] localizedStandardCompare:other[@"name"]]; }];
+    return apps;
+}
+
+- (void)reloadApps {
+    if (!_apps) return;
+    for (UIView *tile in _apps.subviews.copy) [tile removeFromSuperview];
+    NSArray *apps = [self installedApps];
+    for (NSDictionary *app in apps) [_apps addSubview:[[AppTile alloc] initWithBundle:app[@"bundle"] name:app[@"name"] dark:self.dark]];
+    Say(@"home screen apps", [apps valueForKey:@"bundle"]);
+    [self.view setNeedsLayout];
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    if (!AttrappPage()) return;
+    UIView *view = self.view;
+    NSString *shown = [NSString stringWithFormat:@"%@-%d", NSStringFromCGSize(view.bounds.size), self.dark];
+    if (![shown isEqual:_shown]) {
+        CGImageRef wallpaper = Wallpaper(view.bounds.size, self.dark);
+        if (wallpaper) {
+            view.layer.contents = (__bridge id)wallpaper;
+            _shown = shown;
+        }
+    }
+    // Four to a row as on an iPhone's home screen, the space between them as wide as the margins.
+    _apps.frame = view.bounds;
+    NSArray *tiles = _apps.subviews;
+    if (!tiles.count) return;
+    CGFloat icon = [(AppTile *)tiles.firstObject iconSize], width = view.bounds.size.width;
+    NSUInteger columns = 4;
+    CGFloat gap = (width - columns * icon) / (columns + 1);
+    CGFloat top = (view.safeAreaInsets.top > 0 ? view.safeAreaInsets.top : 59) + 16;
+    [tiles enumerateObjectsUsingBlock:^(UIView *tile, NSUInteger index, BOOL *stop) {
+        CGFloat x = gap + (index % columns) * (icon + gap), y = top + (index / columns) * (icon + 32);
+        tile.frame = CGRectMake(x - gap / 2 + 3, y, icon + gap - 6, icon + 24);
+    }];
 }
 
 @end
@@ -1268,6 +1522,7 @@ static void WatchInstalls(void) {
 // this process's way of saying what happens, and HomeLibraryAnswer, which gets the requests this process has no answer
 // of its own for. The studio's Live Activities and widgets are one (experiments/studio/livehost.m, TODO T43). A library
 // is never unloaded: one loaded later takes the requests, so each build of one goes to a path of its own.
+static NSString *InsertFolder(void);                   // below, with the stand-ins for apps
 static NSDictionary *(*LibraryAnswer)(NSDictionary *);
 static CALayer *(*LibraryLayer)(NSString *);           // a layer the library has by name, which the Mac can have streamed
 static NSDictionary *LoadLibrary(NSString *path, UIViewController *home) {
@@ -1953,6 +2208,7 @@ static void ServeAlerts(void) {
     [processes addObserver:self];
     for (NSObject *process in [processes allProcesses]) Say(@"process known at launch", Short(process));
     [self takeOpenRequests];
+    [NSFileManager.defaultManager createDirectoryAtPath:InsertFolder() withIntermediateDirectories:YES attributes:nil error:NULL];
     const char *requests = getenv("HOMESCREEN_CONTROL");
     if (requests) Listen(requests, ^(NSDictionary *request, void (^reply)(NSDictionary *)) { reply([self answer:request]); });
     double heavy = getenv("HOMESCREEN_HEAVY") ? atof(getenv("HOMESCREEN_HEAVY")) : 0;
@@ -2015,20 +2271,40 @@ static id Option(NSDictionary *options, NSString *ending) {
     return nil;
 }
 
-// An app's environment with attrapp's stand-ins for what no Simulator has, when this process's job says where: its
-// Bluetooth (TODO T36) and its camera (T42). Each library (HOMESCREEN_BLUETOOTH_LIBRARY, HOMESCREEN_CAMERA_LIBRARY) goes
+// The device's folder of libraries that go into every app opened here: Library/attrapp/insert under its data folder.
+// A stand-in that needs no host on the Mac puts its library there when it is asked for in this device (`attrapp
+// network DEVICE on`, TODO T48), and the apps opened from then on have it. The folder is made at the start, which is
+// how a tool knows that this device's home screen reads it.
+static NSString *InsertFolder(void) {
+    const char *data = getenv("SIMULATOR_SHARED_RESOURCES_DIRECTORY");
+    return [data && *data ? @(data) : NSHomeDirectory() stringByAppendingPathComponent:@"Library/attrapp/insert"];
+}
+
+// An app's environment with attrapp's stand-ins for what no Simulator has. Where this process's job says so, its
+// Bluetooth (TODO T36) and its camera (T42): each library (HOMESCREEN_BLUETOOTH_LIBRARY, HOMESCREEN_CAMERA_LIBRARY) goes
 // into every app opened here, before any the request names, and ATTRAPP_BLUETOOTH or ATTRAPP_CAMERA tells it where its
-// host is (HOMESCREEN_BLUETOOTH, HOMESCREEN_CAMERA, host:port) unless the request says so itself. An app opened by
-// XCTest for its UI tests is opened here too, so its tests meet the same peripherals and see the same pictures.
+// host is (HOMESCREEN_BLUETOOTH, HOMESCREEN_CAMERA, host:port) unless the request says so itself. And every library in
+// the device's folder of them, by name. An app opened by XCTest for its UI tests is opened here too, so its tests meet
+// the same peripherals, see the same pictures and are answered by the same rules.
 static NSDictionary *WithStandIns(NSDictionary *environment) {
     NSMutableDictionary *with = [environment isKindOfClass:NSDictionary.class] ? environment.mutableCopy : [NSMutableDictionary dictionary];
+    NSMutableArray<NSString *> *libraries = [NSMutableArray array];
     for (NSArray<NSString *> *standIn in @[@[@"HOMESCREEN_BLUETOOTH", @"ATTRAPP_BLUETOOTH"], @[@"HOMESCREEN_CAMERA", @"ATTRAPP_CAMERA"]]) {
         const char *host = getenv(standIn[0].UTF8String), *library = getenv([standIn[0] stringByAppendingString:@"_LIBRARY"].UTF8String);
         if (!host || !library) continue;
-        NSString *inserted = with[@"DYLD_INSERT_LIBRARIES"];
-        with[@"DYLD_INSERT_LIBRARIES"] = inserted.length ? [NSString stringWithFormat:@"%s:%@", library, inserted] : @(library);
+        [libraries insertObject:@(library) atIndex:0];
         if (!with[standIn[1]]) with[standIn[1]] = @(host);
     }
+    NSString *folder = InsertFolder();
+    NSArray<NSString *> *names = [[NSFileManager.defaultManager contentsOfDirectoryAtPath:folder error:NULL] sortedArrayUsingSelector:@selector(compare:)];
+    for (NSString *name in names) {
+        // A link to a build that is gone would keep every app from starting.
+        NSString *library = [folder stringByAppendingPathComponent:name];
+        if ([name.pathExtension isEqual:@"dylib"] && [NSFileManager.defaultManager isReadableFileAtPath:library]) [libraries addObject:library];
+    }
+    NSString *inserted = with[@"DYLD_INSERT_LIBRARIES"];
+    if (inserted.length) [libraries addObject:inserted];
+    if (libraries.count) with[@"DYLD_INSERT_LIBRARIES"] = [libraries componentsJoinedByString:@":"];
     return with.count || [environment isKindOfClass:NSDictionary.class] ? with : environment;
 }
 
@@ -2506,7 +2782,8 @@ static void SayProcessRuns(int pid, BOOL runs) {
             return @{@"error": @"the compositor did not draw the home screen's bar"};
     }
     size_t top = (size_t)lround(shown.frame.origin.y * scale);
-    BOOL written = WriteHomePicture(bar, top, width, height, colour, path);
+    id wallpaper = page.layer.contents;                  // attrapp's background, where the page has one (HOMESCREEN_PAGE)
+    BOOL written = WriteHomePicture(bar, top, width, height, colour, (__bridge CGImageRef)wallpaper, path);
     return @{@"path": path, @"written": @(written), @"width": @(width), @"height": @(height), @"bar": @(bar != NULL),
              @"milliseconds": @(round((CFAbsoluteTimeGetCurrent() - began) * 1000))};
 }

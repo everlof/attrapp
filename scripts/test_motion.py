@@ -1,0 +1,189 @@
+"""The phone's motion (experiments/motion_device.py, TODO T50): the words, the motion file they make, and what reaches
+the device.
+
+The device's tools are never run: the device is found by a stand-in for `find`, xctest_device.simctl is replaced by a
+recorder, and the library's build and its link into the device's folder of libraries are stand-ins too. The motion is
+written into a temporary folder.
+"""
+import json
+import pathlib
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "experiments"))
+import motion_device
+
+
+def answered(stdout="", returncode=0):
+    return subprocess.CompletedProcess([], returncode, stdout, "")
+
+
+class Words(unittest.TestCase):
+    def test_reads_each_kind_in_order(self):
+        self.assertEqual(motion_device.parse(["flat", "tilt", "30", "-10", "heading", "450", "turn", "-45", "walk", "--pace", "120", "run",
+                                              "cycle", "drive", "still", "steps", "12", "floors", "2", "1", "height", "10", "ground", "120",
+                                              "shake", "none"]),
+                         [("pose", (0.0, 0.0)), ("pose", (30.0, -10.0)), ("heading", 90.0), ("turn", -45.0), ("gait", ("walk", 120.0, 0.75)),
+                          ("gait", ("run", 165, 1.15)), ("gait", ("cycle", 80, 0.0)), ("gait", ("drive", 0, 0.0)), ("gait", ("still", 0, 0.0)),
+                          ("steps", 12), ("floors", (2, 1)), ("height", 10.0), ("ground", 120.0), ("shake", motion_device.SHAKE_SECONDS),
+                          ("none", None)])
+
+    def test_a_roll_and_floors_down_may_be_left_out(self):
+        self.assertEqual(motion_device.parse(["tilt", "20", "floors", "3", "walk", "--pace=90"]),
+                         [("pose", (20.0, 0.0)), ("floors", (3, 0)), ("gait", ("walk", 90.0, 0.75))])
+
+    def test_play_takes_a_file_and_may_loop(self):
+        self.assertEqual(motion_device.parse(["play", "walk.json", "--loop", "still"]), [("play", ("walk.json", True)), ("gait", ("still", 0, 0.0))])
+
+    def test_refuses_what_it_does_not_know(self):
+        for words in (["tilt"], ["tilt", "95"], ["tilt", "x"], ["turn"], ["steps", "-1"], ["steps", "2.5"], ["floors", "-1"], ["drive", "--pace", "50"],
+                      ["walk", "--pace", "0"], ["play"], ["jump"], ["height", "nan"]):
+            with self.assertRaises(ValueError, msg=words):
+                motion_device.parse(words)
+
+
+class Motion(unittest.TestCase):
+    """The motion file, step by step, and what the library would work out of it at a later time."""
+
+    def apply(self, motion, words, at, home=None):
+        for step in motion_device.parse(words):
+            motion = motion_device.apply(motion, step, at, home)
+        return motion
+
+    def test_a_first_change_starts_still_and_flat(self):
+        motion = self.apply(None, ["tilt", "30"], 1000)
+        self.assertEqual(motion["pose"], dict(pitch=30.0, roll=0.0))
+        self.assertEqual(motion["gait"]["kind"], "still")
+        self.assertEqual(motion["began"], 1000)
+
+    def test_a_turn_keeps_the_yaw_it_has_reached(self):
+        motion = self.apply(None, ["turn", "90"], 1000)
+        motion = self.apply(motion, ["turn", "0"], 1002)
+        self.assertEqual(motion["heading"], dict(yaw=180.0, rate=0.0, at=1002))
+        self.assertEqual(motion_device.describe(motion, 1010)["heading"], 180.0)
+
+    def test_the_heading_is_the_compass_one_and_the_yaw_its_opposite(self):
+        motion = self.apply(None, ["heading", "90"], 1000)
+        self.assertEqual(motion["heading"]["yaw"], 270.0)
+        self.assertEqual(motion_device.describe(motion, 1000)["heading"], 90.0)
+
+    def test_steps_come_at_the_cadence_and_from_events(self):
+        motion = self.apply(None, ["walk", "--pace", "120"], 1000)
+        motion = self.apply(motion, ["still", "steps", "5"], 1060)
+        motion = self.apply(motion, ["run"], 1100)
+        self.assertEqual(motion_device.walked(motion, 1000, 1059.9)["steps"], 119)
+        self.assertEqual(motion_device.walked(motion, 1000, 1060)["steps"], 125)
+        self.assertEqual(motion_device.walked(motion, 1000, 1100)["steps"], 125)
+        self.assertEqual(motion_device.walked(motion, 1000, 1120)["steps"], 125 + 55)
+        self.assertEqual([each["kind"] for each in motion["history"]], ["still", "walk", "still", "run"])
+
+    def test_floors_climb_by_the_stairs_and_a_lift_counts_none(self):
+        motion = self.apply(None, ["floors", "2"], 1000)
+        self.assertEqual(motion_device.height_at(motion, 1000), 0)
+        self.assertAlmostEqual(motion_device.height_at(motion, 1000 + 3 / motion_device.STAIRS), 3)
+        self.assertEqual(motion_device.height_at(motion, 2000), 6)
+        motion = self.apply(motion, ["height", "1"], 2000)
+        self.assertEqual(motion_device.height_at(motion, 2003), 3)
+        self.assertEqual(motion_device.height_at(motion, 2010), 1)
+        self.assertEqual(motion_device.walked(motion, 0, 3000)["floorsUp"], 2)
+
+    def test_a_shake_alone_sets_nothing(self):
+        self.assertIsNone(self.apply(None, ["shake"], 1000))
+        motion = self.apply(self.apply(None, ["flat"], 1000), ["shake"], 1001)
+        self.assertEqual(motion["shake"], dict(at=1001, seconds=motion_device.SHAKE_SECONDS))
+
+    def test_none_takes_the_motion_away(self):
+        self.assertIsNone(self.apply(None, ["walk", "none"], 1000))
+
+    def test_a_recording_is_copied_beside_the_motion_and_checked(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            scratch = pathlib.Path(scratch)
+            (scratch / "walk.json").write_text(json.dumps([dict(t=0, attitude=[0, 0, 0]), dict(t=2.5, attitude=[10, 0, 0])]))
+            motion = self.apply(None, ["play", str(scratch / "walk.json")], 1000, scratch / "home")
+            self.assertEqual(motion["play"], dict(file="recording-1000000.json", at=1000, loop=False, samples=2, seconds=2.5))
+            self.assertTrue((scratch / "home" / "recording-1000000.json").exists())
+            (scratch / "bad.json").write_text(json.dumps([dict(attitude=[0, 0, 0])]))
+            with self.assertRaises(ValueError):
+                self.apply(None, ["play", str(scratch / "bad.json")], 1000, scratch / "home")
+
+    def test_gravity_follows_coremotions_pitch_and_roll(self):
+        self.assertEqual([round(value, 4) for value in motion_device.gravity_of(0, 0)], [0, 0, -1])
+        self.assertEqual([round(value, 4) for value in motion_device.gravity_of(30, 0)], [0, -0.5, -0.866])
+        self.assertEqual([round(value, 4) for value in motion_device.gravity_of(0, 90)], [1, 0, 0])
+
+
+class Device(unittest.TestCase):
+    def setUp(self):
+        self.calls = []
+        self.scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(self.scratch.cleanup)
+        self.state = "Booted"
+        for name, value in (("simctl", mock.Mock(side_effect=self.simctl)),):
+            patcher = mock.patch.object(motion_device.xctest, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        for name, value in (("find", lambda device: ("UDID", self.state)), ("folder", lambda udid: pathlib.Path(self.scratch.name) / udid),
+                            ("in_apps", lambda udid: dict(path="attrapp-motion.dylib", inApps="those opened from now on in this device")),
+                            ("linked", lambda udid: False)):
+            patcher = mock.patch.object(motion_device, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def simctl(self, *arguments, limit=300):
+        self.calls.append(arguments)
+        return answered()
+
+    def held(self):
+        return motion_device.held(pathlib.Path(self.scratch.name) / "UDID")
+
+    def test_a_shake_is_uikits_notification_posted_in_the_device(self):
+        result = motion_device.change("UDID", ["shake"])
+        self.assertEqual(self.calls, [("spawn", "UDID", "notifyutil", "-p", "com.apple.UIKit.SimulatorShake")])
+        self.assertEqual(result["changed"], [dict(what="shake", value=motion_device.SHAKE_SECONDS, posted=motion_device.SHAKE, inTheAccelerometer=False)])
+        self.assertIsNone(self.held())
+        self.assertNotIn("library", result)
+
+    def test_a_shake_needs_the_device_running(self):
+        self.state = "Shutdown"
+        with self.assertRaises(ValueError):
+            motion_device.change("UDID", ["shake"])
+        self.assertEqual(self.calls, [])
+
+    def test_a_motion_is_a_file_and_puts_the_library_into_apps(self):
+        result = motion_device.change("UDID", ["tilt", "30", "walk"])
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.held()["pose"], dict(pitch=30.0, roll=0.0))
+        self.assertEqual(self.held()["gait"]["kind"], "walk")
+        self.assertEqual(result["library"]["inApps"], "those opened from now on in this device")
+        self.assertEqual(result["now"]["gait"], "walk")
+
+    def test_with_no_words_it_only_says(self):
+        motion_device.change("UDID", ["flat"])
+        before = (pathlib.Path(self.scratch.name) / "UDID" / "motion.json").read_text()
+        result = motion_device.change("UDID", [])
+        self.assertEqual((pathlib.Path(self.scratch.name) / "UDID" / "motion.json").read_text(), before)
+        self.assertEqual(result["changed"], [])
+        self.assertIn("libraryInApps", result)
+
+    def test_none_takes_the_file_away(self):
+        motion_device.change("UDID", ["walk"])
+        result = motion_device.change("UDID", ["none"])
+        self.assertIsNone(self.held())
+        self.assertTrue(result["now"]["motion"].startswith("none"))
+        self.assertNotIn("library", result)
+
+
+class Command(unittest.TestCase):
+    def test_attrapp_motion_hands_on_the_words_that_begin_with_a_dash(self):
+        sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+        import simulacrum
+        given = ["walk", "--pace", "120", "tilt", "0", "-45", "play", "walk.json", "--loop"]
+        self.assertEqual(simulacrum.arguments(["motion", "SIMULACRUM MOTION", *given]).what, given)
+        self.assertEqual(simulacrum.arguments(["motion", "SIMULACRUM MOTION"]).what, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

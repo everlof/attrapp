@@ -1,0 +1,8 @@
+{
+ "name": "poster",
+ "about": "A sticker on a poster, an NTAG chip (MIFARE Ultralight family) that holds a link and a line of text, and can be written.",
+ "type": "mifare-ultralight",
+ "identifier": "04A224B2C35E80",
+ "records": [{"url": "https://example.com/poster"}, {"text": "Spring concert, 20:00", "language": "en"}],
+ "capacity": 137
+}

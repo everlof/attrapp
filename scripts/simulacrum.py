@@ -129,11 +129,92 @@ def arguments(argv=None):
     command.add_argument("--window", action="store_true", help="Open the studio's window on the Mac as well, which shows the device's own "
                                                                "surfaces; closing it ends the command")
     command = commands.add_parser("state", help="The phone's state in a booted Simulator device: the battery, Low Power Mode, heat, a "
-                                                "memory warning (TODO T47). Without WHAT, what the device holds now")
+                                                "memory warning, and a full disk for one app (TODO T47). Without WHAT, what the "
+                                                "device holds now")
     command.add_argument("device", help="UDID or name of a booted device")
     command.add_argument("what", nargs="*", help="battery PERCENT [unplugged|charging|full], battery none, lowpower on|off, "
                                                  "thermal nominal|fair|serious|critical, memory-warning. An app sees the battery only "
-                                                 "with attrapp's library in it (experiments/state_device.py)")
+                                                 "with attrapp's library in it (experiments/state_device.py). Or, by itself: disk BUNDLE "
+                                                 "full, disk BUNDLE free BYTES (4M, 512K), disk BUNDLE normal: that app's data on a small "
+                                                 "disk of its own that really is full, or has that much left, and back on the Mac's "
+                                                 "(experiments/disk_device.py); give it back with normal when done")
+    command = commands.add_parser("clock", help="The clock and the time zone that the apps in a booted Simulator device are told (TODO "
+                                                "T51). Without WHAT, what the device holds now")
+    command.add_argument("device", help="UDID or name of a booted device")
+    command.add_argument("what", nargs="*", help="now 2027-03-28T01:59:50 (the clock shows that), shift +1d or -90m (moved by that much: "
+                                                 "s, m, h, d, w), rate 60 (that many times as fast; 0 stops it), zone Europe/Stockholm (zone "
+                                                 "mac for the Mac's), reset (the Mac's clock and zone again); any of them, in turn. Timers "
+                                                 "and animations keep real time. An app is told the clock only with attrapp's clock library "
+                                                 "in it, which this puts into every app that an attrapp device opens from then on "
+                                                 "(experiments/clock_device.py)")
+    command.add_argument("--app", help="Only the app with this bundle identifier")
+    command = commands.add_parser("motion", help="The phone's motion for the apps in a Simulator device, which has no motion sensors "
+                                                 "(TODO T50): tilted, turned, walking, steps, floors, height, a shake. Without WHAT, what "
+                                                 "the device holds now")
+    command.add_argument("device", help="UDID or name of a Simulator device; a shake needs it booted")
+    # REMAINDER, so that walk's --pace and play's --loop reach the motion's own words.
+    command.add_argument("what", nargs=argparse.REMAINDER, help="flat, tilt PITCH [ROLL], heading DEGREES, turn DPS, walk [--pace SPM], "
+                                                                "run [--pace SPM], cycle, drive, still, steps N, floors UP [DOWN], height "
+                                                                "METRES, ground METRES, shake, play FILE [--loop], none; any of them, in "
+                                                                "turn. An app is told the motion only with attrapp's motion library in "
+                                                                "it, which this puts into every app that an attrapp device opens from then "
+                                                                "on; a shake is UIKit's own and needs nothing in the app "
+                                                                "(experiments/motion_device.py)")
+    command = commands.add_parser("nfc", help="NFC for the apps in a booted Simulator device (TODO T52): tags put near it, which an "
+                                              "app's reader sessions read and write as on a phone")
+    command.add_argument("device", help="UDID or name of a booted device")
+    command.add_argument("action", choices=("present", "remove", "cancel", "seconds", "show", "clear"),
+                         help="present TAG …: these tags near and no other, each a file as in experiments/nfc/tags or its name there, "
+                              "url:… or text:…. remove: no tag near. cancel: what the sheet's Cancel does to the session that runs. "
+                              "seconds N: how long a session lasts before it times out (60 unless set). show: the tags near, what was "
+                              "written to them and how each session ended. clear: all of that forgotten. An app has NFC only with "
+                              "attrapp's NFC library in it, which present puts into every app that an attrapp device opens from then "
+                              "on (experiments/nfc_device.py)")
+    command.add_argument("what", nargs="*", help="present: the tags. seconds: the number")
+    command = commands.add_parser("audio", help="The microphone and the speaker of the apps in a Simulator device (TODO T49): what "
+                                                "they hear, set from the Mac, and what they played, kept as WAV files. Without WHAT, "
+                                                "what is set now")
+    command.add_argument("device", help="UDID or name of a Simulator device")
+    # REMAINDER, so that a level such as -20 and --once, --voice and --last reach the audio's own words.
+    command.add_argument("what", nargs=argparse.REMAINDER, help="hear tone HZ [LEVEL], hear noise [LEVEL], hear silence, hear file PATH "
+                                                                "[LEVEL] [--once], hear say TEXT [--voice NAME], played [--last]. An app "
+                                                                "hears this only with attrapp's audio library in it, which setting what is "
+                                                                "heard puts into every app that an attrapp device opens from then on; "
+                                                                "without it an app in a Simulator records the Mac's microphone "
+                                                                "(experiments/audio_device.py)")
+    command = commands.add_parser("network",help="An app's network in a booted Simulator device (TODO T48): every http and https request "
+                                                  "as CFNetwork itself records it, and answered by rule: an answer changed while the app "
+                                                  "shows the old one, a recording played back, a bad network")
+    command.add_argument("device", help="UDID or name of a booted device")
+    command.add_argument("action", choices=("on", "off", "har", "answer", "bad", "pass", "play", "rules", "clear", "kind"),
+                         help="on and off: CFNetwork's recording in the device. har: what was recorded and what the rules answered, as "
+                              "an HTTP archive. answer URL: these requests get the status, headers and body given here, with no server. "
+                              "bad offline|timeout|dns|lost|refused|tls|slow [URL]: they fail as URLSession fails with such a network, or "
+                              "with slow get the real answer later and at a rate; without URL, every request. pass URL: an exception to "
+                              "a wider rule. play FILE: each request in that archive is answered from it. rules: what holds now. "
+                              "clear [NUMBER …]: rules taken away, all or those. The newest rule for a request wins, and a rule can be "
+                              "changed while the app runs. kind [wifi|cellular|wired] [expensive] [constrained], kind offline "
+                              "[loopback], kind mac, kind none: what the network is, as NWPathMonitor and URLSession tell the app; "
+                              "offline leaves 127.0.0.1 reachable unless loopback is said; without a word, what the device holds. An "
+                              "app is recorded, follows the rules and is told the kind only with attrapp's network library in it "
+                              "(experiments/network_device.py)")
+    command.add_argument("what", nargs="*", help="answer and pass: the URL, where * stands for any run of characters. bad: the kind, then "
+                                                 "a URL if not all. play: the archive, as har prints it. clear: rule numbers. kind: its words")
+    command.add_argument("--app", help="har: only this bundle identifier's requests. A rule or a kind: only for the app with this bundle "
+                                       "identifier")
+    command.add_argument("--last", default="10m", help="har: how far back, as `log show --last` takes it")
+    command.add_argument("--minutes", type=int, default=60, help="on: how long the recording stays on")
+    command.add_argument("--megabytes", type=float, default=1.0, help="on: how much of a body is kept; a longer one is cut there, and is "
+                                                                     "not played back")
+    command.add_argument("--method", help="answer: only requests with this method")
+    command.add_argument("--status", type=int, default=200, help="answer: the status")
+    command.add_argument("--header", action="append", default=[], metavar="'NAME: VALUE'", help="answer: a header of the answer; may be repeated")
+    command.add_argument("--body", help="answer: the body, as text")
+    command.add_argument("--body-file", help="answer: a file with the body")
+    command.add_argument("--after", type=float, help="answer, bad: seconds to wait first. A timeout without it takes as long as the request allows")
+    command.add_argument("--rate", type=float, help="answer, bad slow: bytes a second for the body")
+    command.add_argument("--only", action="store_true", help="play: the archive is the whole network; a request it does not hold fails as "
+                                                             "with no connection")
     return parser.parse_args(argv)
 
 
@@ -223,6 +304,45 @@ def main():
             result = state_device.change(args.device, args.what)
         except (ValueError, RuntimeError) as error:
             raise SystemExit(f"attrapp state: {error}") from error
+    elif args.operation == "clock":
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "experiments"))
+        import clock_device
+        try:
+            result = clock_device.change(args.device, args.what, app=args.app)
+        except (ValueError, RuntimeError) as error:
+            raise SystemExit(f"attrapp clock: {error}") from error
+    elif args.operation == "motion":
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "experiments"))
+        import motion_device
+        try:
+            result = motion_device.change(args.device, args.what)
+        except (ValueError, RuntimeError, OSError) as error:
+            raise SystemExit(f"attrapp motion: {error}") from error
+    elif args.operation == "nfc":
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "experiments"))
+        import nfc_device
+        try:
+            result = nfc_device.command(args.device, args.action, args.what)
+        except (ValueError, RuntimeError) as error:
+            raise SystemExit(f"attrapp nfc: {error}") from error
+    elif args.operation == "audio":
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "experiments"))
+        import audio_device
+        try:
+            result = audio_device.change(args.device, args.what)
+        except (ValueError, RuntimeError, OSError) as error:
+            raise SystemExit(f"attrapp audio: {error}") from error
+    elif args.operation == "network":
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "experiments"))
+        import network_device
+        import state_device
+        try:
+            udid = state_device.booted(args.device)
+            result = network_device.command(udid, args.action, args.what, app=args.app, last=args.last, minutes=args.minutes, method=args.method,
+                                            status=args.status, headers=args.header, body=args.body, body_file=args.body_file, after=args.after,
+                                            rate=args.rate, only=args.only, megabytes=args.megabytes)
+        except (ValueError, RuntimeError) as error:
+            raise SystemExit(f"attrapp network: {error}") from error
     elif args.operation == "health":
         import health
         result = health.report(args.hours, args.directory) if args.report else health.findings(args.hours, args.directory)

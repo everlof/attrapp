@@ -111,6 +111,30 @@ def device(name, make=True):
     return subprocess.check_output(SIMCTL + ["create", name, MODEL, RUNTIME], text=True, timeout=180).strip(), "Shutdown"
 
 
+def insert(udid, dylib):
+    """A stand-in's library where the device's home-screen process finds it for every app it opens from then on
+    (homescreen.m, WithStandIns): a link to the build, under the library's own name, in Library/attrapp/insert of the
+    device's data. False where the device has no such folder, since its home screen makes it: a whole Simulator, whose
+    home screen is SpringBoard, or an attrapp device whose home-screen process is older than the folder."""
+    folder, dylib = SIMULATORS / udid / "data/Library/attrapp/insert", pathlib.Path(dylib).resolve()
+    if not folder.is_dir():
+        return False
+    link = folder / dylib.name
+    if not (link.is_symlink() and link.resolve() == dylib):
+        beside = folder / f".{dylib.name}.{os.getpid()}"
+        os.symlink(dylib, beside)
+        os.replace(beside, link)                     # in one move: an app that is being opened gets the old or the new
+    return True
+
+
+def into_apps(udid, dylib):
+    """`insert`, and what became of it in words for whoever asked for the stand-in."""
+    if insert(udid, dylib):
+        return dict(path=str(dylib), inApps="those opened from now on in this device")
+    return dict(path=str(dylib), inApps=f"none by itself: this device's home screen does not put libraries into apps. Open the app with "
+                                        f"SIMCTL_CHILD_DYLD_INSERT_LIBRARIES={dylib} set for `xcrun simctl launch`")
+
+
 def switches(udid):
     """The device's own list of the launch jobs that are off; its launchd reads it at boot."""
     return BOOTED / f"com.apple.CoreSimulator.SimDevice.{udid}" / "disabled.plist"

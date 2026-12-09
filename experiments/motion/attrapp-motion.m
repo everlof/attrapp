@@ -1,0 +1,973 @@
+// attrapp's motion for an app in a Simulator, which has no motion sensors (TODO T50). Put into an app with
+// DYLD_INSERT_LIBRARIES, it lets CoreMotion's classes answer from a motion that is set in the device, while the app
+// runs: the phone lying flat or tilted, turning, shaken, carried on a walk or a run or in a car, floors climbed, a
+// change of height, or a recording of samples played back.
+//
+// What CoreMotion in the runtime (iOS 27.2) does without it, read in its code and measured on 8 December 2026:
+//   - Every sensor of CMMotionManager is unavailable, decided in the app's own process: CoreMotion asks MobileGestalt
+//     "IsSimulator", makes its platform 4 and offers sensors only on platform 1. Nothing is asked of locationd, so
+//     nothing in the device can be set that would change it. The start methods return at once and never call back,
+//     the pull properties stay nil, and the Simulator's setMagnetometerUpdateInterval: is a bare `ret`.
+//   - CMPedometer, CMMotionActivityManager and CMAltimeter say they are unavailable too. Their start and query methods
+//     first ask TCC for Motion & Fitness through CoreMotion's own +[CMMotionUtils tccServiceMotionAccessWithBlock:],
+//     and then answer CMErrorMotionActivityNotAvailable (104); locationd answers the activity request with the same.
+//   - locationd runs in the lab's almost-empty device and has its motion code (CLMotionCoprocessor, even settings for
+//     simulated steps), but no sensors: those come from the motion coprocessor's HID driver, which a Simulator has not.
+//
+// So the classes are answered here, from a file in the device: Library/attrapp/motion/motion.json under its data
+// folder (or in the folder that ATTRAPP_MOTION names), which `motion_device.py set DEVICE …` writes in one move. It is
+// read again whenever it has changed. Without the file the library steps aside and the app is told what a Simulator
+// tells it.
+//
+// The samples are CoreMotion's own classes, made with their own initializers (read in the runtime; none is public):
+// CMAccelerometerData initWithAcceleration:andTimestamp:, CMGyroData initWithRotationRate:andTimestamp:,
+// CMMagnetometerData initWithMagneticField:andTimestamp:, CMDeviceMotion initWithDeviceMotion:internal:timestamp: (a
+// quaternion, user acceleration, rotation rate and calibrated field; CoreMotion works out the gravity and the attitude
+// from the quaternion itself), CMAltitudeData initWithTimestamp:pressure:relativeAltitude:, CMAbsoluteAltitudeData
+// initWithAltitude:accuracy:precision:filteredPressure:status:timestamp:, CMPedometerData's initializer with every
+// field, CMPedometerEvent initWithEventDate:type: and CMMotionActivity initWithMotionActivity: (locationd's
+// CLMotionActivity, of which the type, the confidence and the two times are filled in). Their timestamps are on
+// systemUptime, the clock CoreMotion's own are on. Each update comes at the interval the app asked for, on the queue
+// it gave.
+//
+// The motion: a pose (pitch and roll, degrees), a heading that turns at a rate, a gait (still, walk, run, cycle,
+// drive) whose cadence bounces the accelerometer and counts the pedometer's steps, a shake, a height that moves at a
+// rate, steps and floors added at a time, and a recording. The device's motion is the same for every app in it.
+//
+// Permission: Motion & Fitness is asked the way CoreMotion asks it, through its own TCC helper, before the pedometer,
+// the activity or the altimeter answers; denied, they answer CMErrorMotionActivityNotAuthorized (105) as on a phone.
+// With no device there is no tccd: ATTRAPP_MOTION_PERMISSION=granted answers for it.
+//
+// Not here: CMHeadphoneMotionManager (it needs AirPods), CMBatchedSensorManager, the private managers, and a phone's
+// noise and biases: the samples are exact.
+#import <CoreMotion/CoreMotion.h>
+#import <Foundation/Foundation.h>
+#import <objc/message.h>
+#import <objc/runtime.h>
+#include <os/lock.h>
+#include <sys/stat.h>
+
+static void Say(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
+static void Say(NSString *format, ...) {
+    va_list arguments;
+    va_start(arguments, format);
+    NSString *text = [[NSString alloc] initWithFormat:format arguments:arguments];
+    va_end(arguments);
+    NSLog(@"attrapp-motion: %@", text);
+}
+
+#pragma mark - The motion in the device
+
+static NSString *Folder(void) {
+    static NSString *folder;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *named = getenv("ATTRAPP_MOTION"), *device = getenv("SIMULATOR_SHARED_RESOURCES_DIRECTORY");
+        if (named && *named) folder = @(named);
+        else if (device && *device) folder = [@(device) stringByAppendingPathComponent:@"Library/attrapp/motion"];
+    });
+    return folder;
+}
+
+static BOOL Stamp(NSString *path, struct stat *stamp) {
+    memset(stamp, 0, sizeof *stamp);
+    return path && stat(path.fileSystemRepresentation, stamp) == 0;
+}
+
+static BOOL Same(const struct stat *one, const struct stat *other) {
+    return one->st_ino == other->st_ino && one->st_size == other->st_size && one->st_mtimespec.tv_sec == other->st_mtimespec.tv_sec &&
+           one->st_mtimespec.tv_nsec == other->st_mtimespec.tv_nsec;
+}
+
+static double Number(id value, double otherwise) {
+    return [value isKindOfClass:NSNumber.class] ? [value doubleValue] : otherwise;
+}
+
+static NSDictionary *Dictionary(id value) {
+    return [value isKindOfClass:NSDictionary.class] ? value : nil;
+}
+
+static NSArray *List(id value) {
+    return [value isKindOfClass:NSArray.class] ? value : @[];
+}
+
+// A recording: samples in order of their time "t", seconds from the start.
+@interface AttrappRecording : NSObject
+@property (nonatomic) NSArray<NSDictionary *> *samples;
+@property (nonatomic) double length;
+@end
+
+@implementation AttrappRecording
+@end
+
+// The motion that is set, read again when the file has changed; nil with no file.
+static os_unfair_lock MotionLock = OS_UNFAIR_LOCK_INIT;
+static NSDictionary *Held;
+static AttrappRecording *HeldRecording;
+static struct stat HeldStamp, RecordingStamp;
+static double LastLook;
+
+static AttrappRecording *ReadRecording(NSString *path) {
+    NSData *data = [NSData dataWithContentsOfFile:path];
+    id parsed = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
+    NSArray *listed = [parsed isKindOfClass:NSDictionary.class] ? List(parsed[@"samples"]) : List(parsed);
+    NSMutableArray *samples = [NSMutableArray array];
+    for (id sample in listed)
+        if ([sample isKindOfClass:NSDictionary.class] && [sample[@"t"] isKindOfClass:NSNumber.class]) [samples addObject:sample];
+    [samples sortUsingComparator:^NSComparisonResult(NSDictionary *one, NSDictionary *other) { return [one[@"t"] compare:other[@"t"]]; }];
+    AttrappRecording *recording = [AttrappRecording new];
+    recording.samples = samples;
+    recording.length = samples.count ? [samples.lastObject[@"t"] doubleValue] : 0;
+    Say(@"%lu samples over %.1f s in %@", (unsigned long)samples.count, recording.length, path);
+    return recording;
+}
+
+// What is set now. Looked at no more often than every 50 ms, however many streams ask.
+static NSDictionary *Motion(AttrappRecording **recording) {
+    double now = NSProcessInfo.processInfo.systemUptime;
+    os_unfair_lock_lock(&MotionLock);
+    if (now - LastLook > 0.05) {
+        LastLook = now;
+        NSString *path = [Folder() stringByAppendingPathComponent:@"motion.json"];
+        struct stat stamp;
+        if (!Stamp(path, &stamp)) {
+            if (Held) Say(@"no motion is set: CoreMotion answers as in any Simulator");
+            Held = nil;
+            memset(&HeldStamp, 0, sizeof HeldStamp);
+        } else if (!Same(&stamp, &HeldStamp)) {
+            NSData *data = [NSData dataWithContentsOfFile:path];
+            id parsed = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
+            if ([parsed isKindOfClass:NSDictionary.class]) {
+                Held = parsed;
+                HeldStamp = stamp;
+                Say(@"motion from %@: %@", path, [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding]);
+            }
+        }
+        // The recording is named by its path, or by its name in the motion's folder.
+        NSString *played = [Dictionary(Held[@"play"])[@"file"] isKindOfClass:NSString.class] ? Held[@"play"][@"file"] : nil;
+        if (played && !played.isAbsolutePath) played = [Folder() stringByAppendingPathComponent:played];
+        struct stat recordingStamp;
+        if (!played || !Stamp(played, &recordingStamp)) {
+            HeldRecording = nil;
+            memset(&RecordingStamp, 0, sizeof RecordingStamp);
+        } else if (!Same(&recordingStamp, &RecordingStamp)) {
+            HeldRecording = ReadRecording(played);
+            RecordingStamp = recordingStamp;
+        }
+    }
+    NSDictionary *motion = Held;
+    if (recording) *recording = HeldRecording;
+    os_unfair_lock_unlock(&MotionLock);
+    return motion;
+}
+
+static BOOL IsSet(void) {
+    return Motion(NULL) != nil;
+}
+
+#pragma mark - Vectors and the phone's attitude
+
+typedef struct { double x, y, z; } Vector3;
+typedef struct { double w, x, y, z; } Quaternion;
+
+static Vector3 V(double x, double y, double z) { return (Vector3){x, y, z}; }
+static Vector3 Add(Vector3 a, Vector3 b) { return V(a.x + b.x, a.y + b.y, a.z + b.z); }
+static Vector3 Scale(Vector3 a, double s) { return V(a.x * s, a.y * s, a.z * s); }
+
+static Quaternion Times(Quaternion a, Quaternion b) {
+    return (Quaternion){a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z, a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+                        a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x, a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w};
+}
+
+// CoreMotion's Euler angles: the attitude is the yaw about the vertical, then the pitch about the phone's x axis, then
+// the roll about its y axis (checked against CMAttitude's own pitch, roll and yaw, `motion_device.py probe`).
+static Quaternion Attitude(double pitch, double roll, double yaw) {
+    Quaternion z = {cos(yaw / 2), 0, 0, sin(yaw / 2)}, x = {cos(pitch / 2), sin(pitch / 2), 0, 0}, y = {cos(roll / 2), 0, sin(roll / 2), 0};
+    return Times(Times(z, x), y);
+}
+
+// A turn about the vertical, or about the phone's own z axis when it multiplies an attitude from the right.
+static Quaternion AboutZ(double angle) {
+    return (Quaternion){cos(angle / 2), 0, 0, sin(angle / 2)};
+}
+
+// A vector of the reference frame (x to the reference, z up) in the phone's frame: the attitude's inverse rotation.
+static Vector3 IntoPhone(Quaternion q, Vector3 v) {
+    Quaternion conjugate = {q.w, -q.x, -q.y, -q.z}, pure = {0, v.x, v.y, v.z};
+    Quaternion r = Times(Times(conjugate, pure), q);
+    return V(r.x, r.y, r.z);
+}
+
+#pragma mark - The motion at a moment
+
+// Earth's field where the lab is supposed to be, in microtesla, in a frame with x to magnetic north and z up.
+static const Vector3 EarthField = {19.0, 0.0, -44.0};
+static const double FloorHeight = 3.0;
+
+typedef struct {
+    Quaternion attitude;                 // from the frame with x to magnetic north and z up to the phone's
+    double yaw;                          // the heading alone, radians from magnetic north, counter-clockwise from above
+    Vector3 user, rotation;              // in g and radians per second, in the phone's frame
+    Vector3 acceleration;                // what the accelerometer reads: gravity and the user's acceleration
+    Vector3 field;                       // microtesla, in the phone's frame
+    double height;                       // metres above where the motion began
+    BOOL fromRecording;
+} Moment;
+
+static double Epoch(double uptime) {
+    return NSDate.date.timeIntervalSince1970 - (NSProcessInfo.processInfo.systemUptime - uptime);
+}
+
+static NSDictionary *Gait(NSDictionary *motion) {
+    return Dictionary(motion[@"gait"]) ?: @{@"kind": @"still"};
+}
+
+static double HeightAt(NSDictionary *motion, double epoch) {
+    NSDictionary *height = Dictionary(motion[@"height"]);
+    if (!height) return 0;
+    double from = Number(height[@"from"], 0), to = Number(height[@"to"], from), at = Number(height[@"at"], epoch), rate = fabs(Number(height[@"rate"], 1));
+    double moved = rate > 0 ? MAX(epoch - at, 0) * rate : fabs(to - from);
+    return fabs(to - from) <= moved ? to : from + (to > from ? moved : -moved);
+}
+
+// A recorded sample's value, or nil: a list of three numbers.
+static BOOL Recorded(NSDictionary *sample, NSString *key, Vector3 *value) {
+    NSArray *three = List(sample[key]);
+    if (three.count != 3) return NO;
+    *value = V(Number(three[0], 0), Number(three[1], 0), Number(three[2], 0));
+    return YES;
+}
+
+static NSDictionary *SampleAt(AttrappRecording *recording, NSDictionary *play, double epoch) {
+    if (!recording.samples.count) return nil;
+    double t = epoch - Number(play[@"at"], epoch);
+    if (t < 0) return nil;
+    if ([play[@"loop"] boolValue] && recording.length > 0) t = fmod(t, recording.length);
+    // The newest sample at or before t; after the last, the last.
+    NSArray<NSDictionary *> *samples = recording.samples;
+    NSUInteger low = 0, high = samples.count;
+    while (high - low > 1) {
+        NSUInteger middle = (low + high) / 2;
+        if ([samples[middle][@"t"] doubleValue] <= t) low = middle;
+        else high = middle;
+    }
+    return samples[low];
+}
+
+// The motion at a moment, consistent in itself: the accelerometer reads gravity, which follows the attitude, and the
+// user's acceleration; the rotation rate is what turns the attitude, so a turn, a walk's sway and a shake move the
+// attitude as much as the gyroscope says.
+static Moment MomentAt(double uptime) {
+    AttrappRecording *recording;
+    NSDictionary *motion = Motion(&recording) ?: @{};
+    double epoch = Epoch(uptime);
+    Moment moment = {0};
+    NSDictionary *pose = Dictionary(motion[@"pose"]), *heading = Dictionary(motion[@"heading"]), *gait = Gait(motion);
+    double pitch = Number(pose[@"pitch"], 0) * M_PI / 180, roll = Number(pose[@"roll"], 0) * M_PI / 180;
+    double turn = Number(heading[@"rate"], 0) * M_PI / 180;
+    moment.yaw = Number(heading[@"yaw"], 0) * M_PI / 180 + turn * MAX(epoch - Number(heading[@"at"], epoch), 0);
+    moment.height = HeightAt(motion, epoch);
+    // The gait: one bounce of the body for each step, up and down along gravity, and a sway of the hips to the side and
+    // about the vertical at half the cadence. A car hums and sways a little; a bicycle is pedalled at its cadence.
+    NSString *kind = [gait[@"kind"] isKindOfClass:NSString.class] ? gait[@"kind"] : @"still";
+    double since = epoch - Number(gait[@"since"], epoch), cadence = Number(gait[@"cadence"], 0) / 60, phase = 2 * M_PI * cadence * since;
+    BOOL stepping = ([kind isEqual:@"walk"] || [kind isEqual:@"run"]) && cadence > 0;
+    double swayRate = stepping ? 0.12 * cos(phase / 2) : 0, sway = stepping ? 0.12 * sin(phase / 2) / (M_PI * cadence) : 0;
+    // A shake: the phone thrown left and right along its x axis, five times a second, and twisted about its z axis
+    // with it, for the shake's seconds.
+    NSDictionary *shake = Dictionary(motion[@"shake"]);
+    double shaken = epoch - Number(shake[@"at"], -1e12), lasting = Number(shake[@"seconds"], 0.8);
+    double envelope = shake && shaken >= 0 && shaken <= lasting ? sin(M_PI * shaken / lasting) : 0, w = 2 * M_PI * 5;
+    moment.attitude = Times(Attitude(pitch, roll, moment.yaw + sway), AboutZ(envelope * 3.0 * sin(w * shaken) / w));
+    Vector3 up = IntoPhone(moment.attitude, V(0, 0, 1));
+    Vector3 side = IntoPhone(moment.attitude, V(sin(moment.yaw), -cos(moment.yaw), 0));
+    moment.rotation = Add(Scale(up, turn + swayRate), V(0, 0, envelope * 3.0 * cos(w * shaken)));
+    if (stepping) {
+        double bounce = [kind isEqual:@"run"] ? 0.9 : 0.28;
+        moment.user = Add(Scale(up, bounce * sin(phase)), Scale(side, bounce * 0.3 * sin(phase / 2)));
+    } else if ([kind isEqual:@"cycle"]) {
+        moment.user = Add(Scale(side, 0.08 * sin(phase)), Scale(up, 0.04 * sin(2 * phase)));
+    } else if ([kind isEqual:@"drive"]) {
+        moment.user = Add(Scale(up, 0.02 * sin(2 * M_PI * 11 * since)), Scale(side, 0.03 * sin(2 * M_PI * 0.4 * since)));
+    }
+    if (envelope > 0) moment.user = Add(moment.user, V(2.4 * envelope * sin(w * shaken), 0.4 * envelope * sin(2 * w * shaken), 0));
+    // A recording overrides whatever it has: an attitude (pitch, roll and yaw in degrees), the user's acceleration (g),
+    // the rotation rate (rad/s), the field (µT), the raw accelerometer (g) and a height (m).
+    NSDictionary *sample = SampleAt(recording, Dictionary(motion[@"play"]), epoch);
+    Vector3 value;
+    if (sample) {
+        moment.fromRecording = YES;
+        if (Recorded(sample, @"attitude", &value)) {
+            moment.yaw = value.z * M_PI / 180;
+            moment.attitude = Attitude(value.x * M_PI / 180, value.y * M_PI / 180, moment.yaw);
+        }
+        if (Recorded(sample, @"user", &value)) moment.user = value;
+        if (Recorded(sample, @"rotation", &value)) moment.rotation = value;
+        if ([sample[@"height"] isKindOfClass:NSNumber.class]) moment.height = [sample[@"height"] doubleValue];
+    }
+    moment.acceleration = Add(IntoPhone(moment.attitude, V(0, 0, -1)), moment.user);
+    moment.field = IntoPhone(moment.attitude, EarthField);
+    if (sample && Recorded(sample, @"acceleration", &value)) moment.acceleration = value;
+    if (sample && Recorded(sample, @"field", &value)) moment.field = value;
+    return moment;
+}
+
+#pragma mark - CoreMotion's own samples, made with their own initializers
+
+typedef struct { float x, y, z; } Float3;
+// What -[CMDeviceMotion initWithDeviceMotion:internal:timestamp:] is handed, as -[CMDeviceMotionInternal
+// setDeviceMotion:internal:] reads it (88 and 24 bytes).
+typedef struct {
+    Quaternion quaternion;
+    Float3 userAcceleration, rotationRate, magneticField;
+    int magneticFieldCalibrationLevel;
+    bool doingYawCorrection, doingBiasEstimation, isInitialized;
+    float heading;
+    bool fusedWithVision, usingVisionCorrections;
+    int sensorLocation;
+} DeviceMotionSample;
+typedef struct {
+    float headingAccuracy;
+    Float3 magnetometerBiasEstimateVariance;
+    float unknown1, unknown2;
+} DeviceMotionInternal;
+// locationd's CLMotionActivity as CMMotionActivity keeps it (136 bytes): the getters read the type at 0 and the
+// confidence at 4; initWithMotionActivity: hands the double at 40 to CMLogItem as its timestamp, and startDate is the
+// double at 80, from the reference date.
+typedef struct {
+    int type, confidence;
+    unsigned char rest[32];
+    double timestamp;                    // 40
+    unsigned char more[32];
+    double startTime;                    // 80
+    unsigned char last[48];
+} MotionActivity;
+_Static_assert(sizeof(DeviceMotionSample) == 88, "CMDeviceMotion's sample is 88 bytes");
+_Static_assert(sizeof(DeviceMotionInternal) == 24, "CMDeviceMotion's internal sample is 24 bytes");
+_Static_assert(sizeof(MotionActivity) == 136, "CLMotionActivity is 136 bytes");
+
+static Float3 F(Vector3 v) { return (Float3){(float)v.x, (float)v.y, (float)v.z}; }
+
+static CMAccelerometerData *MakeAcceleration(Moment moment, double uptime) {
+    return ((id (*)(id, SEL, Float3, double))objc_msgSend)([CMAccelerometerData alloc], sel_registerName("initWithAcceleration:andTimestamp:"),
+                                                           F(moment.acceleration), uptime);
+}
+
+// CMGyroData is handed degrees a second, as the gyroscope gives them, and says radians (measured, motion-3).
+static CMGyroData *MakeRotation(Moment moment, double uptime) {
+    return ((id (*)(id, SEL, Float3, double))objc_msgSend)([CMGyroData alloc], sel_registerName("initWithRotationRate:andTimestamp:"),
+                                                           F(Scale(moment.rotation, 180 / M_PI)), uptime);
+}
+
+static CMMagnetometerData *MakeField(Moment moment, double uptime) {
+    return ((id (*)(id, SEL, Float3, double))objc_msgSend)([CMMagnetometerData alloc], sel_registerName("initWithMagneticField:andTimestamp:"),
+                                                           F(moment.field), uptime);
+}
+
+// The attitude in a reference frame: in an arbitrary one the yaw starts at nought when the updates start.
+static CMDeviceMotion *MakeDeviceMotion(Moment moment, double uptime, CMAttitudeReferenceFrame frame, double yawBase) {
+    BOOL north = frame == CMAttitudeReferenceFrameXMagneticNorthZVertical || frame == CMAttitudeReferenceFrameXTrueNorthZVertical;
+    DeviceMotionSample sample = {0};
+    sample.quaternion = north ? moment.attitude : Times(AboutZ(-yawBase), moment.attitude);
+    sample.userAcceleration = F(moment.user);
+    sample.rotationRate = F(moment.rotation);
+    sample.magneticField = F(moment.field);
+    // CoreMotion's levels: 0 is no field at all (uncalibrated), 1 and 2 low, 3 and 4 medium, 5 and 6 high (measured).
+    sample.magneticFieldCalibrationLevel = north ? 5 : 0;
+    sample.doingYawCorrection = north;
+    sample.isInitialized = true;
+    double compass = fmod(360 - moment.yaw * 180 / M_PI, 360);
+    sample.heading = north ? (float)(compass < 0 ? compass + 360 : compass) : -1;
+    DeviceMotionInternal internal = {north ? 5 : -1, {0, 0, 0}, 0, 0};
+    return ((id (*)(id, SEL, DeviceMotionSample, DeviceMotionInternal, double))objc_msgSend)(
+        [CMDeviceMotion alloc], sel_registerName("initWithDeviceMotion:internal:timestamp:"), sample, internal, uptime);
+}
+
+static double Pressure(double metres) {
+    return 101325 * pow(1 - 2.25577e-5 * metres, 5.25588);      // pascal, the standard atmosphere
+}
+
+// CMAltitudeData takes pascals and gives kilopascals (measured).
+static CMAltitudeData *MakeAltitude(double relative, double absolute, double uptime) {
+    return ((id (*)(id, SEL, double, float, float))objc_msgSend)([CMAltitudeData alloc], sel_registerName("initWithTimestamp:pressure:relativeAltitude:"),
+                                                                 uptime, (float)Pressure(absolute), (float)relative);
+}
+
+static CMAbsoluteAltitudeData *MakeAbsoluteAltitude(double absolute, double uptime) {
+    return ((id (*)(id, SEL, double, double, double, double, long, double))objc_msgSend)(
+        [CMAbsoluteAltitudeData alloc], sel_registerName("initWithAltitude:accuracy:precision:filteredPressure:status:timestamp:"), absolute, 8.0, 0.5,
+        Pressure(absolute), 0L, uptime);
+}
+
+// CLMotionActivity's types, as CMMotionActivity's getters read them: 2 stationary, 4 walking, 5 automotive, 6 cycling,
+// 8 running.
+static int ActivityType(NSString *kind) {
+    if ([kind isEqual:@"walk"]) return 4;
+    if ([kind isEqual:@"run"]) return 8;
+    if ([kind isEqual:@"drive"]) return 5;
+    if ([kind isEqual:@"cycle"]) return 6;
+    if ([kind isEqual:@"unknown"]) return 0;
+    return 2;
+}
+
+static CMMotionActivity *MakeActivity(NSString *kind, double startEpoch, double uptime) {
+    MotionActivity state = {0};
+    state.type = ActivityType(kind);
+    state.confidence = CMMotionActivityConfidenceHigh;
+    state.timestamp = uptime;
+    state.startTime = startEpoch - NSTimeIntervalSince1970;
+    return ((id (*)(id, SEL, const MotionActivity *))objc_msgSend)([CMMotionActivity alloc], sel_registerName("initWithMotionActivity:"), &state);
+}
+
+static CMPedometerEvent *MakePedometerEvent(double epoch, CMPedometerEventType type) {
+    return ((id (*)(id, SEL, NSDate *, long))objc_msgSend)([CMPedometerEvent alloc], sel_registerName("initWithEventDate:type:"),
+                                                           [NSDate dateWithTimeIntervalSince1970:epoch], (long)type);
+}
+
+#pragma mark - Steps, floors and activities over time
+
+// The gaits since the motion began, oldest first, each with its start; the newest lasts until now.
+static NSArray<NSDictionary *> *Segments(NSDictionary *motion) {
+    NSMutableArray *segments = [NSMutableArray array];
+    for (id segment in List(motion[@"history"]))
+        if ([segment isKindOfClass:NSDictionary.class] && [segment[@"since"] isKindOfClass:NSNumber.class]) [segments addObject:segment];
+    if (!segments.count) [segments addObject:Gait(motion)];
+    return segments;
+}
+
+static BOOL Stepping(NSString *kind) {
+    return [kind isEqual:@"walk"] || [kind isEqual:@"run"];
+}
+
+typedef struct { double steps, distance, up, down, cadence, pace, firstStep; } Walked;
+
+// What the pedometer counts between two times (seconds since 1970): steps at each gait's cadence while walking or
+// running, and the steps and floors that were added at a time.
+static Walked WalkedBetween(NSDictionary *motion, double from, double to) {
+    Walked walked = {0};
+    walked.firstStep = -1;
+    NSArray *segments = Segments(motion);
+    for (NSUInteger index = 0; index < segments.count; index++) {
+        NSDictionary *segment = segments[index];
+        double start = Number(segment[@"since"], to), end = index + 1 < segments.count ? Number(segments[index + 1][@"since"], to) : to;
+        double overlap = MIN(end, to) - MAX(start, from);
+        if (!Stepping(segment[@"kind"]) || overlap <= 0) continue;
+        double steps = Number(segment[@"cadence"], 0) / 60 * overlap;
+        walked.steps += steps;
+        walked.distance += steps * Number(segment[@"stride"], 0.7);
+        if (walked.firstStep < 0) walked.firstStep = MAX(start, from);
+    }
+    for (id event in List(motion[@"events"])) {
+        double at = Number(Dictionary(event)[@"at"], -1);
+        if (at < from || at > to) continue;
+        walked.steps += Number(event[@"steps"], 0);
+        walked.distance += Number(event[@"steps"], 0) * Number(event[@"stride"], 0.7);
+        walked.up += Number(event[@"up"], 0);
+        walked.down += Number(event[@"down"], 0);
+        if (Number(event[@"steps"], 0) > 0 && (walked.firstStep < 0 || at < walked.firstStep)) walked.firstStep = at;
+    }
+    NSDictionary *gait = Gait(motion);
+    if (Stepping(gait[@"kind"]) && Number(gait[@"since"], to) <= to) {
+        walked.cadence = Number(gait[@"cadence"], 0) / 60;
+        walked.pace = walked.cadence > 0 ? 1 / (walked.cadence * Number(gait[@"stride"], 0.7)) : 0;
+    }
+    return walked;
+}
+
+static CMPedometerData *MakePedometerData(NSDictionary *motion, double from, double to) {
+    Walked walked = WalkedBetween(motion, from, to);
+    double reference = NSTimeIntervalSince1970;
+    typedef id (*Initializer)(id, SEL, double, double, int, double, id, id, long, id, id, double, id, id, id, id, int, int, id, id, int);
+    return ((Initializer)objc_msgSend)(
+        [CMPedometerData alloc],
+        sel_registerName("initWithStartDate:endDate:steps:distance:floorsAscended:floorsDescended:recordID:currentPace:currentCadence:"
+                         "firstStepTime:activeTime:sourceId:isOdometerDistance:isOdometerPace:pushes:workoutType:elevationAscended:"
+                         "elevationDescended:distanceSource:"),
+        from - reference, to - reference, (int)floor(walked.steps), walked.distance, @((int)walked.up), @((int)walked.down), 0L,
+        walked.pace > 0 ? @(walked.pace) : nil, walked.cadence > 0 ? @(walked.cadence) : nil, walked.firstStep < 0 ? 0 : walked.firstStep - reference,
+        nil, nil, @NO, @NO, 0, 0, @(walked.up * FloorHeight), @(walked.down * FloorHeight), 0);
+}
+
+#pragma mark - Permission
+
+// Motion & Fitness, asked as CoreMotion asks it (TCCAccessRequest through its own helper, once a process), then read.
+static void WithPermission(void (^then)(BOOL allowed)) {
+    const char *given = getenv("ATTRAPP_MOTION_PERMISSION");
+    if (given && *given) {
+        then(!strcmp(given, "granted"));
+        return;
+    }
+    void (^read)(void) = ^{
+        CMAuthorizationStatus status = CMPedometer.authorizationStatus;
+        then(status == CMAuthorizationStatusAuthorized);
+    };
+    Class utilities = NSClassFromString(@"CMMotionUtils");
+    SEL ask = sel_registerName("tccServiceMotionAccessWithBlock:");
+    if ([utilities respondsToSelector:ask]) ((void (*)(id, SEL, id))objc_msgSend)(utilities, ask, read);
+    else read();
+}
+
+static NSError *MotionError(NSInteger code) {
+    return [NSError errorWithDomain:CMErrorDomain code:code userInfo:nil];
+}
+
+#pragma mark - Streams: samples at an interval, to a handler on its queue
+
+@interface AttrappStream : NSObject
+@property (nonatomic) dispatch_source_t timer;
+@property (nonatomic) NSOperationQueue *queue;
+@property (nonatomic, copy) id handler;
+@property (atomic) id latest;
+@property (nonatomic) double interval;
+@property (nonatomic, copy) id (^make)(AttrappStream *stream, double uptime);
+@property (nonatomic) CMAttitudeReferenceFrame frame;
+@property (nonatomic) double yawBase, heightBase, lastCalled, began;
+@property (nonatomic) NSInteger lastSteps;
+@property (nonatomic) NSString *lastKind;
+@end
+
+@implementation AttrappStream
+
+- (void)startEvery:(double)interval {
+    [self stop];
+    self.interval = MAX(interval, 0.01);
+    dispatch_queue_t queue = dispatch_queue_create("attrapp.motion.stream", DISPATCH_QUEUE_SERIAL);
+    self.timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
+    dispatch_source_set_timer(self.timer, DISPATCH_TIME_NOW, (uint64_t)(self.interval * NSEC_PER_SEC), (uint64_t)(self.interval * NSEC_PER_SEC / 20));
+    __weak AttrappStream *weak = self;
+    dispatch_source_set_event_handler(self.timer, ^{ [weak tick]; });
+    dispatch_resume(self.timer);
+}
+
+- (void)tick {
+    if (!IsSet()) return;                    // as in any Simulator: nothing comes
+    double uptime = NSProcessInfo.processInfo.systemUptime;
+    id sample = self.make(self, uptime);
+    if (!sample) return;
+    self.latest = sample;
+    id handler = self.handler;
+    if (!handler) return;
+    void (^call)(void) = ^{ ((void (^)(id, NSError *))handler)(sample, nil); };
+    if (self.queue) [self.queue addOperationWithBlock:call];
+    else call();
+}
+
+- (void)stop {
+    if (self.timer) dispatch_source_cancel(self.timer);
+    self.timer = nil;
+}
+
+- (BOOL)active {
+    return self.timer != nil;
+}
+
+- (void)dealloc {
+    [self stop];
+}
+
+@end
+
+static const void *StreamsKey = &StreamsKey;
+
+static AttrappStream *StreamOf(id owner, NSString *name) {
+    @synchronized (owner) {
+        NSMutableDictionary *streams = objc_getAssociatedObject(owner, StreamsKey);
+        if (!streams) {
+            streams = [NSMutableDictionary dictionary];
+            objc_setAssociatedObject(owner, StreamsKey, streams, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        if (!streams[name]) streams[name] = [AttrappStream new];
+        return streams[name];
+    }
+}
+
+static AttrappStream *ExistingStream(id owner, NSString *name) {
+    @synchronized (owner) {
+        return [objc_getAssociatedObject(owner, StreamsKey) objectForKey:name];
+    }
+}
+
+#pragma mark - CMMotionManager
+
+static NSMutableDictionary<NSString *, NSValue *> *Originals;
+
+static IMP Original(Class class, SEL selector) {
+    return [Originals[[NSString stringWithFormat:@"%s %s", class_getName(class), sel_getName(selector)]] pointerValue];
+}
+
+static BOOL OriginalBool(id self, SEL _cmd) {
+    IMP original = Original(object_getClass(self), _cmd) ?: Original([self class], _cmd);
+    return original ? ((BOOL (*)(id, SEL))original)(self, _cmd) : NO;
+}
+
+static double IntervalFor(id manager, NSString *name) {
+    if ([name isEqual:@"magnetometer"]) {
+        NSNumber *kept = objc_getAssociatedObject(manager, @selector(magnetometerUpdateInterval));
+        if (kept) return kept.doubleValue;
+    }
+    SEL getter = NSSelectorFromString([name stringByAppendingString:@"UpdateInterval"]);
+    return ((double (*)(id, SEL))objc_msgSend)(manager, getter);
+}
+
+static id (^Maker(NSString *name))(AttrappStream *, double) {
+    if ([name isEqual:@"accelerometer"]) return ^id(AttrappStream *stream, double uptime) { return MakeAcceleration(MomentAt(uptime), uptime); };
+    if ([name isEqual:@"gyro"]) return ^id(AttrappStream *stream, double uptime) { return MakeRotation(MomentAt(uptime), uptime); };
+    if ([name isEqual:@"magnetometer"]) return ^id(AttrappStream *stream, double uptime) { return MakeField(MomentAt(uptime), uptime); };
+    return ^id(AttrappStream *stream, double uptime) { return MakeDeviceMotion(MomentAt(uptime), uptime, stream.frame, stream.yawBase); };
+}
+
+// The stream runs from the start whether a motion is set or not, and delivers only while one is: an app that started
+// its updates before the motion was set gets them once it is.
+static void Start(id manager, NSString *name, NSOperationQueue *queue, id handler, CMAttitudeReferenceFrame frame) {
+    AttrappStream *stream = StreamOf(manager, name);
+    stream.queue = queue;
+    stream.handler = handler;
+    stream.make = Maker(name);
+    stream.frame = frame ?: CMAttitudeReferenceFrameXArbitraryZVertical;
+    stream.yawBase = MomentAt(NSProcessInfo.processInfo.systemUptime).yaw;
+    [stream startEvery:IntervalFor(manager, name)];
+    Say(@"%@ updates every %.3f s%@", name, stream.interval, handler ? @" to a handler" : @", pulled");
+}
+
+static void Stop(id manager, NSString *name) {
+    [ExistingStream(manager, name) stop];
+}
+
+static BOOL Available(id self, SEL _cmd) {
+    return IsSet() ? YES : OriginalBool(self, _cmd);
+}
+
+static BOOL AccelerometerActive(id self, SEL _cmd) { return [ExistingStream(self, @"accelerometer") active] && IsSet(); }
+static BOOL GyroActive(id self, SEL _cmd) { return [ExistingStream(self, @"gyro") active] && IsSet(); }
+static BOOL MagnetometerActive(id self, SEL _cmd) { return [ExistingStream(self, @"magnetometer") active] && IsSet(); }
+static BOOL DeviceMotionActive(id self, SEL _cmd) { return [ExistingStream(self, @"deviceMotion") active] && IsSet(); }
+
+static void StartAccelerometerTo(id self, SEL _cmd, NSOperationQueue *queue, CMAccelerometerHandler handler) { Start(self, @"accelerometer", queue, handler, 0); }
+static void StartGyroTo(id self, SEL _cmd, NSOperationQueue *queue, CMGyroHandler handler) { Start(self, @"gyro", queue, handler, 0); }
+static void StartMagnetometerTo(id self, SEL _cmd, NSOperationQueue *queue, CMMagnetometerHandler handler) { Start(self, @"magnetometer", queue, handler, 0); }
+static void StartDeviceMotionTo(id self, SEL _cmd, NSOperationQueue *queue, CMDeviceMotionHandler handler) { Start(self, @"deviceMotion", queue, handler, 0); }
+static void StartDeviceMotionInFrameTo(id self, SEL _cmd, CMAttitudeReferenceFrame frame, NSOperationQueue *queue, CMDeviceMotionHandler handler) {
+    Start(self, @"deviceMotion", queue, handler, frame);
+}
+static void StartAccelerometer(id self, SEL _cmd) { Start(self, @"accelerometer", nil, nil, 0); }
+static void StartGyro(id self, SEL _cmd) { Start(self, @"gyro", nil, nil, 0); }
+static void StartMagnetometer(id self, SEL _cmd) { Start(self, @"magnetometer", nil, nil, 0); }
+static void StartDeviceMotion(id self, SEL _cmd) { Start(self, @"deviceMotion", nil, nil, 0); }
+static void StartDeviceMotionInFrame(id self, SEL _cmd, CMAttitudeReferenceFrame frame) { Start(self, @"deviceMotion", nil, nil, frame); }
+static void StopAccelerometer(id self, SEL _cmd) { Stop(self, @"accelerometer"); }
+static void StopGyro(id self, SEL _cmd) { Stop(self, @"gyro"); }
+static void StopMagnetometer(id self, SEL _cmd) { Stop(self, @"magnetometer"); }
+static void StopDeviceMotion(id self, SEL _cmd) { Stop(self, @"deviceMotion"); }
+
+static id AccelerometerData(id self, SEL _cmd) { return ExistingStream(self, @"accelerometer").latest; }
+static id GyroData(id self, SEL _cmd) { return ExistingStream(self, @"gyro").latest; }
+static id MagnetometerData(id self, SEL _cmd) { return ExistingStream(self, @"magnetometer").latest; }
+static id DeviceMotion(id self, SEL _cmd) { return ExistingStream(self, @"deviceMotion").latest; }
+
+static CMAttitudeReferenceFrame ReferenceFrame(id self, SEL _cmd) {
+    AttrappStream *stream = ExistingStream(self, @"deviceMotion");
+    return stream.frame ?: CMAttitudeReferenceFrameXArbitraryZVertical;
+}
+
+static CMAttitudeReferenceFrame AvailableFrames(id self, SEL _cmd) {
+    if (!IsSet()) return ((CMAttitudeReferenceFrame (*)(id, SEL))Original(object_getClass(self), _cmd))(self, _cmd);
+    return CMAttitudeReferenceFrameXArbitraryZVertical | CMAttitudeReferenceFrameXArbitraryCorrectedZVertical |
+           CMAttitudeReferenceFrameXMagneticNorthZVertical | CMAttitudeReferenceFrameXTrueNorthZVertical;
+}
+
+// The Simulator's setter is a bare `ret`; a phone's keeps the interval, as the others do here, 100 Hz at the most.
+static void SetMagnetometerInterval(id self, SEL _cmd, double interval) {
+    objc_setAssociatedObject(self, @selector(magnetometerUpdateInterval), @(MAX(interval, 0.01)), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+static double MagnetometerInterval(id self, SEL _cmd) {
+    NSNumber *kept = objc_getAssociatedObject(self, @selector(magnetometerUpdateInterval));
+    return kept ? kept.doubleValue : ((double (*)(id, SEL))Original(CMMotionManager.class, _cmd))(self, _cmd);
+}
+
+// A change of interval while the updates run takes effect at once, as on a phone.
+static void SetInterval(id self, SEL _cmd, double interval) {
+    ((void (*)(id, SEL, double))Original(CMMotionManager.class, _cmd))(self, _cmd, interval);
+    NSString *name = [[NSStringFromSelector(_cmd) substringFromIndex:3] stringByReplacingOccurrencesOfString:@"UpdateInterval:" withString:@""];
+    name = [[name substringToIndex:1].lowercaseString stringByAppendingString:[name substringFromIndex:1]];
+    AttrappStream *stream = ExistingStream(self, name);
+    if (stream.active) [stream startEvery:IntervalFor(self, name)];
+}
+
+#pragma mark - CMPedometer
+
+static BOOL PedometerAvailable(id self, SEL _cmd) {
+    return IsSet() ? YES : OriginalBool(self, _cmd);
+}
+
+// Updates: the steps since the date given, each time they change and at least every few seconds while walking, as a
+// phone's come, on a queue of CoreMotion's choosing (here a queue of the library's).
+static void StartPedometer(id self, SEL _cmd, NSDate *from, CMPedometerHandler handler) {
+    if (!IsSet()) {
+        ((void (*)(id, SEL, NSDate *, CMPedometerHandler))Original(CMPedometer.class, _cmd))(self, _cmd, from, handler);
+        return;
+    }
+    double since = (from ?: NSDate.date).timeIntervalSince1970;
+    AttrappStream *stream = StreamOf(self, @"pedometer");
+    [stream stop];
+    WithPermission(^(BOOL allowed) {
+        if (!allowed) {
+            handler(nil, MotionError(CMErrorMotionActivityNotAuthorized));
+            return;
+        }
+        stream.queue = nil;
+        stream.lastSteps = -1;
+        stream.handler = ^(CMPedometerData *data, NSError *error) { handler(data, error); };
+        stream.make = ^id(AttrappStream *each, double uptime) {
+            NSDictionary *motion = Motion(NULL);
+            double now = Epoch(uptime);
+            CMPedometerData *data = MakePedometerData(motion, since, now);
+            BOOL changed = data.numberOfSteps.integerValue != each.lastSteps && uptime - each.lastCalled >= 1;
+            BOOL due = uptime - each.lastCalled >= 2.5 && Stepping(Gait(motion)[@"kind"]);
+            if (!changed && !due && each.lastSteps >= 0) return nil;
+            each.lastSteps = data.numberOfSteps.integerValue;
+            each.lastCalled = uptime;
+            return data;
+        };
+        [stream startEvery:0.5];
+    });
+}
+
+static void StopPedometer(id self, SEL _cmd) {
+    if (!ExistingStream(self, @"pedometer")) ((void (*)(id, SEL))Original(CMPedometer.class, _cmd))(self, _cmd);
+    [ExistingStream(self, @"pedometer") stop];
+}
+
+static void QueryPedometer(id self, SEL _cmd, NSDate *from, NSDate *to, CMPedometerHandler handler) {
+    if (!IsSet()) {
+        ((void (*)(id, SEL, NSDate *, NSDate *, CMPedometerHandler))Original(CMPedometer.class, _cmd))(self, _cmd, from, to, handler);
+        return;
+    }
+    WithPermission(^(BOOL allowed) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            if (!allowed) handler(nil, MotionError(CMErrorMotionActivityNotAuthorized));
+            else handler(MakePedometerData(Motion(NULL), from.timeIntervalSince1970, MIN(to.timeIntervalSince1970, NSDate.date.timeIntervalSince1970)), nil);
+        });
+    });
+}
+
+// Pause and resume, when a walk or a run begins or ends.
+static void StartPedometerEvents(id self, SEL _cmd, CMPedometerEventHandler handler) {
+    if (!IsSet()) {
+        ((void (*)(id, SEL, CMPedometerEventHandler))Original(CMPedometer.class, _cmd))(self, _cmd, handler);
+        return;
+    }
+    AttrappStream *stream = StreamOf(self, @"pedometerEvents");
+    WithPermission(^(BOOL allowed) {
+        if (!allowed) {
+            handler(nil, MotionError(CMErrorMotionActivityNotAuthorized));
+            return;
+        }
+        stream.lastKind = nil;
+        stream.handler = ^(CMPedometerEvent *event, NSError *error) { handler(event, error); };
+        stream.make = ^id(AttrappStream *each, double uptime) {
+            NSDictionary *gait = Gait(Motion(NULL));
+            NSString *kind = Stepping(gait[@"kind"]) ? @"moving" : @"still";
+            NSString *before = each.lastKind;
+            each.lastKind = kind;
+            if (!before || [before isEqual:kind]) return nil;
+            return MakePedometerEvent(Number(gait[@"since"], Epoch(uptime)), [kind isEqual:@"moving"] ? CMPedometerEventTypeResume : CMPedometerEventTypePause);
+        };
+        [stream startEvery:0.25];
+    });
+}
+
+static void StopPedometerEvents(id self, SEL _cmd) {
+    if (!ExistingStream(self, @"pedometerEvents")) ((void (*)(id, SEL))Original(CMPedometer.class, _cmd))(self, _cmd);
+    [ExistingStream(self, @"pedometerEvents") stop];
+}
+
+#pragma mark - CMAltimeter
+
+static void StartRelativeAltitude(id self, SEL _cmd, NSOperationQueue *queue, CMAltitudeHandler handler) {
+    if (!IsSet()) {
+        ((void (*)(id, SEL, NSOperationQueue *, CMAltitudeHandler))Original(CMAltimeter.class, _cmd))(self, _cmd, queue, handler);
+        return;
+    }
+    AttrappStream *stream = StreamOf(self, @"relativeAltitude");
+    [stream stop];
+    WithPermission(^(BOOL allowed) {
+        if (!allowed) {
+            [queue addOperationWithBlock:^{ handler(nil, MotionError(CMErrorMotionActivityNotAuthorized)); }];
+            return;
+        }
+        stream.queue = queue;
+        stream.handler = handler;
+        stream.heightBase = MomentAt(NSProcessInfo.processInfo.systemUptime).height;
+        stream.make = ^id(AttrappStream *each, double uptime) {
+            Moment moment = MomentAt(uptime);
+            double ground = Number(Motion(NULL)[@"ground"], 0);
+            return MakeAltitude(moment.height - each.heightBase, ground + moment.height, uptime);
+        };
+        [stream startEvery:1.0];
+    });
+}
+
+static void StopRelativeAltitude(id self, SEL _cmd) {
+    if (!ExistingStream(self, @"relativeAltitude")) ((void (*)(id, SEL))Original(CMAltimeter.class, _cmd))(self, _cmd);
+    [ExistingStream(self, @"relativeAltitude") stop];
+}
+
+static void StartAbsoluteAltitude(id self, SEL _cmd, NSOperationQueue *queue, CMAbsoluteAltitudeHandler handler) {
+    if (!IsSet()) {
+        ((void (*)(id, SEL, NSOperationQueue *, CMAbsoluteAltitudeHandler))Original(CMAltimeter.class, _cmd))(self, _cmd, queue, handler);
+        return;
+    }
+    AttrappStream *stream = StreamOf(self, @"absoluteAltitude");
+    [stream stop];
+    WithPermission(^(BOOL allowed) {
+        if (!allowed) {
+            [queue addOperationWithBlock:^{ handler(nil, MotionError(CMErrorMotionActivityNotAuthorized)); }];
+            return;
+        }
+        stream.queue = queue;
+        stream.handler = handler;
+        stream.make = ^id(AttrappStream *each, double uptime) {
+            return MakeAbsoluteAltitude(Number(Motion(NULL)[@"ground"], 0) + MomentAt(uptime).height, uptime);
+        };
+        [stream startEvery:1.0];
+    });
+}
+
+static void StopAbsoluteAltitude(id self, SEL _cmd) {
+    if (!ExistingStream(self, @"absoluteAltitude")) ((void (*)(id, SEL))Original(CMAltimeter.class, _cmd))(self, _cmd);
+    [ExistingStream(self, @"absoluteAltitude") stop];
+}
+
+#pragma mark - CMMotionActivityManager
+
+// The activity now, at once, then each time it changes.
+static void StartActivities(id self, SEL _cmd, NSOperationQueue *queue, CMMotionActivityHandler handler) {
+    if (!IsSet()) {
+        ((void (*)(id, SEL, NSOperationQueue *, CMMotionActivityHandler))Original(CMMotionActivityManager.class, _cmd))(self, _cmd, queue, handler);
+        return;
+    }
+    AttrappStream *stream = StreamOf(self, @"activity");
+    [stream stop];
+    WithPermission(^(BOOL allowed) {
+        if (!allowed) return;                    // a phone's handler is not called then either; the query says why
+        stream.queue = queue;
+        stream.lastKind = nil;
+        stream.handler = ^(CMMotionActivity *activity, NSError *error) { handler(activity); };
+        stream.make = ^id(AttrappStream *each, double uptime) {
+            NSDictionary *gait = Gait(Motion(NULL));
+            NSString *kind = [gait[@"kind"] isKindOfClass:NSString.class] ? gait[@"kind"] : @"still";
+            NSString *mark = [NSString stringWithFormat:@"%@ %@", kind, gait[@"since"]];
+            if ([each.lastKind isEqual:mark]) return nil;
+            each.lastKind = mark;
+            return MakeActivity(kind, Number(gait[@"since"], Epoch(uptime)), uptime);
+        };
+        [stream startEvery:0.25];
+    });
+}
+
+static void StopActivities(id self, SEL _cmd) {
+    if (!ExistingStream(self, @"activity")) ((void (*)(id, SEL))Original(CMMotionActivityManager.class, _cmd))(self, _cmd);
+    [ExistingStream(self, @"activity") stop];
+}
+
+// Every activity that began or lasted in the time asked about, oldest first.
+static void QueryActivities(id self, SEL _cmd, NSDate *from, NSDate *to, NSOperationQueue *queue, CMMotionActivityQueryHandler handler) {
+    if (!IsSet()) {
+        ((void (*)(id, SEL, NSDate *, NSDate *, NSOperationQueue *, CMMotionActivityQueryHandler))Original(CMMotionActivityManager.class, _cmd))(
+            self, _cmd, from, to, queue, handler);
+        return;
+    }
+    WithPermission(^(BOOL allowed) {
+        if (!allowed) {
+            [queue addOperationWithBlock:^{ handler(nil, MotionError(CMErrorMotionActivityNotAuthorized)); }];
+            return;
+        }
+        NSArray *segments = Segments(Motion(NULL));
+        NSMutableArray *found = [NSMutableArray array];
+        double start = from.timeIntervalSince1970, end = to.timeIntervalSince1970, uptime = NSProcessInfo.processInfo.systemUptime;
+        for (NSUInteger index = 0; index < segments.count; index++) {
+            double since = Number(segments[index][@"since"], 0), until = index + 1 < segments.count ? Number(segments[index + 1][@"since"], end) : end;
+            if (until < start || since > end) continue;
+            [found addObject:MakeActivity(segments[index][@"kind"], since, uptime - (NSDate.date.timeIntervalSince1970 - since))];
+        }
+        [queue addOperationWithBlock:^{ handler(found, nil); }];
+    });
+}
+
+#pragma mark - Taking the classes
+
+static void Take(Class class, BOOL meta, NSString *name, IMP replacement) {
+    Class target = meta ? object_getClass(class) : class;
+    SEL selector = NSSelectorFromString(name);
+    Method method = class_getInstanceMethod(target, selector);
+    if (!method) {
+        Say(@"%s has no %@", class_getName(class), name);
+        return;
+    }
+    Originals[[NSString stringWithFormat:@"%s %@", class_getName(target), name]] = [NSValue valueWithPointer:method_getImplementation(method)];
+    Originals[[NSString stringWithFormat:@"%s %@", class_getName(class), name]] = [NSValue valueWithPointer:method_getImplementation(method)];
+    method_setImplementation(method, replacement);
+}
+
+__attribute__((constructor)) static void TakeTheMotion(void) {
+    Originals = [NSMutableDictionary dictionary];
+    Class manager = CMMotionManager.class;
+    for (NSString *name in @[@"isAccelerometerAvailable", @"isGyroAvailable", @"isMagnetometerAvailable", @"isDeviceMotionAvailable"])
+        Take(manager, NO, name, (IMP)Available);
+    Take(manager, NO, @"isAccelerometerActive", (IMP)AccelerometerActive);
+    Take(manager, NO, @"isGyroActive", (IMP)GyroActive);
+    Take(manager, NO, @"isMagnetometerActive", (IMP)MagnetometerActive);
+    Take(manager, NO, @"isDeviceMotionActive", (IMP)DeviceMotionActive);
+    Take(manager, NO, @"startAccelerometerUpdatesToQueue:withHandler:", (IMP)StartAccelerometerTo);
+    Take(manager, NO, @"startGyroUpdatesToQueue:withHandler:", (IMP)StartGyroTo);
+    Take(manager, NO, @"startMagnetometerUpdatesToQueue:withHandler:", (IMP)StartMagnetometerTo);
+    Take(manager, NO, @"startDeviceMotionUpdatesToQueue:withHandler:", (IMP)StartDeviceMotionTo);
+    Take(manager, NO, @"startDeviceMotionUpdatesUsingReferenceFrame:toQueue:withHandler:", (IMP)StartDeviceMotionInFrameTo);
+    Take(manager, NO, @"startAccelerometerUpdates", (IMP)StartAccelerometer);
+    Take(manager, NO, @"startGyroUpdates", (IMP)StartGyro);
+    Take(manager, NO, @"startMagnetometerUpdates", (IMP)StartMagnetometer);
+    Take(manager, NO, @"startDeviceMotionUpdates", (IMP)StartDeviceMotion);
+    Take(manager, NO, @"startDeviceMotionUpdatesUsingReferenceFrame:", (IMP)StartDeviceMotionInFrame);
+    Take(manager, NO, @"stopAccelerometerUpdates", (IMP)StopAccelerometer);
+    Take(manager, NO, @"stopGyroUpdates", (IMP)StopGyro);
+    Take(manager, NO, @"stopMagnetometerUpdates", (IMP)StopMagnetometer);
+    Take(manager, NO, @"stopDeviceMotionUpdates", (IMP)StopDeviceMotion);
+    Take(manager, NO, @"accelerometerData", (IMP)AccelerometerData);
+    Take(manager, NO, @"gyroData", (IMP)GyroData);
+    Take(manager, NO, @"magnetometerData", (IMP)MagnetometerData);
+    Take(manager, NO, @"deviceMotion", (IMP)DeviceMotion);
+    Take(manager, NO, @"attitudeReferenceFrame", (IMP)ReferenceFrame);
+    Take(manager, YES, @"availableAttitudeReferenceFrames", (IMP)AvailableFrames);
+    Take(manager, NO, @"setMagnetometerUpdateInterval:", (IMP)SetMagnetometerInterval);
+    Take(manager, NO, @"magnetometerUpdateInterval", (IMP)MagnetometerInterval);
+    for (NSString *name in @[@"setAccelerometerUpdateInterval:", @"setGyroUpdateInterval:", @"setDeviceMotionUpdateInterval:"])
+        Take(manager, NO, name, (IMP)SetInterval);
+
+    Class pedometer = CMPedometer.class;
+    for (NSString *name in @[@"isStepCountingAvailable", @"isDistanceAvailable", @"isFloorCountingAvailable", @"isPaceAvailable", @"isCadenceAvailable",
+                             @"isPedometerEventTrackingAvailable"])
+        Take(pedometer, YES, name, (IMP)PedometerAvailable);
+    Take(pedometer, NO, @"startPedometerUpdatesFromDate:withHandler:", (IMP)StartPedometer);
+    Take(pedometer, NO, @"stopPedometerUpdates", (IMP)StopPedometer);
+    Take(pedometer, NO, @"queryPedometerDataFromDate:toDate:withHandler:", (IMP)QueryPedometer);
+    Take(pedometer, NO, @"startPedometerEventUpdatesWithHandler:", (IMP)StartPedometerEvents);
+    Take(pedometer, NO, @"stopPedometerEventUpdates", (IMP)StopPedometerEvents);
+
+    Class altimeter = CMAltimeter.class;
+    Take(altimeter, YES, @"isRelativeAltitudeAvailable", (IMP)PedometerAvailable);
+    Take(altimeter, YES, @"isAbsoluteAltitudeAvailable", (IMP)PedometerAvailable);
+    Take(altimeter, NO, @"startRelativeAltitudeUpdatesToQueue:withHandler:", (IMP)StartRelativeAltitude);
+    Take(altimeter, NO, @"stopRelativeAltitudeUpdates", (IMP)StopRelativeAltitude);
+    Take(altimeter, NO, @"startAbsoluteAltitudeUpdatesToQueue:withHandler:", (IMP)StartAbsoluteAltitude);
+    Take(altimeter, NO, @"stopAbsoluteAltitudeUpdates", (IMP)StopAbsoluteAltitude);
+
+    Class activities = CMMotionActivityManager.class;
+    Take(activities, YES, @"isActivityAvailable", (IMP)PedometerAvailable);
+    Take(activities, NO, @"startActivityUpdatesToQueue:withHandler:", (IMP)StartActivities);
+    Take(activities, NO, @"stopActivityUpdates", (IMP)StopActivities);
+    Take(activities, NO, @"queryActivityStartingFromDate:toDate:toQueue:withHandler:", (IMP)QueryActivities);
+
+    Say(@"in %@: motion from %@, %@", NSBundle.mainBundle.bundleIdentifier ?: NSProcessInfo.processInfo.processName, Folder(),
+        IsSet() ? @"set" : @"none set yet");
+}

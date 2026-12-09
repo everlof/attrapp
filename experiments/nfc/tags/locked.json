@@ -1,0 +1,9 @@
+{
+ "name": "locked",
+ "about": "A tag that was locked after it was written: it can be read and not written again.",
+ "type": "mifare-ultralight",
+ "identifier": "04D00D5EA1ED80",
+ "records": [{"url": "https://example.com/locked"}],
+ "capacity": 137,
+ "locked": true
+}

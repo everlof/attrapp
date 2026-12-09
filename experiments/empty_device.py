@@ -655,7 +655,7 @@ def build_shell(folder, entitlements):
         "UIApplicationInitializationContextFactoryClass": "HomeScreenContext", "SimulacrumDisplayShapes": display_shapes()}, fmt=plistlib.FMT_XML))
     subprocess.run(["/usr/bin/xcrun", "--sdk", "iphonesimulator", "clang", "-target", "arm64-apple-ios17.0-simulator", "-fobjc-arc", "-Wall", "-Werror",
                     "-framework", "UIKit", "-framework", "Foundation", "-framework", "CoreGraphics", "-framework", "QuartzCore", "-framework", "IOSurface",
-                    f"-Wl,-sectcreate,__TEXT,__entitlements,{folder / 'entitlements.plist'}", f"-Wl,-sectcreate,__TEXT,__info_plist,{folder / 'Info.plist'}",
+                    "-framework", "CoreImage", f"-Wl,-sectcreate,__TEXT,__entitlements,{folder / 'entitlements.plist'}", f"-Wl,-sectcreate,__TEXT,__info_plist,{folder / 'Info.plist'}",
                     str(ROOT / "experiments/audit/homescreen.m"), "-o", str(folder / "SpringBoard")], check=True)
     return folder / "SpringBoard"
 

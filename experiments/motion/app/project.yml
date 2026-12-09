@@ -1,0 +1,53 @@
+# Moves, the lab's fixture for motion (TODO T50): an app written as any is that shows what CoreMotion tells it, the
+# accelerometer, the gyroscope, the magnetometer, the device's motion and attitude, the pedometer, the altimeter and
+# the activity, and counts the shakes that UIKit hands it. xcodegen makes the project from this;
+# experiments/xctest_device.py builds it, and experiments/motion_device.py runs it while it changes the motion.
+name: Moves
+options:
+  bundleIdPrefix: dev.scratch.simulacrum
+  deploymentTarget:
+    iOS: "17.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    CODE_SIGN_IDENTITY: "-"
+    DEVELOPMENT_TEAM: ""
+    TARGETED_DEVICE_FAMILY: "1"
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  Moves:
+    type: application
+    platform: iOS
+    sources: [App]
+    info:
+      path: App/Info.plist
+      properties:
+        UILaunchScreen: {}
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        NSMotionUsageDescription: Moves shows the steps, the floors and the activity that the phone counts.
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.scratch.simulacrum.moves
+        GENERATE_INFOPLIST_FILE: NO
+  MovesUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [UITests]
+    dependencies:
+      - target: Moves
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.scratch.simulacrum.moves.uitests
+        GENERATE_INFOPLIST_FILE: YES
+schemes:
+  Moves:
+    build:
+      targets:
+        Moves: all
+        MovesUITests: [test]
+    test:
+      targets:
+        - name: MovesUITests
+          parallelizable: false

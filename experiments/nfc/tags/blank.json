@@ -1,0 +1,8 @@
+{
+ "name": "blank",
+ "about": "A new tag: NDEF formatted, nothing on it yet, and writable.",
+ "type": "mifare-ultralight",
+ "identifier": "04C0FFEE123480",
+ "records": [],
+ "capacity": 137
+}

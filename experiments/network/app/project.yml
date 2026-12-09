@@ -1,0 +1,54 @@
+# Fetch, the lab's fixture for an app's network (TODO T48): an app written as any is that asks a server for JSON with
+# async/await, posts JSON with a completion handler, and asks a server over https whose certificate it pins itself.
+# xcodegen makes the project from this; experiments/xctest_device.py builds it, and experiments/network_device.py
+# runs it against servers on the Mac.
+name: Fetch
+options:
+  bundleIdPrefix: dev.scratch.simulacrum
+  deploymentTarget:
+    iOS: "17.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    CODE_SIGN_IDENTITY: "-"
+    DEVELOPMENT_TEAM: ""
+    TARGETED_DEVICE_FAMILY: "1"
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  Fetch:
+    type: application
+    platform: iOS
+    sources: [App]
+    info:
+      path: App/Info.plist
+      properties:
+        UILaunchScreen: {}
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.scratch.simulacrum.fetch
+        GENERATE_INFOPLIST_FILE: NO
+  FetchUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [UITests]
+    dependencies:
+      - target: Fetch
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.scratch.simulacrum.fetch.uitests
+        GENERATE_INFOPLIST_FILE: YES
+schemes:
+  Fetch:
+    build:
+      targets:
+        Fetch: all
+        FetchUITests: [test]
+    test:
+      targets:
+        - name: FetchUITests
+          parallelizable: false
