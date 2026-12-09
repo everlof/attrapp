@@ -34,6 +34,7 @@ This file writes and removes the device's files and keeps a record of what it wr
 folder for the device. It boots nothing. When `simctl create` does this, and for which devices, is in
 simctl.py; `attrapp light DEVICE LEVEL` does it for one device.
 """
+import base64
 import json
 from pathlib import Path
 import plistlib
@@ -154,7 +155,7 @@ def apply(udid, level):
     # that `attrapp light … off` could undo (review of 6 December, partial-apply.json).
     written, before = [], switches(udid).read_bytes() if switches(udid).exists() else None
     try:
-        return _apply(udid, level, asked, keyboard, notifications, lazy, idle_exit, answer, written, watch)
+        return _apply(udid, level, asked, keyboard, notifications, lazy, idle_exit, answer, written, watch, before)
     except BaseException:
         for path in reversed(written):
             path.unlink(missing_ok=True)
@@ -164,7 +165,7 @@ def apply(udid, level):
         raise
 
 
-def _apply(udid, level, asked, keyboard, notifications, lazy, idle_exit, answer, written, watch=True):
+def _apply(udid, level, asked, keyboard, notifications, lazy, idle_exit, answer, written, watch=True, before=None):
     """The writing of `apply`; every file it writes goes into `written` before it is written."""
     switches(udid).parent.mkdir(parents=True, exist_ok=True)
     if level == "slim":
@@ -217,6 +218,8 @@ def _apply(udid, level, asked, keyboard, notifications, lazy, idle_exit, answer,
     written.append(switches(udid))
     switches(udid).write_bytes(plistlib.dumps(off))
     record = dict(level=level, asked=asked, since=time.time(), jobsOff=sum(off.values()), said=said)
+    # Keep the original bytes across successful applies too, including a change from one light level to another.
+    record["previousSwitches"] = base64.b64encode(before).decode("ascii") if before is not None else None
     if level == "empty":
         record["keyboard"] = keyboard
         record["notifications"] = notifications
@@ -246,7 +249,13 @@ def remove(udid):
     device = simulator(udid)
     if device and device.get("state") != 1:
         raise ValueError(f"{device.get('name')} is not shut down; shut it down before its list of jobs is taken away")
-    switches(udid).unlink(missing_ok=True)
+    previous = record.get("previousSwitches")
+    if previous is not None:
+        original = base64.b64decode(previous, validate=True)
+        switches(udid).parent.mkdir(parents=True, exist_ok=True)
+        switches(udid).write_bytes(original)
+    else:
+        switches(udid).unlink(missing_ok=True)
     if record.get("level") == "empty":
         lab = shared_device.lab()
         home_job(udid, lab).unlink(missing_ok=True)

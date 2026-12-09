@@ -338,16 +338,21 @@ def start(host, executable, arguments, home, given, stdout, stderr, limit=120):
         owner = subprocess.Popen([XCRUN, "simctl", "spawn", host["udid"], str(executable), *arguments], stdin=subprocess.DEVNULL, stdout=out,
                                  stderr=errors, start_new_session=True, env=environment(home, given))
     until, pid = time.monotonic() + limit, None
-    while time.monotonic() < until:
-        pid = pid or running(executable)
-        if pid and pid in ask({"ask": "apps"}, host).get("apps", []):
-            return pid, owner.pid
-        if owner.poll() is not None and not running(executable):
-            tail = " ".join(Path(stderr).read_text(errors="replace").strip().splitlines()[-3:])
-            raise RuntimeError(f"it ended as it started (exit {owner.returncode}): {tail[-400:] or 'it said nothing'}")
-        time.sleep(0.2)
-    end(pid, owner.pid)
-    raise RuntimeError(f"no scene of it came onto the screen in {limit} s")
+    try:
+        while time.monotonic() < until:
+            pid = pid or running(executable)
+            if pid and pid in ask({"ask": "apps"}, host).get("apps", []):
+                return pid, owner.pid
+            if owner.poll() is not None and not running(executable):
+                tail = " ".join(Path(stderr).read_text(errors="replace").strip().splitlines()[-3:])
+                raise RuntimeError(f"it ended as it started (exit {owner.returncode}): {tail[-400:] or 'it said nothing'}")
+            time.sleep(0.2)
+        raise RuntimeError(f"no scene of it came onto the screen in {limit} s")
+    except BaseException:
+        # A failed socket request or cancellation must not leave an app whose PID was never given to its caller.
+        # Look up the executable again so a stale PID cannot end a different process.
+        end(running(executable), owner.pid)
+        raise
 
 
 def end(pid, owner=None, limit=5):

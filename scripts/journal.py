@@ -75,29 +75,29 @@ def now():
     return datetime.datetime.now().astimezone().isoformat(timespec="milliseconds")
 
 
-def turn_over(folder):
+def turn_over(folder, name=NAME):
     """Put a full file aside as NAME.1 and move the ones before it up; what was the last of them goes."""
     try:
         with open(folder / ".turning", "a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            if (folder / NAME).stat().st_size < LIMIT:
+            if (folder / name).stat().st_size < LIMIT:
                 return                               # another call was here first
             for number in range(KEPT, 0, -1):
-                source = folder / (NAME if number == 1 else f"{NAME}.{number - 1}")
+                source = folder / (name if number == 1 else f"{name}.{number - 1}")
                 if source.exists():
-                    source.replace(folder / f"{NAME}.{number}")
+                    source.replace(folder / f"{name}.{number}")
     except OSError:
         pass                                         # another call is at it, or this shell may not
 
 
-def write(record):
-    """Append one line. False when no place took it."""
+def write(record, name=NAME):
+    """Append one line, to the journal unless another file of its folder is named. False when no place took it."""
     global PLACE
     line = (json.dumps(record) + "\n").encode()
     for folder in [PLACE] if PLACE else PLACES:
         try:
             folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-            descriptor = os.open(folder / NAME, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            descriptor = os.open(folder / name, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
             try:
                 os.write(descriptor, line)
                 full = os.fstat(descriptor).st_size >= LIMIT
@@ -107,23 +107,24 @@ def write(record):
             continue
         PLACE = folder
         if full:
-            turn_over(folder)
+            turn_over(folder, name)
         return True
     return False
 
 
-def callers(most=8):
+def callers(most=8, start=None, every=False):
     """The processes a call came through, nearest first: the shell, the agent, the program around it.
 
     Each with its name; the nearest that is not a shell with its program too, which tells one `node` or
-    `python3` from another.
+    `python3` from another, and with `every` each of them. From this process's parent unless `start`
+    names another process to begin with.
     """
     import ctypes
     import struct
     libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
     libproc.proc_pidinfo.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int)
     libproc.proc_pidpath.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32)
-    found, pid, named = [], os.getppid(), False
+    found, pid, named = [], start or os.getppid(), False
     while pid > 1 and len(found) < most:
         info = ctypes.create_string_buffer(136)                                # struct proc_bsdinfo
         if libproc.proc_pidinfo(pid, 3, 0, info, 136) != 136:                  # PROC_PIDTBSDINFO
@@ -131,7 +132,7 @@ def callers(most=8):
         # pbi_name, or pbi_comm where no name is registered; pbi_ppid is the fifth of the leading numbers.
         name = (info.raw[64:96].split(b"\0")[0] or info.raw[48:64].split(b"\0")[0]).decode(errors="replace")
         found.append(dict(pid=pid, name=name))
-        if not named and name.lstrip("-") not in SHELLS:
+        if every or not named and name.lstrip("-") not in SHELLS:
             named = True
             program = ctypes.create_string_buffer(4096)
             if libproc.proc_pidpath(pid, program, 4096) > 0:

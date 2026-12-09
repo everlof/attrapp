@@ -3,8 +3,11 @@
 settings.json is tracked and names every setting with the lab's default. settings.local.json, which
 git ignores, holds this Mac's choices on top of it: signing credentials, or simctl.override.
 """
+import fcntl
 import json
+import os
 from pathlib import Path
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 SHARED, LOCAL = ROOT / "settings.json", ROOT / "settings.local.json"
@@ -74,16 +77,24 @@ def store(name, text):
             raise ValueError(f"{name} must be {KINDS[type(default)]}") from error
     else:
         new = None if text == "null" and default is None else text
-    local = read(LOCAL)
-    target = local
-    *groups, last = name.split(".")
-    for part in groups:
-        target = target.setdefault(part, {})
-    target[last] = new
-    merged(read(SHARED), local)
-    temporary = LOCAL.with_suffix(".tmp")
-    temporary.write_text(json.dumps(local, indent=2) + "\n")
-    temporary.replace(LOCAL)
+    # Lock a stable sibling, not the file replaced below: every writer must read the preceding writer's choice.
+    with LOCAL.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        local = read(LOCAL)
+        target = local
+        *groups, last = name.split(".")
+        for part in groups:
+            target = target.setdefault(part, {})
+        target[last] = new
+        merged(read(SHARED), local)
+        descriptor, location = tempfile.mkstemp(prefix=LOCAL.name + ".", suffix=".tmp", dir=LOCAL.parent)
+        temporary = Path(location)
+        try:
+            with os.fdopen(descriptor, "w") as file:
+                file.write(json.dumps(local, indent=2) + "\n")
+            temporary.replace(LOCAL)
+        finally:
+            temporary.unlink(missing_ok=True)
     return new
 
 

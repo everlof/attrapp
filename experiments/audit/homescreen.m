@@ -42,6 +42,7 @@
 #import <dlfcn.h>
 #import <objc/runtime.h>
 #import <mach/mach.h>
+#import <notify.h>
 #import <sys/resource.h>
 #import <sys/socket.h>
 #import <sys/sysctl.h>
@@ -127,6 +128,7 @@
 - (void)setExclusionArea:(id)shape;
 - (void)setArtworkSubtype:(NSUInteger)subtype;
 - (void)setUserInterfaceStyle:(NSUInteger)style;
+- (NSInteger)currentStyle;
 - (instancetype)initWithRect:(CGRect)rect;
 - (CGRect)rect;
 - (void)setAvoidanceFrame:(CGRect)frame;
@@ -340,10 +342,42 @@ static void AskScreenFacts(NSObject *configuration) {
                            @"megabytesForAsking": @(round((Megabytes() - before) * 10) / 10)});
 }
 
+// The device's appearance, light or dark (TODO T58). In a whole Simulator SpringBoard takes it from UIKit's own
+// arbiter (-[SBDefaultUserInterfaceStyleProvider init] asks +[UIUserInterfaceStyleArbiter sharedInstance]). The arbiter
+// reads the setting that `simctl ui DEVICE appearance` changes through CoreSimulatorBridge, and the Settings app too:
+// UIKitServices' UISUserInterfaceStyleMode, the key UserInterfaceStyleMode of com.apple.uikitservices.userInterfaceStyleMode,
+// 1 light, 2 dark, 100 and 102 automatic. It decides the automatic modes by the time of day, and it tells every process
+// of the device what it decided: the state of the notification com.apple.UIKit.SystemUIServiceUserInterfaceStyleNotification,
+// which UISCurrentUserInterfaceStyleValue reads. It can be made only once UIKit's application object exists
+// (followDeviceStyle); before that the setting itself is read, and an automatic mode is taken for light until the
+// arbiter has decided. A mode made without a delegate observes nothing and only reads.
+static NSObject *styleArbiter;
+
+@protocol StyleMode <NSObject>                       // UISUserInterfaceStyleMode, whose init the SDK's other classes of that name would take
+- (instancetype)initWithDelegate:(id)delegate;
+- (NSInteger)modeValue;
+@end
+
+static NSUInteger DeviceStyle(void) {
+    NSInteger decided = [styleArbiter respondsToSelector:@selector(currentStyle)] ? [styleArbiter currentStyle] : 0;
+    if (decided == UIUserInterfaceStyleLight || decided == UIUserInterfaceStyleDark) return decided;
+    id<StyleMode> mode = [(id<StyleMode>)[NSClassFromString(@"UISUserInterfaceStyleMode") alloc] initWithDelegate:nil];
+    return [mode respondsToSelector:@selector(modeValue)] && [mode modeValue] == 2 ? UIUserInterfaceStyleDark : UIUserInterfaceStyleLight;
+}
+
 // What a process starts on: the display with those facts, and the device. SpringBoard makes one such
 // context (sb_embeddedDisplayDefaultContext) and uses it twice, and so does this. It is made when it is
 // first asked for, which is while FrontBoard starts and UIKit makes its main screen: later UIKit has already
-// taken the screen for a plain rectangle.
+// taken the screen for a plain rectangle. The context copies the two parts, and UIKitServices' service copies
+// the context, so the apps started after a change of the appearance are told it by a context made anew from
+// the parts (applyDeviceStyle:).
+static NSObject *launchDisplay, *launchDevice;
+
+static NSObject *MakeLaunchContext(void) {
+    return [[NSClassFromString(@"UISApplicationInitializationContext") alloc] initWithMainDisplayContext:launchDisplay launchDisplayContext:launchDisplay
+                                                                                          deviceContext:launchDevice persistedSceneIdentifiers:nil supportAppSceneRequests:NO];
+}
+
 static NSObject *LaunchContext(void) {
     static NSObject *context;
     static dispatch_once_t once;
@@ -355,12 +389,13 @@ static NSObject *LaunchContext(void) {
         if (edgeInfo) [display setDisplayEdgeInfo:edgeInfo];
         if (displayShape) [display setExclusionArea:displayShape];
         if (artworkSubtype) [display setArtworkSubtype:artworkSubtype];
-        [display setUserInterfaceStyle:UIUserInterfaceStyleLight];       // SpringBoard gives the device's setting; this has no dark mode yet
+        [display setUserInterfaceStyle:DeviceStyle()];
         NSObject *device = [NSClassFromString(@"UISMutableDeviceContext") defaultContext];
         void **radiusKey = dlsym(RTLD_DEFAULT, "UISDeviceContextDeviceCornerRadiusKey");       // an NSString constant of UIKitServices
         if (radiusKey && cornerRadius > 0) [device setDeviceInfoValue:@(cornerRadius) forKey:(__bridge NSString *)*radiusKey];
-        context = [[NSClassFromString(@"UISApplicationInitializationContext") alloc] initWithMainDisplayContext:display launchDisplayContext:display deviceContext:device
-                                                                                     persistedSceneIdentifiers:nil supportAppSceneRequests:NO];
+        launchDisplay = display;
+        launchDevice = device;
+        context = MakeLaunchContext();
         Say(@"launch context", @{@"display": Short(configuration), @"context": Short(context)});
     });
     return context;
@@ -2232,6 +2267,7 @@ static void ServeAlerts(void) {
     _window.rootViewController = [Home new];
     _window.hidden = NO;
     ShowWindowOnDisplay(_window, _display);
+    [self followDeviceStyle];
     NSUInteger (*currentType)(void) = dlsym(RTLD_DEFAULT, "SBHScreenTypeForCurrentDevice");
     Say(@"root window", @{@"class": NSStringFromClass(_display.class), @"homeWindow": NSStringFromClass(_window.class), @"megabytes": @(Megabytes()),
                           @"screenTypeNow": currentType ? @(currentType()) : @-1});
@@ -2271,6 +2307,57 @@ static void ServeAlerts(void) {
         if (loaded[@"error"]) Say(@"library not loaded", loaded);
     }
     return YES;
+}
+
+// The device's appearance, followed as SpringBoard follows it: UIKit's arbiter (DeviceStyle) posts
+// UIUserInterfaceStyleArbiterStyleChangedNotification in this process when it has decided anew, and SpringBoard's
+// SBDefaultUserInterfaceStyleProvider observes the same. Without the arbiter the setting as it was read at the start
+// stays.
+- (void)followDeviceStyle {
+    @try {
+        styleArbiter = [NSClassFromString(@"UIUserInterfaceStyleArbiter") sharedInstance];
+    } @catch (NSException *exception) {
+        Say(@"appearance", [NSString stringWithFormat:@"UIKit's arbiter was not made: %@: %@", exception.name, exception.reason]);
+    }
+    void **changed = dlsym(RTLD_DEFAULT, "UIUserInterfaceStyleArbiterStyleChangedNotification");      // an NSString constant of UIKit
+    if (styleArbiter && changed)
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(deviceStyleChanged:) name:(__bridge NSString *)*changed object:styleArbiter];
+    [self applyDeviceStyle:@"start"];
+}
+
+- (void)deviceStyleChanged:(NSNotification *)notification {
+    [self applyDeviceStyle:@"changed"];
+}
+
+// The device's appearance told where SpringBoard tells it: to the home screen's own windows, which SpringBoard's trait
+// arbitration gives it; to every app's scene (SBUserInterfaceStyleSceneUpdater), but an app's that the Mac gave an
+// appearance of its own (the request "appearance", which the shared route makes for every app of a device it serves);
+// and to the apps started from now on, in what they are told they start on. What the arbiter told the other processes
+// of the device is said with it.
+- (void)applyDeviceStyle:(NSString *)why {
+    NSUInteger style = DeviceStyle();
+    UIWindowScene *windows = _display.windowScene;
+    if ([windows respondsToSelector:@selector(traitOverrides)]) windows.traitOverrides.userInterfaceStyle = style;
+    else for (UIWindow *window in @[_display, _window]) window.overrideUserInterfaceStyle = style;
+    NSMutableArray *told = [NSMutableArray array];
+    for (NSNumber *key in _scenes.allKeys) {
+        NSObject *scene = _scenes[key];
+        if (_expected[ProgramOf(key.intValue) ?: @""] || ![scene respondsToSelector:@selector(updateSettingsWithBlock:)]) continue;
+        [scene updateSettingsWithBlock:^(NSObject *settings) { [settings setUserInterfaceStyle:style]; }];
+        [told addObject:key];
+    }
+    if (launchDisplay) {
+        [launchDisplay setUserInterfaceStyle:style];
+        [[NSClassFromString(@"UISApplicationSupportService") sharedInstance] setDefaultContext:MakeLaunchContext()];
+    }
+    int token;
+    uint64_t published = 0;
+    if (notify_register_check("com.apple.UIKit.SystemUIServiceUserInterfaceStyleNotification", &token) == NOTIFY_STATUS_OK) {
+        notify_get_state(token, &published);
+        notify_cancel(token);
+    }
+    Say(@"appearance", @{@"why": why, @"style": style == UIUserInterfaceStyleDark ? @"dark" : @"light", @"arbiter": styleArbiter ? Short(styleArbiter) : @"none",
+                         @"published": @(published), @"scenesTold": told});
 }
 
 // Opening an application. `simctl launch`, xcodebuild and Xcode's test daemon do not start an app themselves:
@@ -2628,8 +2715,9 @@ static void SayProcessRuns(int pid, BOOL runs) {
 // {"ask": "stream", "pid": N, "rate": R}: draw that app's whole picture R times a second into one surface and
 // say the surface's number, for a process on the Mac to open; with a rate of 0, stop and say how it went.
 // {"ask": "appearance", "pid": N, "style": "light" or "dark"}: tell that app's scene the appearance, as
-// SpringBoard tells every scene the device's; here each app has its own. With "program": PATH in the place
-// of the pid it is for the app that will be started from that path, which then starts in it.
+// SpringBoard tells every scene the device's; here each app can have its own, and keeps it when its scene is
+// described anew or the device's appearance changes. With "program": PATH in the place of the pid it is for
+// the app that will be started from that path, which then starts in it.
 // {"ask": "url", "pid": N, "url": TEXT}: hand that app a URL to open, with the action UIKit has for it
 // (UIOpenURLAction), sent to its scene as SpringBoard sends one.
 // {"ask": "screen", "path": FILE}: the screen as it is shown, a banner included, as a PNG.
@@ -2656,6 +2744,8 @@ static void SayProcessRuns(int pid, BOOL runs) {
         else {
             NSUInteger wanted = [style isEqual:@"dark"] ? UIUserInterfaceStyleDark : UIUserInterfaceStyleLight;
             [_scenes[key] updateSettingsWithBlock:^(NSObject *settings) { [settings setUserInterfaceStyle:wanted]; }];
+            NSString *running = ProgramOf(key.intValue);
+            if (running) _expected[running] = style;
             answer = @{@"pid": key, @"style": style};
         }
         Say(@"asked", @{@"request": request, @"answer": answer});
@@ -3016,9 +3106,10 @@ static void SayProcessRuns(int pid, BOOL runs) {
     // The screen's edges, by SpringBoardHome's own method for putting them into a scene's settings: the safe
     // area upright, the periphery, and how far the home affordance reaches into the scene.
     if ([edgeInfo respondsToSelector:@selector(sb_applyDisplayEdgeInfoToSceneSettings:)]) [edgeInfo sb_applyDisplayEdgeInfoToSceneSettings:settings];
-    // Four more things SpringBoard was found to tell an app's scene in a whole Simulator. The appearance is
-    // light unless the Mac said otherwise for this program before it started.
-    [settings setUserInterfaceStyle:[_expected[ProgramOf(key.intValue) ?: @""] isEqual:@"dark"] ? UIUserInterfaceStyleDark : UIUserInterfaceStyleLight];
+    // Four more things SpringBoard was found to tell an app's scene in a whole Simulator. The appearance is the
+    // device's (DeviceStyle), unless the Mac gave this program one of its own.
+    NSString *own = _expected[ProgramOf(key.intValue) ?: @""];
+    [settings setUserInterfaceStyle:own ? ([own isEqual:@"dark"] ? UIUserInterfaceStyleDark : UIUserInterfaceStyleLight) : DeviceStyle()];
     [settings setCanShowAlerts:YES];
     [settings setStatusBarParts:0xFFFF];     // every part of the bar may be shown
     Class corners = NSClassFromString(@"BSCornerRadiusConfiguration");

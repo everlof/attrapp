@@ -29,7 +29,8 @@ magnetometer, the attitude, steps, floors, height and the activity, and a shake 
                                             the device booted; the rest does not. Boots nothing
     motion_device.py probe LABEL LIBRARY    build LIBRARY's probe tool run against the Simulator runtime with the
                                             library in it, as an ordinary process with no device, while the motion is
-                                            changed a step at a time; each step checked, into evidence/LABEL. Boots
+                                            changed a step at a time, then again with the process's clock moved back
+                                            by attrapp's clock library; each step checked, into evidence/LABEL. Boots
                                             nothing
     motion_device.py run LABEL LIBRARY FIXTURE
                                             boot the lab's almost-empty device "SIMULACRUM MOTION", install FIXTURE's
@@ -326,6 +327,25 @@ def apply(motion, step, at, home=None):
     return motion
 
 
+def shifted(motion, seconds):
+    """The motion with each of its times moved on by SECONDS, as a flight's replay is given the motion the flight began
+    with (flight_device.py): a walk that had gone on a minute when the flight began has gone on a minute when its replay
+    begins, with the same steps and floors behind it."""
+    if motion is None:
+        return None
+    motion = json.loads(json.dumps(motion))
+    if isinstance(motion.get("began"), (int, float)):
+        motion["began"] += seconds
+    for key, name in (("heading", "at"), ("gait", "since"), ("height", "at"), ("shake", "at"), ("play", "at")):
+        if isinstance(motion.get(key), dict) and isinstance(motion[key].get(name), (int, float)):
+            motion[key][name] += seconds
+    for key, name in (("history", "since"), ("events", "at")):
+        for each in motion.get(key) or []:
+            if isinstance(each, dict) and isinstance(each.get(name), (int, float)):
+                each[name] += seconds
+    return motion
+
+
 def describe(motion, at):
     """What the device holds, in words an agent reads."""
     if motion is None:
@@ -559,6 +579,38 @@ def probe(label, build_label):
         came = ask("played", 3.5)
         check("play: the recording's last attitude, as CoreMotion reads it", close(came["deviceMotion"]["newest"]["attitude"][:2], [50, 0], 0.01)
               and close(came["deviceMotion"]["newest"]["user"], [0, 0, 0.1], 0.001), came["deviceMotion"]["newest"])
+
+        # The app's clock eight hours back, moved by attrapp's clock library as a flight's replay moves it to the
+        # flight's (TODO T55), in a process of its own: the motion file's times are the Mac's, the app's dates its own.
+        tool.stdin.close()
+        tool.wait(timeout=30)
+        import clock_device
+        behind, clock_library = 8 * 3600, clock_device.newest()
+        result["clockLibrary"] = str(clock_library.relative_to(ROOT))
+        (out / "data/Library/attrapp").mkdir(parents=True, exist_ok=True)
+        (out / "data/Library/attrapp/clock.json").write_text(json.dumps(dict(device=dict(offset=-behind, anchor=time.time(), rate=1.0))) + "\n")
+        keep(home, None)
+        set_motion("flat")
+        tool = subprocess.Popen([str(built / "probe")], env=dict(base, ATTRAPP_MOTION_PERMISSION="granted", DYLD_INSERT_LIBRARIES=f"{clock_library}:{built / LIBRARY}"),
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors, text=True)
+        assert "ready" in json.loads(tool.stdout.readline())
+        set_motion("walk")
+        came = ask("walk, the app's clock back", 4.0)
+        steps = came["pedometer"].get("newest", {})
+        check("the app's clock is eight hours back", came.get("now") is not None and abs(came["now"] - time.time() + behind) < 60, came.get("now"))
+        check("with the app's clock back, the walk's steps are counted, 110 a minute", 5 <= steps.get("steps", 0) <= 10
+              and abs(steps.get("cadence", 0) - 110 / 60) < 0.01 and came["pedometerQuery"].get("steps", 0) >= 5, dict(pedometer=steps, query=came["pedometerQuery"]))
+        check("and the pedometer's dates and the walk's start are on the app's clock", steps.get("endedAgo", 99) < 2
+              and 0 <= (came["activity"].get("since") if came["activity"].get("since") is not None else -1) < 10, dict(pedometer=steps, activity=came["activity"]))
+        set_motion("still", "turn", "90")
+        first = ask("turn 90, the app's clock back", 2.0)["pulled"]["deviceMotion"]
+        came = ask("turn 90 a second later, the app's clock back", 1.0)
+        second = came["pulled"]["deviceMotion"]
+        rate = ((second["attitude"][2] - first["attitude"][2]) % 360) / max(came["uptime"] - result["rounds"][-2]["came"]["uptime"], 0.001)
+        check("with the app's clock back, a turn turns the attitude 90 degrees a second", 75 < rate < 105, dict(first=first["attitude"], second=second["attitude"], rate=rate))
+        set_motion("turn", "0", "shake")
+        came = ask("shake, the app's clock back", 1.5)
+        check("with the app's clock back, a shake throws the accelerometer past 2 g", came["peak"] > 2.0, came["peak"])
 
     except (AssertionError, subprocess.SubprocessError, OSError, RuntimeError, TypeError, ValueError, KeyError, IndexError) as error:
         result["stopped"] = f"{type(error).__name__}: {error}"

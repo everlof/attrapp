@@ -135,6 +135,7 @@ be reached from elsewhere.
 | `bt-tests-3` | Pulse's own 4 unit tests and its UI test pass through `xcodebuild test`. The UI test waits for a rate, checks where the sensor sits, writes to the control point and waits for the answer. The device was at 0.74 GB at its heaviest. |
 | a watch bridge | A bridge to a watch's firmware passes the conformance check. |
 | `watch-flow-2` | A shipping app paired with that watch, nothing of the app changed. The device was at 1.32 GB at its heaviest. |
+| `flight-bluetooth-1` | A flight of an app following the strap, recorded through a proxy between the app and its host, and played into new installations with the strap's host gone, and with another strap's host on its port: both replays were told the flight's rates in turn, within 0.015 s of its moments, by a host that answers from the recording ([flight_bluetooth.py](../experiments/flight_bluetooth.py)). |
 
 The runs are folders under `evidence/` on the Mac that made them.
 

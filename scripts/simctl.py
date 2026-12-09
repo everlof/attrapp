@@ -13,6 +13,7 @@ Override on or off, every call that arrives here is written down with what becam
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -269,6 +270,11 @@ def target(name):
         # Served again after the Simulator ran it: what xcodebuild installed meanwhile is in this world too.
         take_real_installs(udid)
         write_json(DEVICES / udid / "device.json", state)
+    if not shared(state) and not state.get("isolatedDefaults"):
+        with locked(udid):
+            state = read_json(DEVICES / udid / "device.json") or state
+            isolate_device_defaults(udid, state)
+            write_json(DEVICES / udid / "device.json", state)
     served(udid, state)
     return udid, state
 
@@ -369,21 +375,35 @@ def finish_promotion(udid, name=None, boot=False):
             return
         booted = subprocess.run([XCRUN, "simctl", "bootstatus", udid, "-b"], capture_output=True, text=True, timeout=900)
         if booted.returncode:
-            (DEVICES / udid / PROMOTION).unlink(missing_ok=True)
             raise Failure((booted.stderr or booted.stdout or "").strip() or f"Unable to boot {name or udid}", booted.returncode)
-        for app in plan.get("apps", []):
+        while plan.get("apps"):
+            app = plan["apps"][0]
             # From a clone beside: the device's installer replaces a container it did not make, and the copy is in one.
             staged = DEVICES / udid / "staging" / Path(app).name
             shutil.rmtree(staged.parent, ignore_errors=True)
             staged.parent.mkdir(parents=True)
-            subprocess.run(["/bin/cp", "-Rc", app, str(staged)], capture_output=True)
-            subprocess.run([XCRUN, "simctl", "install", udid, str(staged)], capture_output=True, timeout=600)
-            shutil.rmtree(staged.parent, ignore_errors=True)
+            try:
+                promotion_step(["/bin/cp", "-Rc", app, str(staged)], 600)
+                promotion_step([XCRUN, "simctl", "install", udid, str(staged)], 600)
+            finally:
+                shutil.rmtree(staged.parent, ignore_errors=True)
+            plan["apps"].pop(0)
+            write_json(DEVICES / udid / PROMOTION, plan)
         if plan.get("front"):
-            subprocess.run([XCRUN, "simctl", "launch", udid, plan["front"]], capture_output=True, timeout=300)
+            promotion_step([XCRUN, "simctl", "launch", udid, plan["front"]], 300)
         (DEVICES / udid / PROMOTION).unlink(missing_ok=True)
     if not boot:
         journal.note(device=udid, finishedPromotionSeconds=round(time.monotonic() - began, 1))
+
+
+def promotion_step(arguments, timeout):
+    """Leave the promotion pending until each copy, install and launch has succeeded."""
+    result = subprocess.run(arguments, capture_output=True, text=True, timeout=timeout)
+    if result.returncode:
+        message = result.stderr or result.stdout or "Unable to finish device promotion"
+        if isinstance(message, bytes):
+            message = message.decode(errors="replace")
+        raise Failure(message.strip(), result.returncode)
 
 
 def app_folder(udid, bundle):
@@ -393,17 +413,38 @@ def app_folder(udid, bundle):
 
 
 def label(udid, bundle):
-    return "sim-" + udid[:8] + "-" + re.sub(r"[^A-Za-z0-9]", "-", bundle)
+    # Punctuation and case are meaningful in bundle identifiers; the whole device UUID is meaningful too.
+    return "sim-" + udid.lower() + "-" + hashlib.sha256(bundle.encode()).hexdigest()
 
 
 def identifier(udid, bundle):
     """The bundle identifier, and so the defaults domain, that convert gives an app's copy on this device."""
+    entry = read_json(app_folder(udid, bundle) / "install.json")
+    if entry and entry.get("route") != "shared":
+        # Installed copies keep their signed identifier until reinstalled. Reinstallation migrates their defaults.
+        return entry.get("previewIdentifier") or legacy_identifier(udid, bundle)
     return "dev.scratch.simulacrum.imported." + label(udid, bundle).lower()
+
+
+def legacy_identifier(udid, bundle):
+    return "dev.scratch.simulacrum.imported.sim-" + udid[:8].lower() + "-" + re.sub(r"[^A-Za-z0-9]", "-", bundle).lower()
 
 
 def shared_domain(udid):
     """Where a preview device keeps what `defaults write -g` set; its apps cannot share the Mac's global domain."""
-    return "dev.scratch.simulacrum.device." + udid[:8].lower()
+    return "dev.scratch.simulacrum.device." + udid.lower()
+
+
+def isolate_device_defaults(udid, state):
+    """Migrate an existing preview's global choices once, while its device is locked. Leave the old domain intact:
+    another legacy device may still use it. A newly served device must never inherit that ambiguous domain."""
+    if state.get("isolatedDefaults"):
+        return
+    old = exported("dev.scratch.simulacrum.device." + udid[:8].lower())
+    if old:
+        current = exported(shared_domain(udid))
+        subprocess.run([DEFAULTS, "import", shared_domain(udid), "-"], input=plistlib.dumps({**old, **current}), check=True)
+    state["isolatedDefaults"] = True
 
 
 def exported(domain):
@@ -667,7 +708,8 @@ def boot(arguments):
         with locked(udid):
             earlier = read_json(DEVICES / udid / "device.json") or {}
             state = dict(udid=udid, name=record["name"], profile=profile(record), booted=True, since=time.time(),
-                         appearance=earlier.get("appearance", "light"), route=kind)
+                         appearance=earlier.get("appearance", "light"), route=kind,
+                         isolatedDefaults=earlier.get("isolatedDefaults", not earlier or shared(earlier)))
             if kind == "shared":
                 (DEVICES / udid / PROMOTION).unlink(missing_ok=True)      # served afresh, its apps with it
                 # The shared device itself comes up with the first command that needs it (shared_host). A shell that
@@ -678,6 +720,7 @@ def boot(arguments):
                 with shared_device.locked(profile(record)):
                     write_json(DEVICES / udid / "device.json", state)
             else:
+                isolate_device_defaults(udid, state)
                 write_json(DEVICES / udid / "device.json", state)
     except PermissionError as error:
         # A sandboxed shell cannot keep a device's state here, but can still reach the Simulator.
@@ -906,11 +949,8 @@ def install(arguments):
         folder = app_folder(udid, bundle)
         with locked(udid):
             earlier = installed(udid, bundle)
-            if earlier:
-                stop(udid, earlier)
-            # A reinstall replaces the copy and keeps the app's data, as on a device.
-            for path in folder.glob("copy-*"):
-                shutil.rmtree(path) if path.is_dir() else path.unlink()
+            old_identifier = identifier(udid, bundle) if earlier and not shared(state) else None
+            # Prepare the replacement before stopping or removing the installed app. Failed preparations stay as evidence.
             name = "copy-" + time.strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(2)
             entry = dict(bundleIdentifier=bundle, source=str(source), name=source.stem, installed=time.time(), pids=(earlier or {}).get("pids", []))
             if shared(state):
@@ -918,8 +958,6 @@ def install(arguments):
                 # same app, and the shared device tells them apart by process.
                 folder.mkdir(parents=True, exist_ok=True)
                 placed = place_copy(udid, bundle, source)
-                if earlier and earlier.get("container"):
-                    shutil.rmtree(earlier["container"], ignore_errors=True)
                 entry.update(app=str(placed), container=str(placed.parent), executable=app.binary.name, route="shared")
                 served_home(udid, bundle)                 # a real install makes the app's data container
                 changed_here(udid, bundle)
@@ -927,9 +965,22 @@ def install(arguments):
             else:
                 from convert_app import convert
                 report = convert(source, label(udid, bundle), True, folder / name, folder / (name + ".json"))
-                entry.update(app=report["app"], executable=Path(report["binary"]).name)
+                entry.update(app=report["app"], executable=Path(report["binary"]).name,
+                             previewIdentifier="dev.scratch.simulacrum.imported." + label(udid, bundle).lower())
                 omitted = report["omitted"]
+            if earlier:
+                stop(udid, earlier)
+            if old_identifier and old_identifier != entry.get("previewIdentifier"):
+                previous = exported(old_identifier)
+                if previous:
+                    subprocess.run([DEFAULTS, "import", entry["previewIdentifier"], "-"], input=plistlib.dumps(previous), check=True)
             write_json(folder / "install.json", entry)
+            if earlier and earlier.get("container"):
+                shutil.rmtree(earlier["container"], ignore_errors=True)
+            elif earlier and earlier.get("app"):
+                previous_copy = Path(earlier["app"]).parent
+                if previous_copy.parent == folder and previous_copy.name.startswith("copy-"):
+                    shutil.rmtree(previous_copy, ignore_errors=True)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         raise Failure(f"attrapp: cannot install {source.name} on {place(state)}: {error}\n"
                       f"To use the Simulator instead: {XCRUN} simctl boot {udid}   (then install again)") from error
@@ -1584,9 +1635,33 @@ def on_path_since(directory=None):
         return None
 
 
+def refresh(directory=None):
+    """The stand-in written again where it is this copy's and its script is not what this copy writes, as after an
+    update. The Python it names is kept while that Python is there. True when it was written, False when it was as it
+    should be, None where no stand-in of this copy's is there. It is put in place whole, so that no call reads half of it;
+    `on_path_since` counts from then."""
+    location = (Path(directory).expanduser().resolve() if directory else STAND_IN) / "xcrun"
+    try:
+        text = location.read_text(errors="replace")
+    except OSError:
+        return None
+    if MARK not in text or f"\nattrapp={shlex.quote(str(ROOT / 'bin/attrapp'))}\n" not in text:
+        return None
+    named = re.search(r"^python=(.+)$", text, re.MULTILINE)
+    python = (shlex.split(named.group(1)) or [""])[0] if named else ""
+    new = stand_in(python=python if python and os.access(python, os.X_OK) else sys.executable)
+    if new == text:
+        return False
+    temporary = location.with_name(f".xcrun.{os.getpid()}")
+    temporary.write_text(new)
+    temporary.chmod(0o755)
+    temporary.replace(location)
+    return True
+
+
 def manage(action, directory=None):
-    """install puts the xcrun stand-in on PATH; on and off set simctl.override for this Mac. Which way a device
-    is served from then on is the setting simctl.route."""
+    """install puts the xcrun stand-in on PATH, or writes this copy's again as this copy writes it; on and off set
+    simctl.override for this Mac. Which way a device is served from then on is the setting simctl.route."""
     location = (Path(directory).expanduser().resolve() if directory else STAND_IN) / "xcrun"
     ours = location.is_file() and MARK in location.read_text(errors="replace")
     if action in ("install", "on") and not ours:
@@ -1595,6 +1670,8 @@ def manage(action, directory=None):
         location.parent.mkdir(parents=True, exist_ok=True)
         location.write_text(stand_in())
         location.chmod(0o755)
+    elif action in ("install", "on"):
+        refresh(directory)
     elif action == "uninstall" and ours:
         location.unlink()
     if action in ("on", "off"):

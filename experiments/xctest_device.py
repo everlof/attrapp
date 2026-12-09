@@ -245,6 +245,7 @@ def boot_empty(udid, extra, out, boot=True, keyboard=False, environment=None, no
     `all-copies` every daemon that starts by itself or on events (empty_device.lazy_copies). With `idle_exit` the
     home-screen process ends a daemon that allows it once it has been clean that many seconds. With `alerts` it
     takes SpringBoard's service for the system's alerts and answers the permission questions so (homescreen.m)."""
+    out = pathlib.Path(out).absolute()          # the device's launchd takes a job's relative output path from / (not_up)
     program = shared_device.home_screen(tool)
     requests = BOOTED / f"com.apple.CoreSimulator.SimDevice.{udid}" / "attrapp.sock"
     said, errors = out / "home.ndjson", out / "home-stderr.txt"
@@ -293,7 +294,22 @@ def boot_empty(udid, extra, out, boot=True, keyboard=False, environment=None, no
     host, until = dict(socket=str(requests)), time.time() + 300
     while time.time() < until and not (tool.said(said, "root window") and shared_device.answers(host)):
         time.sleep(0.5)
-    assert shared_device.answers(host), "the home-screen process did not come up: " + ", ".join(step for step, _ in tool.said(said))[-300:]
+    assert shared_device.answers(host), "the home-screen process did not come up: " + not_up(udid, said)
+
+
+def not_up(udid, said):
+    """What a home-screen process that did not come up wrote, or, where it wrote nothing, what the device's launchd wrote
+    of its job in this boot: it does not start a job whose output files it cannot open, and takes a relative path from
+    /, which cannot be written ("Read-only file system", flight-har-1 and -2)."""
+    steps = ", ".join(step for step, _ in tool.said(said))
+    if steps:
+        return steps[-300:]
+    try:
+        lines = (BOOTED / f"com.apple.CoreSimulator.SimDevice.{udid}" / "launchd.log").read_text(errors="replace").splitlines()
+    except OSError:
+        lines = []
+    errors = [line.split("<Error>: ", 1)[1] for line in lines if f"/{tool.HOME_IDENTIFIER}" in line and "<Error>: " in line]
+    return "it wrote nothing; the device's launchd: " + ("; ".join(errors) or "nothing of its job")[:300]
 
 
 def unload(udid, labels, out):

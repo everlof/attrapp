@@ -34,6 +34,7 @@ import zipfile
 
 import journal
 import settings
+import update
 
 FORMAT = 1
 # The words a report may hold. simctl's own subcommands:
@@ -63,6 +64,10 @@ PROGRAMS = ("simctl", "xcodebuild", "Xcode", "Simulator", "ibtoold", "simctl thr
 AGENTS = (("claude-code", r"claude"), ("codex", r"codex"), ("cursor", r"cursor"), ("gemini", r"gemini"), ("copilot", r"copilot"), ("aider", r"aider"),
           ("opencode", r"opencode"), ("amp", r"\bamp\b"), ("xcode", r"^(xcodebuild|Xcode)$"))
 OTHER = "other"
+# attrapp's own commands, which a report counts by name (stats.py); the preview's are the lab's.
+ATTRAPP = ("setup", "settings", "light", "simctl", "monitor", "processes", "camera", "health", "update", "stats", "recorder", "studio", "state", "clock", "motion", "nfc",
+           "audio", "network", "flight", "inspect", "prepare", "convert", "run", "command", "status", "stop", "presentation", "rotate", "capture",
+           "input", "keyboard", "notify")
 # A value of a setting that is a word; any other text a setting holds is not repeated.
 SETTINGS = ("off", "slim", "empty", "preview", "shared", "ask", "allow", "deny")
 # What else a report's text may be: a version, an Apple model, a runtime, a commit, its date or the installation's
@@ -70,10 +75,14 @@ SETTINGS = ("off", "slim", "empty", "preview", "shared", "ask", "allow", "deny")
 ERROR = r"[A-Z][A-Za-z]{2,40}(Error|Exception|Exit|Interrupt|Warning)"
 SHAPES = (r"\d+(\.\d+){0,3}", r"[A-Za-z]+\d+,\d+", r"(iOS|watchOS|tvOS|visionOS|xrOS) \d+(\.\d+){0,2}", r"[0-9a-f]{7,40}", r"\d{4}-\d\d-\d\d",
           r"(iPhone|iPad|Apple Watch|Apple TV|Apple Vision)[ A-Za-z0-9()-]{0,40}", ERROR)
-WORDS = {*COMMANDS, *ANSWERS, *WAYS, *WHYS, *LEVELS, *PROGRAMS, *SETTINGS, *TOOLS, OTHER, "a shell", *(name for name, _ in AGENTS),
+WORDS = {*COMMANDS, *ANSWERS, *WAYS, *WHYS, *LEVELS, *PROGRAMS, *SETTINGS, *TOOLS, *ATTRAPP, OTHER, "a shell", *(name for name, _ in AGENTS),
          *(name for name, _ in FAILURES)}
 RUNTIMES = ("/Library/Developer/CoreSimulator/Volumes/*/Library/Developer/CoreSimulator/Profiles/Runtimes/*.simruntime",
             "/Library/Developer/CoreSimulator/Profiles/Runtimes/*.simruntime")
+# The Developer folder xcode-select chose, and where Xcode keeps the licenses agreed to on this Mac, as its own
+# DVTLicenseAgreement names it (systemWideAcceptedLicensePlistPath).
+SELECTED = pathlib.Path("/var/db/xcode_select_link")
+AGREED = pathlib.Path("/Library/Preferences/com.apple.dt.Xcode.plist")
 
 
 def word(value, allowed):
@@ -167,12 +176,67 @@ def git(*arguments):
         return ""
 
 
+def developer_folder():
+    """The Developer folder xcrun runs Apple's tools from, and what chose it: DEVELOPER_DIR, else xcode-select. None
+    where neither has, as on a Mac where xcode-select was never run: xcrun's own choice there is not guessed at."""
+    if os.environ.get("DEVELOPER_DIR"):
+        chosen = pathlib.Path(os.environ["DEVELOPER_DIR"])
+        return (chosen / "Contents/Developer" if chosen.suffix == ".app" else chosen).resolve(), "DEVELOPER_DIR"
+    return (SELECTED.resolve(), "xcode-select") if SELECTED.is_symlink() else (None, None)
+
+
+def numeric(version):
+    """A version as NSString's numeric comparison orders it, which is how Xcode tells a license agreed to with a newer
+    Xcode: runs of digits by their value, any other character by its code, and the longer after the shorter."""
+    return [(0x30, int(run)) if run[0] in "0123456789" else (ord(run), 0) for run in re.findall(r"[0-9]+|[^0-9]", version)]
+
+
+def license_agreed(contents, agreed=None):
+    """Whether the license of the Xcode whose Contents folder this is was agreed to on this Mac, decided as Xcode's own
+    DVTLicenseAgreement decides it: the last GM or the last Beta license agreed to is its own, or an agreement was made
+    with a newer Xcode, which for a GM Xcode is told by the PTR version where there is one and else the GM's, and for a
+    Beta by the Beta's alone. Found by asking DVTLicenseAgreement of Xcode 27.2 what it passes to its decision, and
+    held to its answers in 3,000 random cases (9 December 2026). None where it cannot be told, as of the Command Line
+    Tools, which have no license of Xcode's."""
+    try:
+        bundled = plistlib.loads((contents / "Resources/LicenseInfo.plist").read_bytes())
+        version = plistlib.loads((contents / "version.plist").read_bytes()).get("CFBundleShortVersionString")
+    except (OSError, ValueError):
+        return None
+    own, kind = bundled.get("licenseID"), bundled.get("licenseType")
+    if not isinstance(own, str) or kind not in ("GM", "Beta") or not isinstance(version, str):
+        return None
+    try:
+        accepted = plistlib.loads((agreed or AGREED).read_bytes())
+    except FileNotFoundError:
+        accepted = {}                                 # nobody has agreed to any license on this Mac
+    except (OSError, ValueError):
+        return None
+    since = accepted.get("IDEXcodeVersionForAgreedToBetaLicense")
+    if kind == "GM":
+        since = accepted.get("IDEXcodeVersionForAgreedToPTRLicense")
+        since = accepted.get("IDEXcodeVersionForAgreedToGMLicense") if since is None else since
+    return own in (accepted.get("IDELastGMLicenseAgreedTo"), accepted.get("IDELastBetaLicenseAgreedTo")) or (
+        isinstance(since, str) and numeric(since) > numeric(version))
+
+
+def xcode_state():
+    """What stands between this Mac and Apple's simulator tools, from Xcode's own files: the Developer folder xcrun
+    runs them from, whether simctl is in it, which it is not in the Command Line Tools', and whether the license of
+    its Xcode was agreed to. None where no folder was chosen."""
+    developer, chosen_by = developer_folder()
+    if developer is None:
+        return None
+    return dict(developer=str(developer), chosenBy=chosen_by, simctl=(developer / "usr/bin/simctl").exists(), app=str(developer.parent.parent),
+                licenseAgreed=license_agreed(developer.parent))
+
+
 def machine():
     """The Mac and what is installed on it, from its own files; git is the one program that is run."""
     try:
-        developer = pathlib.Path("/var/db/xcode_select_link").resolve()
+        developer = developer_folder()[0]
         xcode = plistlib.loads((developer.parent / "version.plist").read_bytes()).get("CFBundleShortVersionString")
-    except (OSError, ValueError):
+    except (OSError, ValueError, AttributeError):
         xcode = None
     import glob
     runtimes = {pathlib.Path(path).stem for pattern in (*RUNTIMES, str(pathlib.Path.home() / RUNTIMES[1].lstrip("/"))) for path in glob.glob(pattern)}
@@ -247,7 +311,42 @@ def gathered(hours, directory=None):
     found = journal.calls(hours)
     standing = stand_in(directory)
     return dict(hours=hours, calls=found, standIn=standing, around=journal.around(hours, standing["since"]),
-                choices=journal.choices(found, served=list(simctl.shared_device.HOSTS)), machine=machine(), booted=booted())
+                choices=journal.choices(found, served=list(simctl.shared_device.HOSTS)), machine=machine(), xcode=xcode_state(), booted=booted(),
+                recorded=recorded(hours), **kept(hours))
+
+
+def recorded_lines(hours):
+    try:
+        import recorder
+        return recorder.records(hours)
+    except Exception:
+        return []
+
+
+def recorded(hours):
+    """What the recorder says of the hours (recorder.summary), or None where it cannot be read."""
+    try:
+        import recorder
+        return recorder.summary(hours)
+    except Exception:                                 # a look that went wrong says nothing; health itself must not fail on it
+        return None
+
+
+def kept(hours):
+    """How new this copy is and whether it is kept so, whether reports go, and how often attrapp's own commands ran: from
+    the files beside the journal, and from the repository at most once a day (update.quick). Nothing of it can fail."""
+    import daily
+    import stats
+    import update
+    found = dict(update=None, updates=[], commands={}, daily={}, stats={}, switches=dict(auto=False, send=False))
+    for name, read in (("update", update.quick), ("updates", lambda: update.remembered().get("updates") or []), ("commands", lambda: stats.commands(hours)),
+                       ("daily", daily.status), ("stats", stats.remembered),
+                       ("switches", lambda: dict(auto=settings.value("update.auto") is True, send=settings.value("stats.send") is True))):
+        try:
+            found[name] = read()
+        except Exception:                             # a look that went wrong says nothing; health itself must not fail on it
+            pass
+    return found
 
 
 def devices(found):
@@ -329,8 +428,25 @@ def report(hours=168.0, directory=None, data=None):
                                       around=around["simctl"]["around"], programs=by_program(around["programs"]),
                                       boots=by_program(around["boots"]), shutdowns=by_program(around["shutdowns"])),
         runningNow=[dict(level=word(str(device.get("level")), LEVELS), megabytes=round(device.get("megabytes") or 0), processes=device.get("processes"),
-                         model=device.get("model"), runtime=device.get("runtime")) for device in data["booted"]])
+                         model=device.get("model"), runtime=device.get("runtime")) for device in data["booted"]],
+        update=dict(auto=switches_of(data)["auto"], behind=(data.get("update") or {}).get("behind"),
+                    updated=sum(1 for each in data.get("updates") or () if time.time() - each.get("at", 0) < hours * 3600)),
+        stats=dict(send=switches_of(data)["send"]),
+        attrappCommands=by_word(data.get("commands") or {}, ATTRAPP))
     return fit(made)
+
+
+def switches_of(data):
+    """update.auto and stats.send as gathered, both off where they were not."""
+    return {**dict(auto=False, send=False), **(data.get("switches") or {})}
+
+
+def by_word(counts, allowed):
+    """Counts by a name, the ones that are not on the list added up as "other"."""
+    found = {}
+    for name, count in counts.items():
+        found[word(name, allowed)] = found.get(word(name, allowed), 0) + count
+    return dict(sorted(found.items(), key=lambda item: (-item[1], item[0])))
 
 
 def by_program(counts):
@@ -369,14 +485,29 @@ FIELDS = {"report", "installation", "hours", "attrapp", "commit", "date", "chang
           "handedOnSeconds", "typical", "slowestTenth", "madeLight", "lightErrors", "failed", "failedErrors", "unsupported", "unsupportedSpawn", "callers", "versions", "devices", "seen", "ways", "whys",
           "madeTheSimulatorsOwnBy", "sharedDeviceCameUp", "coreSimulator", "simctlConnected", "throughTheStandIn", "around", "programs", "boots",
           "shutdowns", "runningNow", "level", "megabytes", "processes", "runtime",
+          # how new this copy is and whether it is kept so, whether reports go, and attrapp's own commands
+          "update", "auto", "behind", "updated", "stats", "send", "attrappCommands",
           # the settings under "simctl", whose names are settings.json's
-          "override", "seconds", "journal", "route", "sharedStatusBar", "sharedLog", "sharedHeavy", "light", "lightNote", "sharedNote", "lightKeyboard",
+          "override", "seconds", "journal", "recorder", "route", "sharedStatusBar", "sharedLog", "sharedHeavy", "light", "lightAround", "lightNote", "sharedNote", "lightKeyboard",
           "lightNotifications", "lightNotificationAnswer", "lightLazy", "lightIdleExit", "lightWatch", "lightPermissionAnswer"}
+
+
+def vocabulary():
+    """What a report may hold, so that the project's collector holds each report to the same lists."""
+    return dict(format=FORMAT, fields=sorted(FIELDS), words=sorted(WORDS), shapes=list(SHAPES))
+
+
+def words_module():
+    """collector/words.js, which is made from this file and from nothing else; test_stats.py sees that it is."""
+    return ("// What an attrapp report may hold: the field names, the words and the shapes of scripts/health.py, from which this file is\n"
+            "// made (collector/README.md). Do not change it here.\n"
+            f"export default {json.dumps(vocabulary(), indent=1)};\n")
 
 
 def findings(hours=168.0, directory=None, data=None):
     """What whoever set attrapp up should know, most pressing first: each with what was seen, what it means and what
-    to do about it. `verdict` is "broken" when no call reaches attrapp, "look" when something needs a look, else "well"."""
+    to do about it. `verdict` is "broken" when Apple's tools cannot run or no call reaches attrapp, "look" when something
+    needs a look, else "well"."""
     data = data or gathered(hours, directory)
     found, around, standing, counted = data["calls"], data["around"], data["standIn"], numbers(data["calls"])
     seen, pressing = [], set()
@@ -385,6 +516,20 @@ def findings(hours=168.0, directory=None, data=None):
         pressing.add(weight)
         seen.append(dict(weight=weight, seen=what, means=means, do=do, **more))
 
+    xcode = data.get("xcode") or {}
+    if xcode and not xcode.get("simctl"):
+        say("broken", f"{xcode['chosenBy']} has Apple's tools run from {xcode['developer']}, where there is no simctl"
+            + (": the Command Line Tools' folder, not an Xcode's." if "CommandLineTools" in xcode["developer"] else "."),
+            "Every `xcrun simctl` fails, through attrapp or not (\"unable to find utility\"): no device can be made or booted.",
+            ("The Mac's owner chooses the Xcode that has the iOS Simulator runtime, as an administrator: `sudo xcode-select --switch "
+             "/Applications/Xcode.app`, with that Xcode's name. DEVELOPER_DIR=/Applications/Xcode.app chooses it for one shell."
+             if xcode["chosenBy"] == "xcode-select" else "Unset DEVELOPER_DIR, or set it to the Xcode that has the iOS Simulator runtime."))
+    elif xcode.get("licenseAgreed") is False:
+        say("broken", f"The license of the Xcode at {xcode['app']} has not been agreed to on this Mac.",
+            "Every `xcrun simctl` and `xcodebuild` fails until it is, through attrapp or not: Apple's tools say \"You have not agreed to the "
+            "Xcode license agreements\".",
+            "The Mac's owner reads it and agrees, as an administrator: `sudo xcodebuild -license` in Terminal, or by opening that Xcode once. "
+            "A license is theirs to agree to, not an agent's.")
     status = standing["status"]
     if not standing["installed"]:
         say("broken", "There is no stand-in for xcrun on PATH.", "No simctl call reaches attrapp: every device is a whole Simulator.",
@@ -452,20 +597,45 @@ def findings(hours=168.0, directory=None, data=None):
             "If it goes on, look at the calls' lines for what they have in common.", calls=[journal.line(call) for call in unanswered[-5:]])
     if around and around["simctl"]["connected"]:
         past, connected = around["simctl"]["around"], around["simctl"]["connected"]
-        # One that named no device asked for a list or the like; one that named a device did something to it.
-        for_devices = sum(count for name, count in around["simctl"]["aroundFor"].items() if name != "no device")
-        if for_devices * 2 > connected and for_devices >= 5:
-            say("look", f"{past} of {connected} simctl clients since {around['since']} went around the stand-in, {for_devices} of them for a device.",
+        # One that named no device asked for a list or the like; one that named a device did something to it. The lab's
+        # own devices are named SIMULACRUM, and its journeys go around on purpose (recorder.py), which is nothing to look at.
+        lab = sum(count for name, count in around["simctl"]["aroundFor"].items() if name.startswith("SIMULACRUM"))
+        for_devices = sum(count for name, count in around["simctl"]["aroundFor"].items() if name != "no device") - lab
+        went = f"{past} of {connected} simctl clients since {around['since']} went around the stand-in, " + (
+            f"{lab} of them for the lab's own devices, whose journeys run /usr/bin/xcrun by its path on purpose, and {for_devices} for another device."
+            if lab else f"{for_devices} of them for a device.")
+        if for_devices * 2 > connected - lab and for_devices >= 5:
+            say("look", went,
                 "Most of what is done to devices on this Mac does not pass attrapp: a program that runs /usr/bin/xcrun by its path, or a shell whose "
                 "PATH has /usr/bin first. Devices made that way are whole Simulators.",
                 "The devices they were for are below. If they are your agents', put the stand-in first on their PATH.",
                 aroundFor=around["simctl"]["aroundFor"])
         elif past:
-            say("note", f"{past} of {connected} simctl clients since {around['since']} went around the stand-in, {for_devices} of them for a device.",
+            say("note", went,
                 "Some program runs the real xcrun by its path. One that names no device asks for a list; Xcode and xcodebuild do their own work that way.",
                 "Nothing, unless a device you expected to be light is not.", aroundFor=around["simctl"]["aroundFor"])
     for hint in data["choices"]["hints"]:
         say("note", hint, "A device that goes to the Simulator is a whole one unless it was made light.", "See the sentence itself: it says what to ask agents for instead.")
+    kept_by = data.get("recorded") or {}
+    if kept_by.get("wanted") and not kept_by.get("running"):
+        say("look", "simctl.recorder is on, and the recorder is not running.",
+            "What goes around attrapp is not written down, and a device made around it stays whole.",
+            "`attrapp settings simctl.recorder true` from Terminal puts its launch agent back; System Settings, General, Login Items may have turned "
+            "it off. `attrapp recorder` says how it stands.")
+    if kept_by.get("madeAround"):
+        made, light, left = sum(kept_by["madeAround"].values()), kept_by.get("madeLight", 0), kept_by.get("leftWhole") or {}
+        say("look" if kept_by.get("raced") else "note",
+            f"{made} devices were made around the stand-in: " + ", ".join(f"{name} ×{count}" for name, count in kept_by["madeAround"].items())
+            + f". {light} of them were made light as they were made"
+            + (", and " + ", ".join(f"{count} left whole because {why}" for why, count in left.items()) if left else "") + "."
+            + (f" A boot began while {kept_by['raced']} of them were being made light." if kept_by.get("raced") else ""),
+            "The recorder wrote down who made each and why it went around attrapp: an app that runs /usr/bin/xcrun by its path, xcodebuild, a PATH "
+            "without the stand-in first.",
+            "`attrapp recorder` lists them with the processes and the folder each came from. A device left whole that should not be is made light, "
+            "while it is shut down, with `attrapp light DEVICE empty`.")
+    if kept_by.get("wholeBootsAround"):
+        say("note", "Whole devices were booted around attrapp: " + ", ".join(f"{name} ×{count}" for name, count in kept_by["wholeBootsAround"].items()) + ".",
+            "Each weighs 5 GB and more while it runs.", "`attrapp recorder` says who booted each, from where.")
     heavy = [device for device in data["booted"] if device.get("level") == "whole" and (device.get("megabytes") or 0) > 2000]
     if heavy:
         say("note", "Whole Simulators are running: " + ", ".join(f"{device['name']} {round(device['megabytes'] / 1000, 1)} GB" for device in heavy) + ".",
@@ -474,6 +644,30 @@ def findings(hours=168.0, directory=None, data=None):
     if counted["handedOnSeconds"] and counted["handedOnSeconds"]["typical"] > 0.5:
         say("note", f"A call that attrapp only hands on waits {counted['handedOnSeconds']['typical']} s for it, typically.",
             "On a Mac that is busy the stand-in's Python takes that long to start.", "Nothing; it is here so that a slow simctl is not a mystery.")
+    switches, job, looked, sent = switches_of(data), data.get("daily") or {}, data.get("update") or {}, data.get("stats") or {}
+    tried = (job.get("did") or {}).get("update") or {}
+    if looked.get("newer") and not looked.get("ahead"):
+        newer = (f"A newer attrapp is out: {update.commits(looked['behind'])} since this copy's" if looked.get("behind") else "A newer attrapp is out than this copy") \
+            + f" (looked {time.strftime('%Y-%m-%d', time.localtime(looked.get('at') or time.time()))})."
+        if not switches["auto"]:
+            say("note", newer, "This copy has none of what was fixed or added since.",
+                "`attrapp update` takes it once its unit tests pass on this Mac; `attrapp settings update.auto true` has that done once a day.")
+        elif tried.get("done") == "refused":
+            say("look", newer + f" The daily job did not take it: {tried.get('why')}", "This copy stays where it is until that changes.",
+                "`attrapp update --check` says what stands in the way. Unit tests that fail here are what the project wants to hear of.")
+    if switches["auto"] or switches["send"]:
+        ran = job.get("ran")
+        if job and not job.get("plist"):
+            say("look", "update.auto or stats.send is on, and the daily job is not in place.", "Nothing is updated or sent by itself.",
+                "Set the same setting again from Terminal, `attrapp settings update.auto true` or `stats.send true`: it puts the job in place, "
+                "which a sandboxed shell may not.")
+        elif job.get("plist") and time.time() - (ran or job.get("plistSince") or time.time()) > 2 * 86400:
+            say("look", (f"The daily job has not run since {time.strftime('%Y-%m-%d', time.localtime(ran))}." if ran else "The daily job has never run."),
+                "macOS may have turned it off: System Settings, General, Login Items. Nothing is updated or sent by itself until it runs.",
+                "Turn it on there. To take it away, turn update.auto and stats.send off.")
+    if switches["send"] and sent.get("error"):
+        say("note", f"The last report did not go: {sent['error']}", "The daily job tries again at its next start.",
+            "`attrapp stats --send` tries now and says what went wrong.")
     order = {"broken": 0, "look": 1, "note": 2}
     seen.sort(key=lambda each: order[each["weight"]])
     machine_now = data.get("machine") or {}
@@ -486,9 +680,13 @@ def findings(hours=168.0, directory=None, data=None):
                            handedOnSeconds=counted["handedOnSeconds"], madeLight=counted["madeLight"]),
                 runningNow=[dict(name=device["name"], level=device.get("level"), megabytes=device.get("megabytes"), processes=device.get("processes"))
                             for device in data["booted"]],
+                update=dict(auto=switches["auto"], newer=looked.get("newer"), behind=looked.get("behind"),
+                            last=tried.get("done") and dict(done=tried.get("done"), why=tried.get("why"), commit=tried.get("commit"))),
+                stats=dict(send=switches["send"], lastSent=sent.get("sent") and time.strftime("%Y-%m-%d %H:%M", time.localtime(sent["sent"]))),
                 findings=seen,
-                next="`attrapp health --report` prints what may be put to the project: show it to the Mac's owner first, and send it only on a yes. "
-                     "`attrapp health --bundle` puts everything behind these findings into one file, for a person the owner hands it to.")
+                next="`attrapp health --report` prints what may be put to the project, and what `attrapp settings stats.send true` sends once a week: "
+                     "show it to the Mac's owner first, and send it only on a yes. `attrapp health --bundle` puts everything behind these findings into "
+                     "one file, for a person the owner hands it to.")
 
 
 # A bundle's files, in the order its summary lists them.
@@ -497,6 +695,7 @@ FILES = (("summary.txt", "this"),
          ("report.json", "`attrapp health --report`: what may go into a GitHub issue"),
          ("attrapp.json", "this copy of attrapp, its settings and where its stand-in is"),
          ("calls.jsonl", "every call the stand-in got in these hours, one a line"),
+         ("recorded.jsonl", "every device made, booted, shut down or deleted in these hours, whoever asked, from the recorder"),
          ("coresimulator.log", "CoreSimulator's own log of these hours"),
          ("devices.json", "the Mac's Simulator devices, and what attrapp made of each"),
          ("running.json", "what runs now, process by process"),
@@ -578,6 +777,11 @@ def summary(found, made, data, now):
                                                             mac.get("macOS") and f"macOS {mac['macOS']}", mac.get("xcode") and f"Xcode {mac['xcode']}",
                                                             ", ".join(mac.get("runtimes") or ())) if part),
         f"Stand-in      {stand_in} · light {standing['light']} · route {standing['route']}" + (" · override on" if standing["override"] else ""),
+        "Kept up       " + " · ".join(part for part in (
+            "updates by itself" if found["update"]["auto"] else "updated by hand",
+            found["update"]["newer"] and (f"{update.commits(found['update']['behind'])} behind" if found["update"]["behind"] else "a newer one is out"),
+            "reports weekly" + (f", the last {found['stats']['lastSent']}" if found["stats"]["lastSent"] else "") if found["stats"]["send"] else "no reports")
+            if part),
         f"Calls         {counted['total']}" + (": " + ", ".join(f"{name} {count}" for name, count in counted["answers"].items()) if counted["total"] else "")
         + ("; its own faults: " + ", ".join(f"{name} {count}" for name, count in counted["ownFaults"].items()) if counted["ownFaults"] else ""),
         "Running       " + ("; ".join(f"{device['name']}, {device['level']}, {round(device['megabytes'] or 0)} MB, {device['processes']} processes"
@@ -602,8 +806,11 @@ def bundle(hours=168.0, directory=None, folder=None):
     except ValueError:
         switches = None
     files = {"summary.txt": summary(found, made, data, now), "findings.json": dumped(found), "report.json": dumped(made),
-             "attrapp.json": dumped(dict(version=now, settings=switches, standIn=data["standIn"]["status"])),
+             "attrapp.json": dumped(dict(version=now, settings=switches, standIn=data["standIn"]["status"],
+                                         update=dict(looked=data.get("update"), updates=data.get("updates")), dailyJob=data.get("daily"),
+                                         stats=data.get("stats"))),
              "calls.jsonl": "".join(json.dumps(call, ensure_ascii=False, default=str) + "\n" for call in data["calls"]),
+             "recorded.jsonl": "".join(json.dumps(record, ensure_ascii=False, default=str) + "\n" for record in recorded_lines(hours)),
              "coresimulator.log": simulator_log(time.time() - hours * 3600), "devices.json": dumped(simulators()), "running.json": dumped(data["booted"])}
     page = monitor_page() if data["booted"] else None
     if page:

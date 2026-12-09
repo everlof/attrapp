@@ -7,6 +7,9 @@ which stay private.
 
 ## AuditResearch.m: a look inside a running preview
 
+It is part of the preview's driver, which stays in the private lab with `scripts/build_driver.py`: a
+public copy has neither.
+
 `python3 scripts/build_driver.py LABEL --audit` builds a driver with it in place of the other research
 modules. Run a fixture with `--driver build/LocalDriver-LABEL.dylib` and send the `research` command:
 

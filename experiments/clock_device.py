@@ -231,6 +231,13 @@ def moved(state, real):
     return real + state["offset"] + (state["rate"] - 1) * (real - state["anchor"])
 
 
+def latest(udid, real):
+    """The latest time that a clock in the device shows at the real time REAL, in Unix seconds: the one for every app,
+    an app's own, or the Mac's."""
+    whole = load(udid)
+    return max([real] + [moved(from_entry(each), real) for each in [whole.get("device"), *(whole.get("apps") or {}).values()]])
+
+
 def local(when, zone):
     """A naive local time in a zone (None: the Mac's) as Unix seconds."""
     if when.tzinfo:
@@ -330,6 +337,10 @@ def write(udid, state, app=None, posts=()):
             raise RuntimeError(f"launchctl in the device exited {done.returncode}: {(done.stderr or done.stdout).strip()[:300]}")
     if posts:
         notifyutil(udid, *[part for name in posts for part in ("-p", DARWIN[name])])
+    # CFNetwork in an app records until a date by the app's own clock, so a recording of attrapp's in the device is
+    # dated again to reach the clocks as they are now.
+    import network_device
+    network_device.redate(udid)
 
 
 def change(device, words, app=None, library=None, place=True):

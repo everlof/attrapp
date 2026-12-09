@@ -136,6 +136,32 @@ def show(source, position="both", port=5820):
     return json.loads(body)
 
 
+def sources(port=5820):
+    """What a running host shows, {"back": SPEC, "front": SPEC}, as its answer to `status` says; None where nothing
+    answers on PORT."""
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=10) as link:
+            link.sendall(message(b"J", json.dumps({"control": "status"}).encode()))
+            kind, body = receive(link)
+        return json.loads(body).get("sources")
+    except (OSError, ValueError):
+        return None
+
+
+def start_newest(port, back, front=None, log=None):
+    """The host of the newest build started on PORT apart from this process, which it outlives, showing BACK, and
+    FRONT on the front camera where that is another; its output goes to the file LOG. Its process once it answers, or
+    None where none is built or it did not come up."""
+    hosts = sorted((ROOT / "build").glob(f"camera-*/{HOST}"), key=lambda path: path.stat().st_mtime)
+    if not hosts:
+        return None
+    with open(log or os.devnull, "a") as out:
+        host = subprocess.Popen([str(hosts[-1]), f"--port={port}", *([f"--front={front}"] if front and front != back else []), back],
+                                stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+    until(lambda: host.poll() is not None or sources(port) is not None, 30)
+    return host.pid if host.poll() is None and sources(port) is not None else None
+
+
 def look(port, width=1080, height=1920, codes=("org.iso.QRCode", "org.gs1.EAN-13"), pictures=3):
     """Asks the host as the library does; the last picture's header and JPEG."""
     with socket.create_connection(("127.0.0.1", port), timeout=30) as link:

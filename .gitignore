@@ -9,5 +9,7 @@ __pycache__/
 .DS_Store
 # This Mac's settings, what the simctl stand-in installs and runs, and its journal of the calls.
 /settings.local.json
+/settings.local.lock
+/settings.local.json.*.tmp
 /devices/
 /journal/

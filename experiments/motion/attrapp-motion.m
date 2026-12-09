@@ -32,7 +32,8 @@
 //
 // The motion: a pose (pitch and roll, degrees), a heading that turns at a rate, a gait (still, walk, run, cycle,
 // drive) whose cadence bounces the accelerometer and counts the pedometer's steps, a shake, a height that moves at a
-// rate, steps and floors added at a time, and a recording. The device's motion is the same for every app in it.
+// rate, steps and floors added at a time, and a recording. The device's motion is the same for every app in it. Its
+// times are the Mac's clock's, whatever clock attrapp gives the app (MacNow).
 //
 // Permission: Motion & Fitness is asked the way CoreMotion asks it, through its own TCC helper, before the pedometer,
 // the activity or the altimeter answers; denied, they answer CMErrorMotionActivityNotAuthorized (105) as on a phone.
@@ -44,6 +45,7 @@
 #import <Foundation/Foundation.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
+#include <dlfcn.h>
 #include <os/lock.h>
 #include <sys/stat.h>
 
@@ -214,8 +216,23 @@ typedef struct {
     BOOL fromRecording;
 } Moment;
 
+// The Mac's own clock now, in seconds since 1970, which the motion file's times are on: motion_device.py writes them
+// by it. An app whose clock attrapp-clock.m moves reads another with NSDate, and a flight's replay moves it to the
+// flight's (TODO T55). So the file's times are compared with the Mac's clock, and the dates the app is handed, and
+// those it hands in, are moved by as much as its clock is ahead (Ahead). Without the clock's library the two are one.
+static double MacNow(void) {
+    static int64_t (*mac)(void);
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ mac = (int64_t (*)(void))dlsym(RTLD_DEFAULT, "AttrappClockMacNow"); });
+    return mac ? mac() / 1e9 : NSDate.date.timeIntervalSince1970;
+}
+
+static double Ahead(void) {
+    return NSDate.date.timeIntervalSince1970 - MacNow();
+}
+
 static double Epoch(double uptime) {
-    return NSDate.date.timeIntervalSince1970 - (NSProcessInfo.processInfo.systemUptime - uptime);
+    return MacNow() - (NSProcessInfo.processInfo.systemUptime - uptime);
 }
 
 static NSDictionary *Gait(NSDictionary *motion) {
@@ -410,18 +427,19 @@ static int ActivityType(NSString *kind) {
     return 2;
 }
 
+// The start on the Mac's clock; the app is handed it on its own.
 static CMMotionActivity *MakeActivity(NSString *kind, double startEpoch, double uptime) {
     MotionActivity state = {0};
     state.type = ActivityType(kind);
     state.confidence = CMMotionActivityConfidenceHigh;
     state.timestamp = uptime;
-    state.startTime = startEpoch - NSTimeIntervalSince1970;
+    state.startTime = startEpoch + Ahead() - NSTimeIntervalSince1970;
     return ((id (*)(id, SEL, const MotionActivity *))objc_msgSend)([CMMotionActivity alloc], sel_registerName("initWithMotionActivity:"), &state);
 }
 
 static CMPedometerEvent *MakePedometerEvent(double epoch, CMPedometerEventType type) {
     return ((id (*)(id, SEL, NSDate *, long))objc_msgSend)([CMPedometerEvent alloc], sel_registerName("initWithEventDate:type:"),
-                                                           [NSDate dateWithTimeIntervalSince1970:epoch], (long)type);
+                                                           [NSDate dateWithTimeIntervalSince1970:epoch + Ahead()], (long)type);
 }
 
 #pragma mark - Steps, floors and activities over time
@@ -441,8 +459,8 @@ static BOOL Stepping(NSString *kind) {
 
 typedef struct { double steps, distance, up, down, cadence, pace, firstStep; } Walked;
 
-// What the pedometer counts between two times (seconds since 1970): steps at each gait's cadence while walking or
-// running, and the steps and floors that were added at a time.
+// What the pedometer counts between two times (seconds since 1970 on the Mac's clock): steps at each gait's cadence
+// while walking or running, and the steps and floors that were added at a time.
 static Walked WalkedBetween(NSDictionary *motion, double from, double to) {
     Walked walked = {0};
     walked.firstStep = -1;
@@ -476,7 +494,7 @@ static Walked WalkedBetween(NSDictionary *motion, double from, double to) {
 
 static CMPedometerData *MakePedometerData(NSDictionary *motion, double from, double to) {
     Walked walked = WalkedBetween(motion, from, to);
-    double reference = NSTimeIntervalSince1970;
+    double reference = NSTimeIntervalSince1970 - Ahead();          // the dates on the app's clock
     typedef id (*Initializer)(id, SEL, double, double, int, double, id, id, long, id, id, double, id, id, id, id, int, int, id, id, int);
     return ((Initializer)objc_msgSend)(
         [CMPedometerData alloc],
@@ -707,7 +725,7 @@ static void StartPedometer(id self, SEL _cmd, NSDate *from, CMPedometerHandler h
         ((void (*)(id, SEL, NSDate *, CMPedometerHandler))Original(CMPedometer.class, _cmd))(self, _cmd, from, handler);
         return;
     }
-    double since = (from ?: NSDate.date).timeIntervalSince1970;
+    double since = from ? from.timeIntervalSince1970 - Ahead() : MacNow();
     AttrappStream *stream = StreamOf(self, @"pedometer");
     [stream stop];
     WithPermission(^(BOOL allowed) {
@@ -745,8 +763,9 @@ static void QueryPedometer(id self, SEL _cmd, NSDate *from, NSDate *to, CMPedome
     }
     WithPermission(^(BOOL allowed) {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            double ahead = Ahead();
             if (!allowed) handler(nil, MotionError(CMErrorMotionActivityNotAuthorized));
-            else handler(MakePedometerData(Motion(NULL), from.timeIntervalSince1970, MIN(to.timeIntervalSince1970, NSDate.date.timeIntervalSince1970)), nil);
+            else handler(MakePedometerData(Motion(NULL), from.timeIntervalSince1970 - ahead, MIN(to.timeIntervalSince1970 - ahead, MacNow())), nil);
         });
     });
 }
@@ -885,11 +904,12 @@ static void QueryActivities(id self, SEL _cmd, NSDate *from, NSDate *to, NSOpera
         }
         NSArray *segments = Segments(Motion(NULL));
         NSMutableArray *found = [NSMutableArray array];
-        double start = from.timeIntervalSince1970, end = to.timeIntervalSince1970, uptime = NSProcessInfo.processInfo.systemUptime;
+        double ahead = Ahead(), start = from.timeIntervalSince1970 - ahead, end = to.timeIntervalSince1970 - ahead;
+        double uptime = NSProcessInfo.processInfo.systemUptime;
         for (NSUInteger index = 0; index < segments.count; index++) {
             double since = Number(segments[index][@"since"], 0), until = index + 1 < segments.count ? Number(segments[index + 1][@"since"], end) : end;
             if (until < start || since > end) continue;
-            [found addObject:MakeActivity(segments[index][@"kind"], since, uptime - (NSDate.date.timeIntervalSince1970 - since))];
+            [found addObject:MakeActivity(segments[index][@"kind"], since, uptime - (MacNow() - since))];
         }
         [queue addOperationWithBlock:^{ handler(found, nil); }];
     });

@@ -12,11 +12,13 @@
     "override": false,
     "seconds": 3600,
     "journal": true,
+    "recorder": false,
     "route": "shared",
     "sharedStatusBar": true,
     "sharedLog": true,
     "sharedHeavy": 2048,
     "light": "off",
+    "lightAround": false,
     "lightNote": false,
     "sharedNote": false,
     "lightKeyboard": true,
@@ -26,5 +28,12 @@
     "lightIdleExit": 60,
     "lightWatch": false,
     "lightPermissionAnswer": "ask"
+  },
+  "update": {
+    "auto": false
+  },
+  "stats": {
+    "send": false,
+    "to": null
   }
 }

@@ -109,6 +109,25 @@ class Motion(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.apply(None, ["play", str(scratch / "bad.json")], 1000, scratch / "home")
 
+    def test_a_motion_shifted_is_the_same_motion_later(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            scratch = pathlib.Path(scratch)
+            (scratch / "sway.json").write_text(json.dumps([dict(t=0, attitude=[0, 0, 0]), dict(t=1, attitude=[5, 0, 0])]))
+            motion = self.apply(None, ["walk", "turn", "10", "floors", "1"], 1000)
+            motion = self.apply(motion, ["steps", "7", "shake", "play", str(scratch / "sway.json")], 1050, scratch / "home")
+            later = motion_device.shifted(motion, 500.5)
+        self.assertEqual(motion["gait"]["since"], 1000)                   # the motion given is left as it was
+        self.assertEqual((later["began"], later["gait"]["since"], later["heading"]["at"], later["height"]["at"], later["shake"]["at"],
+                          later["play"]["at"]), (1500.5, 1500.5, 1500.5, 1500.5, 1550.5, 1550.5))
+        self.assertEqual([each["since"] for each in later["history"]], [1500.5, 1500.5])
+        self.assertEqual([each["at"] for each in later["events"]], [1500.5, 1550.5])
+        self.assertEqual(later["play"]["file"], motion["play"]["file"])
+        for at in (1000, 1020, 1060, 1200):
+            self.assertEqual(motion_device.walked(later, 1500.5, at + 500.5), motion_device.walked(motion, 1000, at))
+            self.assertEqual(motion_device.height_at(later, at + 500.5), motion_device.height_at(motion, at))
+            self.assertEqual(motion_device.yaw_at(later, at + 500.5), motion_device.yaw_at(motion, at))
+        self.assertIsNone(motion_device.shifted(None, 10))
+
     def test_gravity_follows_coremotions_pitch_and_roll(self):
         self.assertEqual([round(value, 4) for value in motion_device.gravity_of(0, 0)], [0, 0, -1])
         self.assertEqual([round(value, 4) for value in motion_device.gravity_of(30, 0)], [0, -0.5, -0.866])

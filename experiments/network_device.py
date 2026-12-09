@@ -99,11 +99,14 @@ import time
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import clock_device as clock                       # the clocks of attrapp's in the device, which CFNetwork records by
 import state_device                                # a notify state set in a device so that it lasts
 import xctest_device as xctest                     # the almost-empty device and how it is booted, weighed and shut down
 
 ROOT = xctest.ROOT
 DOMAIN, UPDATE = "com.apple.CFNetwork", "com.apple.CFNetwork.har-capture-update"
+# When a recording that `record` turned on ends by the Mac's clock, beside the rules.
+RECORDING = "recording.json"
 PREDICATE = 'subsystem == "com.apple.CFNetwork" AND category == "HAR"'
 TALK = 'subsystem == "com.apple.CFNetwork" AND eventMessage CONTAINS[c] "HAR logging"'
 BODY_LIMIT = 1 << 20
@@ -289,18 +292,31 @@ def container(udid, bundle):
     return pathlib.Path(found.stdout.strip())
 
 
+def dated(udid, until):
+    """The date CFNetwork records until for a recording that ends at UNTIL by the Mac's clock: the latest that a clock
+    of attrapp's in the device shows then. CFNetwork in an app compares the date with the app's own clock, and in an
+    app a day ahead it recorded nothing until the date was a day on as well; one that records goes on when its clock
+    is moved past the date, and reads the date again when it is posted (clockhar-probe-1)."""
+    return datetime.datetime.fromtimestamp(clock.latest(udid, until.timestamp()), datetime.timezone.utc)
+
+
 def record(udid, on, minutes=60, limit=BODY_LIMIT):
     """CFNetwork's recording in the device's preferences, on until a time, or off. An app's own preferences in its
-    container are not where CFNetwork looks (network-run-3). A body longer than `limit` bytes is cut there."""
+    container are not where CFNetwork looks (network-run-3). A body longer than `limit` bytes is cut there. When it
+    ends by the Mac's clock is written beside the rules, for `redate`."""
     until_then = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=minutes)
+    date = dated(udid, until_then)
     if on:
-        writes = [["har-capture-global", "-date", until_then.strftime("%Y-%m-%d %H:%M:%S +0000")], ["har-body-size-limit", "-int", str(int(limit))]]
+        writes = [["har-capture-global", "-date", date.strftime("%Y-%m-%d %H:%M:%S +0000")], ["har-body-size-limit", "-int", str(int(limit))]]
         for key, *value in writes:
             done = xctest.simctl("spawn", udid, "defaults", "write", DOMAIN, key, *value, limit=60)
             if done.returncode:
                 raise RuntimeError(f"defaults write in the device exited {done.returncode}: {(done.stderr or done.stdout).strip()[:300]}")
+        folder(udid).mkdir(parents=True, exist_ok=True)
+        (folder(udid) / RECORDING).write_text(json.dumps(dict(until=until_then.timestamp())) + "\n")
     else:
         xctest.simctl("spawn", udid, "defaults", "delete", DOMAIN, "har-capture-global", limit=60)
+        (folder(udid) / RECORDING).unlink(missing_ok=True)
     # The runtime's logging profile turns CFNetwork's HAR category off, so the log drops the entries that CFNetwork
     # writes there unless the category is turned on, as Instruments does.
     level = ["--mode", "level:default,persist:default"] if on else ["--reset"]
@@ -308,7 +324,29 @@ def record(udid, on, minutes=60, limit=BODY_LIMIT):
     if configured.returncode:
         raise RuntimeError(f"log config in the device exited {configured.returncode}: {(configured.stderr or configured.stdout).strip()[:300]}")
     xctest.simctl("spawn", udid, "notifyutil", "-p", UPDATE, limit=60)
-    return dict(on=on, until=until_then.isoformat(), bodiesUpTo=int(limit)) if on else dict(on=False)
+    if not on:
+        return dict(on=False)
+    # Further on than the Mac's end only for a clock of attrapp's that is ahead of it then.
+    return dict(on=on, until=until_then.isoformat(), bodiesUpTo=int(limit), **({"dated": date.isoformat()} if date - until_then > datetime.timedelta(seconds=1) else {}))
+
+
+def redate(udid):
+    """A recording that `record` turned on in the device, and that has not ended by the Mac's clock, dated again for
+    the clocks of attrapp's as they are now, and posted, which CFNetwork in a running app reads again; what it is dated
+    now, or None. For `clock_device`, after a clock is changed: an app opened after its clock was moved ahead of the
+    date would record nothing."""
+    try:
+        until = datetime.datetime.fromtimestamp(float(json.loads((folder(udid) / RECORDING).read_text())["until"]), datetime.timezone.utc)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if until <= datetime.datetime.now(datetime.timezone.utc):
+        return None
+    date = dated(udid, until)
+    done = xctest.simctl("spawn", udid, "defaults", "write", DOMAIN, "har-capture-global", "-date", date.strftime("%Y-%m-%d %H:%M:%S +0000"), limit=60)
+    if done.returncode:
+        raise RuntimeError(f"defaults write in the device exited {done.returncode}: {(done.stderr or done.stdout).strip()[:300]}")
+    xctest.simctl("spawn", udid, "notifyutil", "-p", UPDATE, limit=60)
+    return date.isoformat()
 
 
 def executable(udid, bundle):
@@ -509,9 +547,9 @@ def place(listed, rule):
 
 
 def forget(home, gone):
-    """The copies that rules which are gone had in the device."""
+    """The copies that rules which are gone had in the device, and a played archive's count of its answers."""
     for each in gone:
-        for key in ("archive", "bodyFile"):
+        for key in ("archive", "bodyFile", "turns"):
             if each.get(key) and pathlib.Path(each[key]).parent == home:
                 pathlib.Path(each[key]).unlink(missing_ok=True)
 
@@ -521,6 +559,10 @@ def add(home, rule, copy=None):
     given may change or go."""
     listed, following = rules(home)
     rule = dict(id=following, **{key: value for key, value in rule.items() if value is not None})
+    if rule.get("turns") is True:                    # where a played archive counts its answers, made before the rule is there
+        home.mkdir(parents=True, exist_ok=True)
+        rule["turns"] = str(home / f"turns-{following}.json")
+        pathlib.Path(rule["turns"]).write_text("{}\n")
     if copy:
         key, source = copy
         home.mkdir(parents=True, exist_ok=True)
@@ -589,11 +631,13 @@ def whole(response):
     return kept >= size
 
 
-def play(home, archive_file, only=False, app=None):
+def play(home, archive_file, only=False, app=None, continued=False):
     """An HTTP archive, as `har` prints it, played back: each request that it holds is answered from it, and each web
     socket that it holds with its messages is played by a server in the app. With `only` the archive is the whole
     network, and any other request fails as with no connection. An answer whose body was cut when it was recorded is
-    not played."""
+    not played. Several answers to one request are given in the order recorded, counted in each process of the app from
+    its first; with `continued` counted in the device for every process of the app, so that an app opened again goes on
+    from where the last left off, as one session over several openings did."""
     path = pathlib.Path(archive_file).expanduser()
     try:
         entries = json.loads(path.read_text())["log"]["entries"]
@@ -607,7 +651,7 @@ def play(home, archive_file, only=False, app=None):
         raise ValueError(f"{archive_file} is not an HTTP archive ({type(error).__name__})") from error
     if not usable and not sockets:
         raise ValueError(f"{archive_file} holds no request with a whole answer and no web socket with its messages")
-    rule = add(home, dict(kind="play", url="*", others="offline" if only else None, app=app), ("archive", path))
+    rule = add(home, dict(kind="play", url="*", others="offline" if only else None, app=app, turns=True if continued else None), ("archive", path))
     said = dict(rule, answers=len(usable), requests=len(set(usable)))
     if sockets:
         said["webSockets"] = sockets             # played from a server in the app (network/attrapp-replay.m)
@@ -802,7 +846,7 @@ def web_host(udid, on, megabytes=1.0):
 
 
 def command(udid, action, what=(), app=None, last="10m", minutes=60, method=None, status=200, headers=(), body=None, body_file=None, after=None,
-            rate=None, only=False, megabytes=1.0):
+            rate=None, only=False, megabytes=1.0, continued=False):
     """`attrapp network DEVICE ACTION …` for a booted device: what it did, for a rule the rules that hold now, and for
     what needs the library in the app, where the library is."""
     home, what = folder(udid), list(what)
@@ -828,7 +872,7 @@ def command(udid, action, what=(), app=None, last="10m", minutes=60, method=None
     elif action == "pass" and len(what) == 1:
         done = dict(rule=let_pass(home, what[0], app=app))
     elif action == "play" and len(what) == 1:
-        done = dict(rule=play(home, what[0], only=only, app=app))
+        done = dict(rule=play(home, what[0], only=only, app=app, continued=continued))
     else:
         raise ValueError({"answer": "answer takes one URL", "bad": f"bad takes one of {', '.join(BAD)}, then a URL if not every request",
                           "pass": "pass takes one URL", "play": "play takes one archive", "clear": "clear takes rule numbers, or nothing for all"}

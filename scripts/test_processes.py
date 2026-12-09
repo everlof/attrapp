@@ -117,6 +117,30 @@ class Owners(unittest.TestCase):
         self.assertEqual(self.tool.owners(alone, start)[40], one)
 
 
+class Level(unittest.TestCase):
+    """CoreSimulator writes a list of launch jobs that are off for every device; a whole one's turns none of them off."""
+
+    def level(self, switches):
+        import monitor
+        with tempfile.TemporaryDirectory() as folder:
+            path = pathlib.Path(folder) / "disabled.plist"
+            if switches is not None:
+                path.write_bytes(plistlib.dumps(switches))
+            with mock.patch("light_device.state", return_value=None), mock.patch("light_device.switches", return_value=path), \
+                    mock.patch("light_device.slim_jobs", return_value=["com.apple.nanonewscd", "com.apple.tipsd"]):
+                return monitor.level("EE3ACB73-38B0-407B-A92A-A886160A3B6C", pathlib.Path(folder))
+
+    def test_a_list_that_turns_nothing_off_is_a_whole_device(self):
+        self.assertEqual(self.level({"com.apple.nanonewscd": False, "com.apple.companionmessagesd": False}), "whole")
+
+    def test_a_list_that_turns_the_labs_jobs_off_is_slim(self):
+        self.assertEqual(self.level({"com.apple.nanonewscd": True, "com.apple.tipsd": True}), "slim")
+
+    def test_no_list_or_a_broken_one_is_a_whole_device(self):
+        self.assertEqual(self.level(None), "whole")
+        self.assertEqual(self.level(["not", "a", "dictionary"]), "whole")
+
+
 class Catalog(unittest.TestCase):
     def test_each_entry_says_where_it_runs_what_it_is_and_why(self):
         entries = json.loads(processes.CATALOG.read_text(encoding="utf-8"))["processes"]

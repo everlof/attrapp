@@ -86,6 +86,10 @@ def arguments(argv=None):
     commands = parser.add_subparsers(dest="operation", required=True)
     if session:
         preview_commands(commands)
+    command = commands.add_parser("setup", help="Put attrapp in place on this Mac, as the README's Quick start does by hand: link the "
+                                                "command, put the xcrun stand-in on, have new iPhones boot almost empty, and say what "
+                                                "stands in the way. It writes into no shell file")
+    command.add_argument("--directory", help="Where the command and the stand-in go; ~/.local/bin unless given")
     command = commands.add_parser("settings", help="Show the settings, or record one for this Mac in settings.local.json")
     command.add_argument("name", nargs="?", help="For example device, or simctl.override")
     command.add_argument("value", nargs="?")
@@ -128,6 +132,25 @@ def arguments(argv=None):
                               "journal's calls, CoreSimulator's log, the devices and this copy's version. On the Desktop unless a folder is given. "
                               "It holds command lines, folders and names, so it is not for a GitHub issue. Nothing is sent")
     command.add_argument("--directory", help="Where the stand-in is; ~/.local/bin unless given")
+    command = commands.add_parser("update", help="Bring this copy of attrapp up to date with the repository it was cloned from, once the "
+                                                 "new commit's unit tests pass on this Mac; `attrapp settings update.auto true` has it done "
+                                                 "once a day")
+    which = command.add_mutually_exclusive_group()
+    which.add_argument("--check", action="store_true", help="Only say whether a newer one is out and what it brings")
+    which.add_argument("--back", action="store_true", help="Return to the commit this copy had before its last update")
+    which.add_argument("--settle", action="store_true", help=argparse.SUPPRESS)          # run by an update as the new code
+    command = commands.add_parser("stats", help="The weekly report that goes to the project where `attrapp settings stats.send true` "
+                                                "was said: whether it goes, where to, and what the last one held")
+    command.add_argument("--send", action="store_true", help="Send one now: what `attrapp health --report` prints")
+    commands.add_parser("daily", help="What the daily job runs: an update where update.auto is on, the weekly report where "
+                                      "stats.send is on, each only when it is due")
+    command = commands.add_parser("recorder", help="Who made, booted, shut down and deleted each Simulator device on this Mac, and why it "
+                                                   "went around attrapp, from CoreSimulator's own log as it is written; "
+                                                   "`attrapp settings simctl.recorder true` keeps it running")
+    command.add_argument("action", nargs="?", choices=("status", "run"), default="status",
+                         help="status: whether it runs, and what it recorded in the hours; run: the recorder itself, which its launch agent runs")
+    command.add_argument("--hours", type=float, default=24, help="status: how far back to look")
+    command.add_argument("--last", type=int, default=30, help="status: how many of the latest records to list")
     command = commands.add_parser("studio", help="A notification for an app in a booted device, changed on a page while it is on the "
                                                  "device's screen (TODO T43)")
     command.add_argument("device", help="UDID or name of a booted device")
@@ -224,6 +247,9 @@ def arguments(argv=None):
     command.add_argument("--rate", type=float, help="answer, bad slow: bytes a second for the body")
     command.add_argument("--only", action="store_true", help="play: the archive is the whole network; a request it does not hold fails as "
                                                              "with no connection")
+    command.add_argument("--continued", action="store_true", help="play: an app opened again goes on with the answers after those its "
+                                                                  "last process was given, as one session; without it each process of the "
+                                                                  "app begins at the archive's first")
     command = commands.add_parser("flight", help="A flight recorder for an app in a booted Simulator device (TODO T55): a session of it "
                                                  "written down, its touches, its network and its clock, and played into a new "
                                                  "installation so that what happened happens again")
@@ -232,7 +258,8 @@ def arguments(argv=None):
                          help="record BUNDLE [ARGUMENT …]: the flight begun, the network's recording on, and the app opened again with "
                               "the arguments; --minutes=N for how long the recording stays on, --env=NAME=VALUE for a variable of the app's "
                               "environment, which play gives it again. stop FOLDER: the flight ended and written "
-                              "to that new folder, with a copy of the app. play FOLDER: the flight played into the app, its network from "
+                              "to that new folder, with a copy of the app, and the Mac's crash report when a fault ended it. "
+                              "play FOLDER: the flight played into the app, its network from "
                               "the flight alone, its clock set to when the flight began (not with --real-clock), the device's memory of "
                               "a hardware keyboard made the flight's, its touches and keys sent to the device as a finger and a keyboard "
                               "send them; --fresh installs the flight's copy of the app first. end BUNDLE: what play left for the app "
@@ -304,10 +331,34 @@ def interaction_request(args):
 def main():
     args = arguments()
     began = time.clock_gettime(time.CLOCK_UPTIME_RAW)  # when a command began, which a flight being recorded times it by
+    if args.operation != "daily" and not getattr(args, "settle", False) and (args.operation, getattr(args, "action", None)) != ("recorder", "run"):
+        import stats
+        stats.count(args.operation)                   # by name only, for the weekly report where it is sent
     if args.operation == "settings":
         if args.value is not None:
             settings.store(args.name, args.value)
         result = settings.value(args.name) if args.name else settings.load()
+        if args.value is not None and args.name in ("update.auto", "stats.send"):
+            import daily
+            result = {args.name: result, "dailyJob": daily.sync()}       # the job is there while either is on
+        elif args.value is not None and args.name == "simctl.recorder":
+            import recorder
+            result = {args.name: result, "recorderJob": recorder.sync()}
+    elif args.operation == "setup":
+        import set_up
+        result = set_up.setup(args.directory)
+    elif args.operation == "update":
+        import update
+        result = (update.check() if args.check else update.back() if args.back else update.settled() if args.settle else update.update())
+    elif args.operation == "stats":
+        import stats
+        result = stats.send() if args.send else stats.status()
+    elif args.operation == "daily":
+        import daily
+        result = daily.run()
+    elif args.operation == "recorder":
+        import recorder
+        result = recorder.run() if args.action == "run" else recorder.status(args.hours, args.last)
     elif args.operation == "light":
         import simctl
         result = simctl.make_light(args.device, args.level)
@@ -372,7 +423,7 @@ def main():
             udid = state_device.booted(args.device)
             result = network_device.command(udid, args.action, args.what, app=args.app, last=args.last, minutes=args.minutes, method=args.method,
                                             status=args.status, headers=args.header, body=args.body, body_file=args.body_file, after=args.after,
-                                            rate=args.rate, only=args.only, megabytes=args.megabytes)
+                                            rate=args.rate, only=args.only, megabytes=args.megabytes, continued=args.continued)
         except (ValueError, RuntimeError) as error:
             raise SystemExit(f"attrapp network: {error}") from error
     elif args.operation == "flight":
@@ -447,6 +498,13 @@ def main():
                                                                   app=getattr(args, "app", None)), began)
         except (OSError, ValueError) as error:
             print(f"attrapp {args.operation}: done, but the flight being recorded did not get it: {error}", file=sys.stderr)
+    if args.operation == "camera" and result.get("ok"):
+        # The camera's host is the Mac's: what it shows from now on goes into each flight whose app's camera asks it.
+        import flight_device
+        try:
+            flight_device.given_camera(args.port, dict(what=[args.source], position=args.position), began)
+        except (OSError, ValueError) as error:
+            print(f"attrapp camera: shown, but a flight being recorded did not get it: {error}", file=sys.stderr)
     print(json.dumps(result, indent=2))
 
 

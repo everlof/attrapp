@@ -12,8 +12,11 @@
 // configuration's (-[__NSURLSessionLocal _protocolClassesForTask:], read on 8 December 2026). What a rule can do:
 //   answer  a status, headers and a body that the rule gives, with no server
 //   play    the answer that an HTTP archive holds for the same method and URL, as `attrapp network DEVICE har` wrote
-//           it; several answers to one request are given in the order recorded, and the last one again after that.
-//           With `others` set to offline, a request that the archive does not hold fails as with no connection
+//           it; several answers to one request are given in the order recorded, and the last one again after that,
+//           counted in each process of the app from its first, or, where the rule names a file for its `turns` (play
+//           --continued), counted there for every process of the app, so that an app opened again goes on from where
+//           the last left off. With `others` set to offline, a request that the archive does not hold fails as with no
+//           connection
 //   fail    the error that URLSession reports with no connection, at a timeout, for an unknown host, or for a lost or
 //           refused connection
 //   slow    the real request and the real answer, through a session with the app's own configuration and with the
@@ -34,8 +37,11 @@
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <os/lock.h>
+#include <sys/file.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 static NSString *const Own = @"attrapp.network.own";        // marks the library's own load of a request it only slows
 extern BOOL AttrappNetworkReplays(NSURL *url);              // attrapp-replay.m: a recorded web socket's server in the app
@@ -210,8 +216,35 @@ static NSString *SocketKey(NSString *url) {
     return self.entries[key].count > 0;
 }
 
+// Which of COUNT answers is the next, the last again after that: counted in the process, or, with TURNS, in that file
+// of the device's, read and written under its lock, so that every process of the app counts on from the same place.
+- (NSUInteger)take:(NSString *)counted of:(NSUInteger)count turns:(NSString *)turns {
+    @synchronized (self) {
+        int file = turns ? open(turns.fileSystemRepresentation, O_RDWR | O_CREAT, 0644) : -1;
+        if (file < 0) {
+            NSUInteger index = MIN(self.given[counted].unsignedIntegerValue, count - 1);
+            self.given[counted] = @(index + 1);
+            return index;
+        }
+        flock(file, LOCK_EX);
+        NSMutableData *data = [NSMutableData data];
+        char buffer[4096];
+        ssize_t got;
+        while ((got = read(file, buffer, sizeof buffer)) > 0) [data appendBytes:buffer length:(NSUInteger)got];
+        id read = data.length ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
+        NSMutableDictionary *held = [read isKindOfClass:NSDictionary.class] ? [read mutableCopy] : [NSMutableDictionary dictionary];
+        NSUInteger index = MIN([held[counted] isKindOfClass:NSNumber.class] ? [held[counted] unsignedIntegerValue] : 0, count - 1);
+        held[counted] = @(index + 1);
+        NSData *written = [NSJSONSerialization dataWithJSONObject:held options:NSJSONWritingSortedKeys error:NULL];
+        if (written && ftruncate(file, 0) == 0) pwrite(file, written.bytes, written.length, 0);
+        flock(file, LOCK_UN);
+        close(file);
+        return index;
+    }
+}
+
 // The next answer to a request. Where the archive has answers to this very body, it is one of those.
-- (NSDictionary *)next:(NSString *)key body:(NSData *)body {
+- (NSDictionary *)next:(NSString *)key body:(NSData *)body turns:(NSString *)turns {
     NSArray<NSDictionary *> *all = self.entries[key];
     NSString *sent = body.length ? [[NSString alloc] initWithData:body encoding:NSUTF8StringEncoding] : nil;
     NSMutableArray<NSDictionary *> *alike = [NSMutableArray array];
@@ -222,24 +255,15 @@ static NSString *SocketKey(NSString *url) {
     NSArray<NSDictionary *> *from = alike.count ? alike : all;
     NSString *counted = alike.count ? [NSString stringWithFormat:@"%@ %lu", key, (unsigned long)sent.hash] : key;
     if (!from.count) return nil;
-    @synchronized (self) {
-        NSUInteger index = MIN(self.given[counted].unsignedIntegerValue, from.count - 1);
-        self.given[counted] = @(index + 1);
-        return from[index];
-    }
+    return from[[self take:counted of:from.count turns:turns]];
 }
 
 // The messages of the next web socket recorded to a URL: the sockets in the order recorded, the last again after that.
-- (NSArray *)nextSocket:(NSString *)url {
+- (NSArray *)nextSocket:(NSString *)url turns:(NSString *)turns {
     NSString *key = SocketKey(url);
     NSArray<NSArray *> *all = self.sockets[key];
     if (!all.count) return nil;
-    @synchronized (self) {
-        NSString *counted = [@"socket " stringByAppendingString:key];
-        NSUInteger index = MIN(self.given[counted].unsignedIntegerValue, all.count - 1);
-        self.given[counted] = @(index + 1);
-        return all[index];
-    }
+    return all[[self take:[@"socket " stringByAppendingString:key] of:all.count turns:turns]];
 }
 
 @end
@@ -381,7 +405,7 @@ NSArray *AttrappNetworkRecordedSocket(NSURLRequest *request, NSDictionary **play
         if (verb && [verb caseInsensitiveCompare:method] != NSOrderedSame) continue;
         if (!Fits(Text(rule[@"url"]), url)) continue;
         if (![rule[@"kind"] isEqual:@"play"]) return nil;
-        NSArray *messages = [[AttrappArchive at:Text(rule[@"archive"])] nextSocket:url];
+        NSArray *messages = [[AttrappArchive at:Text(rule[@"archive"])] nextSocket:url turns:Text(rule[@"turns"])];
         if (messages) {
             if (played) *played = rule;
             return messages;
@@ -721,7 +745,8 @@ void AttrappNetworkWritePlayedSocket(NSURLRequest *request, NSDictionary *rule, 
     NSMutableDictionary<NSString *, NSString *> *fields = [NSMutableDictionary dictionary];
     NSData *body = nil;
     if ([self.rule[@"kind"] isEqual:@"play"]) {
-        NSDictionary *entry = Opens(self.request) ? nil : [[AttrappArchive at:Text(self.rule[@"archive"])] next:KeyOf(self.request) body:self.sent];
+        NSDictionary *entry = Opens(self.request) ? nil : [[AttrappArchive at:Text(self.rule[@"archive"])] next:KeyOf(self.request) body:self.sent
+                                                                                                           turns:Text(self.rule[@"turns"])];
         NSDictionary *recorded = entry[@"response"];
         if (![recorded isKindOfClass:NSDictionary.class]) {     // not in the archive, or the archive is gone
             NSError *error = Failure([self.rule[@"others"] isEqual:@"offline"] ? @"offline" : @"lost", self.request.URL);

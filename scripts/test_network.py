@@ -33,9 +33,13 @@ class Device(unittest.TestCase):
         self.calls, self.log = [], []
         self.app = tempfile.TemporaryDirectory()
         (pathlib.Path(self.app.name) / "Info.plist").write_bytes(plistlib.dumps(dict(CFBundleExecutable="Fetch")))
-        patcher = mock.patch.object(network_device.xctest, "simctl", side_effect=self.simctl)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        devices = tempfile.TemporaryDirectory()
+        self.addCleanup(devices.cleanup)
+        self.devices = pathlib.Path(devices.name)
+        for patcher in (mock.patch.object(network_device.xctest, "simctl", side_effect=self.simctl),
+                        mock.patch.object(network_device.xctest, "SIMULATORS", self.devices)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.addCleanup(self.app.cleanup)
 
     def simctl(self, *arguments, limit=300):
@@ -45,6 +49,50 @@ class Device(unittest.TestCase):
         if arguments[2:4] == ("log", "show"):
             return answered("".join(json.dumps(line) + "\n" for line in self.log) + '{"count": 0, "finished": 1}\n')
         return answered()
+
+    def ahead(self, seconds, app="dev.example.fetch"):
+        """An app's clock SECONDS ahead, as `attrapp clock DEVICE --app APP shift` keeps it."""
+        state = self.devices / "UDID/data/Library/attrapp/clock.json"
+        state.parent.mkdir(parents=True, exist_ok=True)
+        state.write_text(json.dumps(dict(apps={app: dict(offset=float(seconds), anchor=0, rate=1.0, zone=None)})) + "\n")
+
+    def dates(self):
+        """The dates written to CFNetwork's preference, in seconds from now."""
+        return [round(datetime.datetime.strptime(call[7], "%Y-%m-%d %H:%M:%S %z").timestamp() - time.time()) for call in self.calls
+                if call[2:6] == ("defaults", "write", "com.apple.CFNetwork", "har-capture-global")]
+
+    def test_on_dates_the_recording_to_reach_an_apps_clock_that_is_ahead_and_off_forgets_when_it_ends(self):
+        recording = self.devices / "UDID/data/Library/attrapp/network/recording.json"
+        self.assertNotIn("dated", network_device.record("UDID", True, minutes=60))
+        self.assertAlmostEqual(self.dates()[0], 3600, delta=5)
+        self.assertAlmostEqual(json.loads(recording.read_text())["until"] - time.time(), 3600, delta=5)
+        # CFNetwork in an app a day ahead compares the date with its own clock (clockhar-probe-1).
+        self.ahead(86400)
+        self.calls.clear()
+        self.assertIn("dated", network_device.record("UDID", True, minutes=60))
+        self.assertAlmostEqual(self.dates()[0], 86400 + 3600, delta=5)
+        self.assertAlmostEqual(json.loads(recording.read_text())["until"] - time.time(), 3600, delta=5)
+        network_device.record("UDID", False)
+        self.assertFalse(recording.exists())
+
+    def test_a_recording_is_dated_again_for_the_clocks_as_they_are_until_it_ends(self):
+        self.assertIsNone(network_device.redate("UDID"))
+        self.assertEqual(self.calls, [])
+        network_device.record("UDID", True, minutes=60)
+        self.ahead(86400)
+        self.calls.clear()
+        self.assertIsNotNone(network_device.redate("UDID"))
+        self.assertAlmostEqual(self.dates()[0], 86400 + 3600, delta=5)
+        self.assertEqual(self.calls[-1][2:], ("notifyutil", "-p", "com.apple.CFNetwork.har-capture-update"))
+        # One that has ended by the Mac's clock is left alone, and so is one turned off.
+        (self.devices / "UDID/data/Library/attrapp/network/recording.json").write_text(json.dumps(dict(until=time.time() - 1)) + "\n")
+        self.calls.clear()
+        self.assertIsNone(network_device.redate("UDID"))
+        network_device.record("UDID", True, minutes=60)
+        network_device.record("UDID", False)
+        self.calls.clear()
+        self.assertIsNone(network_device.redate("UDID"))
+        self.assertEqual(self.calls, [])
 
     def test_on_sets_the_preference_turns_the_category_on_and_tells_cfnetwork(self):
         network_device.record("UDID", True)
@@ -282,6 +330,17 @@ class Rules(unittest.TestCase):
         (self.given / "not.har").write_text("not json")
         with self.assertRaises(ValueError):
             network_device.play(self.home, self.given / "not.har")
+
+    def test_a_continued_archive_counts_its_answers_in_the_device_and_goes_with_its_rule(self):
+        answered = dict(request=dict(method="GET", url="https://api.example.com/items"), response=dict(status=200, content=dict(text="[]")))
+        each_process = network_device.play(self.home, self.archive([answered]))
+        self.assertNotIn("turns", each_process)
+        continued = network_device.play(self.home, self.archive([answered]), only=True, continued=True)
+        # The count is there before the rule is, so that no request is counted in its process alone.
+        self.assertEqual((continued["turns"], pathlib.Path(continued["turns"]).read_text()), (str(self.home / "turns-2.json"), "{}\n"))
+        self.assertEqual(self.held()[0]["turns"], continued["turns"])
+        network_device.clear(self.home)
+        self.assertFalse(pathlib.Path(continued["turns"]).exists())
 
     def test_a_recorded_web_socket_is_played_from_its_messages_and_its_upgrade_is_no_answer(self):
         answered = dict(request=dict(method="GET", url="https://api.example.com/items"), response=dict(status=200, content=dict(text="[]")))

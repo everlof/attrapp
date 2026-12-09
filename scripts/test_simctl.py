@@ -197,6 +197,22 @@ class Folders(unittest.TestCase):
 
 
 class SettingsTests(Folders):
+    def test_concurrent_choices_are_all_kept(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        names = [f"choice{number}" for number in range(16)]
+        settings.SHARED.write_text(json.dumps(dict.fromkeys(names, False)))
+        ready = Barrier(len(names))
+
+        def choose(name):
+            ready.wait(timeout=5)
+            return settings.store(name, "true")
+
+        with ThreadPoolExecutor(max_workers=len(names)) as workers:
+            self.assertEqual(list(workers.map(choose, names)), [True] * len(names))
+        self.assertEqual(settings.read(settings.LOCAL), dict.fromkeys(names, True))
+        self.assertEqual(list(settings.LOCAL.parent.glob(settings.LOCAL.name + ".*.tmp")), [])
+
     def test_this_macs_choices_sit_on_top_of_the_tracked_defaults(self):
         settings.LOCAL.write_text(json.dumps(dict(device="iPhone 17", simctl=dict(override=True))))
         self.assertEqual((settings.value("device"), settings.value("simctl.override"), settings.value("simctl.seconds")),
@@ -269,6 +285,29 @@ class StandInTests(Folders):
         self.assertTrue((folder / "xcrun").exists())
         self.assertFalse(settings.value("simctl.override"))
 
+    def test_this_copys_stand_in_is_written_again_where_its_script_changed(self):
+        folder = self.root / "bin"
+        simctl.manage("install", folder)
+        script = folder / "xcrun"
+        self.assertIs(simctl.refresh(folder), False)                                 # as this copy writes it: left alone
+        script.write_text(simctl.stand_in() + "# a line of an older attrapp's\n")
+        simctl.manage("install", folder)                                             # install writes it again, as an update does
+        self.assertEqual(script.read_text(), simctl.stand_in())
+        self.assertTrue(os.access(script, os.X_OK))
+        python = self.root / "real-xcrun"                                            # a Python that is there is kept
+        script.write_text(simctl.stand_in(python=python) + "# older\n")
+        self.assertIs(simctl.refresh(folder), True)
+        self.assertEqual(script.read_text(), simctl.stand_in(python=python))
+        script.write_text(simctl.stand_in(python="/nowhere/python3"))                # one that is gone is not
+        self.assertIs(simctl.refresh(folder), True)
+        self.assertEqual(script.read_text(), simctl.stand_in())
+        elsewhere = simctl.stand_in(attrapp=self.root / "another copy/bin/attrapp") + "# older\n"
+        script.write_text(elsewhere)                                                 # another copy's stand-in is that copy's
+        self.assertIsNone(simctl.refresh(folder))
+        simctl.manage("install", folder)
+        self.assertEqual(script.read_text(), elsewhere)
+        self.assertEqual(sorted(path.name for path in folder.iterdir()), ["xcrun"])
+
 
 class DeviceTests(Folders):
     def setUp(self):
@@ -290,6 +329,76 @@ class DeviceTests(Folders):
             CFBundleURLTypes=[dict(CFBundleURLSchemes=["Example"])])))
         simctl.write_json(folder / "install.json", dict(bundleIdentifier=bundle, app=str(folder / "copy-1/Example.app"), name="Example", **values))
         return folder
+
+    def test_preview_domains_keep_the_whole_device_and_bundle_identity(self):
+        other = PRO[:-1] + "6"
+        bundles = ("com.example.app", "com.example-app", "com.example_app", "com.Example.app")
+        domains = {simctl.identifier(udid, bundle) for udid in (PRO, other) for bundle in bundles}
+        self.assertEqual(len(domains), 8)
+        self.assertNotEqual(simctl.shared_domain(PRO), simctl.shared_domain(other))
+        self.assertEqual(simctl.label(PRO.lower(), bundles[0]), simctl.label(PRO, bundles[0]))
+
+    @unittest.skipUnless(PREVIEW, "this copy of attrapp has no preview")
+    def test_failed_conversion_keeps_the_installed_preview_and_its_process(self):
+        import app_bundle
+        import convert_app
+        simctl.dispatch(["boot", PRO])
+        folder = self.install()
+        previous = simctl.installed(PRO, "com.example.app")
+        source = self.root / "Example.app"
+        source.mkdir()
+        (source / "Info.plist").write_bytes(plistlib.dumps(dict(CFBundleIdentifier="com.example.app")))
+        app = types.SimpleNamespace(backend="catalyst", prepared=False, binary=source / "Example")
+        with patch.object(app_bundle, "detect", return_value=app), patch.object(convert_app, "convert", side_effect=ValueError("conversion failed")), \
+                patch.object(simctl, "stop") as stop:
+            self.assertIn("conversion failed", str(self.failure("install", PRO, str(source))))
+        stop.assert_not_called()
+        self.assertEqual(simctl.installed(PRO, "com.example.app"), previous)
+        self.assertTrue((folder / "copy-1/Example.app/Contents/Info.plist").exists())
+
+    @unittest.skipUnless(PREVIEW, "this copy of attrapp has no preview")
+    def test_reinstall_migrates_legacy_preferences_only_after_preparation_succeeds(self):
+        import app_bundle
+        import convert_app
+        simctl.dispatch(["boot", PRO])
+        folder = self.install()
+        previous = simctl.identifier(PRO, "com.example.app")
+        source = self.root / "Example.app"
+        source.mkdir()
+        (source / "Info.plist").write_bytes(plistlib.dumps(dict(CFBundleIdentifier="com.example.app")))
+        app = types.SimpleNamespace(backend="catalyst", prepared=False, binary=source / "Example")
+
+        def converted(source, label, main_only, into, report):
+            (into / "Example.app").mkdir(parents=True)
+            return dict(app=str(into / "Example.app"), binary=str(into / "Example.app/Example"), omitted=[])
+
+        with patch.object(app_bundle, "detect", return_value=app), patch.object(convert_app, "convert", side_effect=converted), \
+                patch.object(simctl, "stop"), patch.object(simctl, "exported", return_value=dict(saved=True)) as exported, \
+                patch.object(simctl.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run:
+            simctl.dispatch(["install", PRO, str(source)])
+        exported.assert_called_once_with(previous)
+        current = simctl.identifier(PRO, "com.example.app")
+        self.assertNotEqual(current, previous)
+        self.assertEqual(current, "dev.scratch.simulacrum.imported." + simctl.label(PRO, "com.example.app"))
+        self.assertEqual(run.call_args.args[0], [simctl.DEFAULTS, "import", current, "-"])
+        self.assertEqual(plistlib.loads(run.call_args.kwargs["input"]), dict(saved=True))
+        self.assertFalse((folder / "copy-1").exists())
+
+    @unittest.skipUnless(PREVIEW, "this copy of attrapp has no preview")
+    def test_existing_devices_migrate_global_preferences_once(self):
+        simctl.dispatch(["boot", PRO])
+        path = simctl.DEVICES / PRO / "device.json"
+        state = simctl.read_json(path)
+        state.pop("isolatedDefaults")
+        simctl.write_json(path, state)
+        with patch.object(simctl, "exported", side_effect=[dict(AppleLanguages=["sv"]), {}]) as exported, \
+                patch.object(simctl.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run:
+            simctl.target(PRO)
+            simctl.target(PRO)
+        self.assertEqual(exported.call_count, 2)
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(run.call_args.args[0], [simctl.DEFAULTS, "import", simctl.shared_domain(PRO), "-"])
+        self.assertTrue(simctl.read_json(path)["isolatedDefaults"])
 
     @unittest.skipUnless(PREVIEW, "this copy of attrapp has no preview")
     def test_profiles_are_the_ones_the_driver_draws(self):
@@ -385,7 +494,7 @@ class DeviceTests(Folders):
                 (["log", "stream", "--predicate", 'subsystem == "x"', "--level", "debug"],
                  ("/usr/bin/log", ["log", "stream", "--predicate", '(subsystem == "x") AND process IN {"Example"}', "--level", "debug"])),
                 (["defaults", "write", "com.example.app", "greeting", "hello"], (simctl.DEFAULTS, ["defaults", "write", domain, "greeting", "hello"])),
-                (["defaults", "read", "se.not.installed"], (simctl.DEFAULTS, ["defaults", "read", "dev.scratch.simulacrum.imported.sim-11111111-se-not-installed"])),
+                (["defaults", "read", "se.not.installed"], (simctl.DEFAULTS, ["defaults", "read", simctl.identifier(PRO, "se.not.installed")])),
                 (["/usr/bin/notifyutil", "-p", "com.example.ping"], ("/usr/bin/notifyutil", ["notifyutil", "-p", "com.example.ping"]))):
             with self.subTest(arguments=arguments), self.assertRaises(Executed) as raised:
                 simctl.dispatch(["spawn", PRO, *arguments])
@@ -393,7 +502,7 @@ class DeviceTests(Folders):
         self.calls.clear()
         self.assertEqual(simctl.dispatch(["spawn", PRO, "defaults", "write", "-g", "AppleLanguages", "-array", "sv"]), 0)
         self.assertEqual(simctl.dispatch(["spawn", PRO, "defaults", "read", "-g", "AppleLanguages"]), 0)
-        shared = "dev.scratch.simulacrum.device.11111111"
+        shared = "dev.scratch.simulacrum.device." + PRO.lower()
         self.assertEqual(self.calls, [[simctl.DEFAULTS, "write", shared, "AppleLanguages", "-array", "sv"],
                                       [simctl.DEFAULTS, "write", domain, "AppleLanguages", "-array", "sv"],
                                       [simctl.DEFAULTS, "read", shared, "AppleLanguages"]])
@@ -435,7 +544,7 @@ class DeviceTests(Folders):
         self.assertIsNone(simctl.preview(PRO))
         # Its preferences live with the Mac, under the copy's identifier.
         self.assertEqual(self.calls, [[simctl.DEFAULTS, "delete", "dev.scratch.simulacrum.imported.sim-11111111-com-example-app"],
-                                      [simctl.DEFAULTS, "delete", "dev.scratch.simulacrum.device.11111111"]])
+                                      [simctl.DEFAULTS, "delete", "dev.scratch.simulacrum.device." + PRO.lower()]])
         simctl.dispatch(["boot", PRO])
         self.install()
         self.calls.clear()
@@ -879,6 +988,43 @@ class SharedTests(Folders):
         self.assertTrue(second["app"] != first["app"] and not Path(first["app"]).exists() and Path(second["app"]).is_dir())
         self.assertEqual((self.host.processes, second["pids"], kept.read_text()), ({}, [pid], "mine"))
 
+    def test_failed_shared_preparation_keeps_the_installed_app_running(self):
+        self.boot(ONE)
+        previous, _ = self.install(ONE)
+        pid = self.launched(ONE, "com.example.app")
+        with patch.object(simctl, "served_home", side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(simctl.Failure, "disk full"):
+                self.install(ONE)
+        self.assertEqual(simctl.installed(ONE, "com.example.app")["app"], previous["app"])
+        self.assertTrue(Path(previous["app"]).exists())
+        self.assertIn(pid, self.host.processes)
+
+    def test_failed_promotion_steps_remain_pending_and_retry_only_unfinished_work(self):
+        self.boot(ONE)
+        entry, _ = self.install(ONE)
+        path = simctl.DEVICES / ONE / simctl.PROMOTION
+        for failed in ("bootstatus", "cp", "install", "launch"):
+            with self.subTest(step=failed):
+                simctl.write_json(path, dict(apps=[entry["app"]], front="com.example.app"))
+                called = []
+
+                def run(arguments, **options):
+                    step = "cp" if arguments[0] == "/bin/cp" else arguments[2]
+                    called.append(step)
+                    return subprocess.CompletedProcess(arguments, 7 if step == failed else 0, stdout="", stderr="step failed")
+
+                with patch.object(simctl.subprocess, "run", side_effect=run):
+                    with self.assertRaisesRegex(simctl.Failure, "step failed"):
+                        simctl.finish_promotion(ONE, boot=True)
+                self.assertEqual(called[-1], failed)
+                self.assertEqual(simctl.read_json(path)["apps"], [] if failed == "launch" else [entry["app"]])
+                called.clear()
+                with patch.object(simctl.subprocess, "run", side_effect=lambda arguments, **options:
+                                  called.append("cp" if arguments[0] == "/bin/cp" else arguments[2]) or subprocess.CompletedProcess(arguments, 0)):
+                    simctl.finish_promotion(ONE, boot=True)
+                self.assertEqual(called, ["bootstatus", "launch"] if failed == "launch" else ["bootstatus", "cp", "install", "launch"])
+                self.assertFalse(path.exists())
+
     def test_an_app_that_did_not_start_says_so_and_names_the_simulator(self):
         self.boot(ONE)
         self.install(ONE)
@@ -1190,6 +1336,26 @@ class HostTests(unittest.TestCase):
     def job(self, udid):
         return shared_device.SIMULATORS / udid / "data/Library/LaunchDaemons/dev.scratch.simulacrum.homescreen.plist"
 
+    def test_a_failed_or_cancelled_scene_request_ends_the_unclaimed_processes(self):
+        for error in (RuntimeError("socket closed"), OSError("connection failed"), KeyboardInterrupt()):
+            with self.subTest(error=type(error).__name__), \
+                    patch.object(shared_device.subprocess, "Popen", return_value=types.SimpleNamespace(pid=43)) as spawn, \
+                    patch.object(shared_device, "running", return_value=42), patch.object(shared_device, "ask", side_effect=error), \
+                    patch.object(shared_device, "end") as end:
+                with self.assertRaises(type(error)):
+                    shared_device.start(dict(udid=HOSTED), self.root / "Example", [], self.root / "home", {},
+                                        self.root / "out", self.root / "err")
+                spawn.assert_called_once()
+                end.assert_called_once_with(42, 43)
+
+    def test_a_ready_scene_keeps_its_processes_for_the_caller(self):
+        with patch.object(shared_device.subprocess, "Popen", return_value=types.SimpleNamespace(pid=43)), \
+                patch.object(shared_device, "running", return_value=42), patch.object(shared_device, "ask", return_value=dict(apps=[42])), \
+                patch.object(shared_device, "end") as end:
+            self.assertEqual(shared_device.start(dict(udid=HOSTED), self.root / "Example", [], self.root / "home", {},
+                                                self.root / "out", self.root / "err"), (42, 43))
+        end.assert_not_called()
+
     def state(self, udid, state):
         folder = shared_device.SIMULATORS / udid
         folder.mkdir(parents=True, exist_ok=True)
@@ -1500,6 +1666,19 @@ class LightTests(Folders):
         self.assertFalse(light_device.home_job(PRO, lab).exists())
         call = journal.calls()[-1]
         self.assertEqual((call["light"], call["lightError"]), ("whole", "disk full"))
+
+    def test_light_off_restores_the_original_switches_after_reapplication(self):
+        self.simulator(PRO, "Work phone", "iPhone-18-Pro")
+        switches = light_device.switches(PRO)
+        switches.parent.mkdir(parents=True)
+        original = plistlib.dumps({"com.example.own": True, "com.example.enabled": False}, fmt=plistlib.FMT_BINARY)
+        switches.write_bytes(original)
+        light_device.apply(PRO, "slim")
+        light_device.apply(PRO, "slim")
+        self.assertNotEqual(switches.read_bytes(), original)
+        self.assertTrue(light_device.remove(PRO))
+        self.assertEqual(switches.read_bytes(), original)
+        self.assertIsNone(light_device.state(PRO))
 
     def test_a_home_job_left_without_a_record_is_taken_away(self):
         lab = types.SimpleNamespace(HOME_IDENTIFIER="dev.home", LAZY_LABEL="lab.lazy.")

@@ -115,6 +115,17 @@ class Device(unittest.TestCase):
                                        "SignificantTimeChangeNotification")])
         self.assertEqual(done["posted"], ["clock", "zone", "significant"])
 
+    def test_a_recording_of_the_networks_is_dated_again_to_reach_a_clock_moved_ahead(self):
+        recording = self.folder / "UDID/data/Library/attrapp/network/recording.json"
+        recording.parent.mkdir(parents=True)
+        recording.write_text(json.dumps(dict(until=time.time() + 3600)) + "\n")
+        clock_device.change("UDID", ["shift", "+1d"], app="dev.example.app")
+        written = [call for call in self.calls if call[2:6] == ("defaults", "write", "com.apple.CFNetwork", "har-capture-global")]
+        self.assertEqual(len(written), 1)
+        self.assertAlmostEqual(datetime.datetime.strptime(written[0][7], "%Y-%m-%d %H:%M:%S %z").timestamp() - time.time(), 86400 + 3600, delta=5)
+        self.assertEqual(self.calls[-1], ("spawn", "UDID", "notifyutil", "-p", "com.apple.CFNetwork.har-capture-update"))
+        self.assertAlmostEqual(clock_device.latest("UDID", 1000.0) - 1000.0, 86400, delta=2)
+
     def test_a_rate_alone_is_a_clock_change(self):
         clock_device.change("UDID", ["rate", "60"])
         self.assertEqual(self.calls[-1], ("spawn", "UDID", "notifyutil", "-p", "com.apple.system.clock_set", "-p", "SignificantTimeChangeNotification"))

@@ -100,6 +100,9 @@ These numbers, the ones above and the landing page's all come from [measurements
   regular Simulator; after `attrapp settings simctl.lightPermissionAnswer allow` one nobody answers within
   10 seconds is allowed.
 - Notifications as banners: a tap opens the app, a swipe takes one away.
+- Appium's XCUITest driver. A session whose `appium:language` changes the device's language also needs
+  `appium:skipSyncUiDialogTranslation: true`: without it Appium restarts SpringBoard and akd, which an
+  almost-empty device does not run, and the session fails as it starts.
 - The home button, switching to Settings and back, opening a URL.
 
 Not there: the home screen's icons and widgets, and the app switcher. `simctl openurl` sometimes asks
@@ -134,22 +137,19 @@ does not have them yet.
 
 ## Quick start
 
+An agent that sets this up for someone: read [AGENTS.md](AGENTS.md) first.
+
 You need an Apple silicon Mac, Xcode 27.2 with its iOS 27.2 Simulator runtime, and Python 3.11 or later.
 Light devices have run on no other runtime yet: on another, every device stays a whole Simulator.
 
 ```sh
 git clone https://github.com/everlof/attrapp.git && cd attrapp
-mkdir -p ~/.local/bin && ln -s "$PWD/bin/attrapp" ~/.local/bin/attrapp
+bin/attrapp setup                                         # light devices for every agent on the Mac
 python3 -m unittest discover -s scripts -p 'test_*.py'   # optional: tests this copy with your Python
 ```
 
-Light devices for every agent on the Mac:
-
-```sh
-attrapp simctl install                # an xcrun stand-in in ~/.local/bin; it writes each simctl call down and hands it on
-attrapp settings simctl.light empty   # from now on a new iPhone boots almost empty
-```
-
+`setup` links `attrapp` into `~/.local/bin`, puts an xcrun stand-in there that writes each simctl call down and
+hands it on, has every new iPhone boot almost empty, and says what is left to do. It writes into no shell file:
 `~/.local/bin` has to come before `/usr/bin` on `PATH`. With zsh that takes a line in two files, since in Terminal
 macOS's `path_helper` puts `/usr/bin` back in front of what `~/.zshenv` set:
 
@@ -159,6 +159,18 @@ echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zprofile   # Terminal's
 ```
 
 Open a new Terminal window and restart the app your agents run in; `attrapp health` should then say `well`.
+
+Keeping it up to date and telling the project how it does are both off until you turn them on:
+
+```sh
+attrapp update                        # bring this copy up to date; the new one's unit tests run on this Mac first
+attrapp settings update.auto true     # do that by itself, once a day
+attrapp settings stats.send true      # send the project a weekly report: what `attrapp health --report` prints
+```
+
+A report holds counts and versions, no path, name or command line, and the collector it goes to keeps no IP address
+([collector/](collector/README.md)). Either setting puts a daily job in place, which macOS lists under Login Items;
+turning both off takes it away.
 
 After that nothing changes for an agent, or for you:
 

@@ -268,6 +268,7 @@ static NSDictionary *PedometerWords(CMPedometerData *data) {
     late = dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
     said[@"activityQuery"] = late ? @"no answer in 5 s" : activities;
     said[@"uptime"] = @(Round(NSProcessInfo.processInfo.systemUptime, 3));
+    said[@"now"] = @(Round(NSDate.date.timeIntervalSince1970, 3));          // the process's own clock, which attrapp's may move
     said[@"seconds"] = @(seconds);
     return said;
 }

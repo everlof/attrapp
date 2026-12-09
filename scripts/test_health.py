@@ -204,6 +204,33 @@ class FindingsTests(unittest.TestCase):
         found = health.findings(data=gathered([call("list")], devices))
         self.assertEqual(found["verdict"], "look")
         self.assertEqual(found["findings"][0]["aroundFor"], {"A phone": 20, "no device": 6})
+        # The lab's journeys run /usr/bin/xcrun by its path on purpose, for its own devices.
+        lab = dict(lists, simctl=dict(connected=30, throughTheStandIn=4, around=26, aroundFor={"SIMULACRUM NETWORK": 20, "no device": 6}))
+        found = health.findings(data=gathered([call("list")], lab))
+        self.assertEqual((found["verdict"], [each["weight"] for each in found["findings"]]), ("well", ["note"]))
+        self.assertIn("20 of them for the lab's own devices", found["findings"][0]["seen"])
+        self.assertIn("and 0 for another device", found["findings"][0]["seen"])
+
+    def test_apple_tools_that_cannot_run_are_broken_and_said_first(self):
+        data = gathered([call("list")], installed=False)
+        data["xcode"] = dict(developer="/Library/Developer/CommandLineTools", chosenBy="xcode-select", simctl=False, app="/Library", licenseAgreed=None)
+        found = health.findings(data=data)
+        self.assertEqual(found["verdict"], "broken")
+        self.assertIn("where there is no simctl: the Command Line Tools' folder", found["findings"][0]["seen"])
+        self.assertIn("`sudo xcode-select --switch /Applications/Xcode.app`", found["findings"][0]["do"])
+        self.assertIn("The Mac's owner", found["findings"][0]["do"])
+        self.assertIn("There is no stand-in", found["findings"][1]["seen"])
+        data = gathered([call("list")])
+        data["xcode"] = dict(developer="/Applications/Xcode.app/Contents/Developer", chosenBy="xcode-select", simctl=True, app="/Applications/Xcode.app",
+                             licenseAgreed=False)
+        found = health.findings(data=data)
+        self.assertEqual(found["verdict"], "broken")
+        self.assertIn("license of the Xcode at /Applications/Xcode.app has not been agreed to", found["findings"][0]["seen"])
+        self.assertIn("`sudo xcodebuild -license`", found["findings"][0]["do"])
+        self.assertIn("not an agent's", found["findings"][0]["do"])
+        for told in (True, None):                     # agreed to, or not to be told: nothing is said
+            data["xcode"]["licenseAgreed"] = told
+            self.assertEqual(health.findings(data=data)["verdict"], "well")
 
     def test_a_whole_simulator_that_runs_is_named(self):
         booted = [dict(name="A phone", level="whole", megabytes=6100.0, processes=210), dict(name="Light", level="empty", megabytes=500.0, processes=30)]
@@ -211,6 +238,65 @@ class FindingsTests(unittest.TestCase):
         self.assertEqual(found["verdict"], "well")
         self.assertIn("A phone 6.1 GB", found["findings"][0]["seen"])
         self.assertEqual(len(found["runningNow"]), 2)
+
+
+class XcodeTests(unittest.TestCase):
+    """The Developer folder and Xcode's license, from files the test writes. The license's cases were put to Xcode
+    27.2's own DVTLicenseAgreement, and each answer here is the one it gave."""
+
+    def agreed(self, kind, accepted, version="27.2"):
+        with tempfile.TemporaryDirectory() as folder:
+            contents = pathlib.Path(folder) / "Xcode.app/Contents"
+            (contents / "Resources").mkdir(parents=True)
+            (contents / "Resources/LicenseInfo.plist").write_bytes(plistlib.dumps(dict(licenseID="EA2002", licenseType=kind)))
+            (contents / "version.plist").write_bytes(plistlib.dumps(dict(CFBundleShortVersionString=version)))
+            path = pathlib.Path(folder) / "com.apple.dt.Xcode.plist"
+            if accepted is not None:
+                path.write_bytes(plistlib.dumps(accepted))
+            return health.license_agreed(contents, path)
+
+    def test_a_license_is_agreed_to_as_xcodes_own_agreement_decides(self):
+        def last(kind, license, version=None):
+            return {**({f"IDELast{kind}LicenseAgreedTo": license} if license else {}),
+                    **({f"IDEXcodeVersionForAgreedTo{kind}License": version} if version else {})}
+
+        for kind, accepted, version, answer in (
+                ("GM", last("GM", "EA2002", "27.2"), "27.2", True), ("GM", last("GM", "EA2002", "26.0"), "27.2", True),
+                ("GM", last("GM", "EA2002"), "27.2", True),                                  # its own license, with any version or none
+                ("GM", last("GM", "EA1910", "26.0"), "27.2", False), ("GM", last("GM", "EA2003", "27.2"), "27.2", False),
+                ("GM", last("GM", "EA2003", "27.3"), "27.2", True), ("GM", last("GM", "EA1910", "28.0"), "27.2", True),   # agreed with a newer Xcode
+                ("GM", last("GM", "EA1910"), "27.2", False), ("GM", {}, "27.2", False), ("GM", None, "27.2", False),
+                ("GM", last("Beta", "EA2002", "27.2"), "27.2", True), ("GM", last("Beta", "EA1910", "28.0"), "27.2", False),
+                ("GM", last("PTR", "EA2002", "27.2"), "27.2", False), ("Beta", last("GM", "EA2002", "27.2"), "27.2", True),
+                ("Beta", last("GM", "EA1910", "28.0"), "27.2", False), ("Beta", {}, "27.2", False),
+                ("GM", {**last("GM", "EA1910", "26.0"), **last("Beta", "EA2002", "27.2")}, "27.2", True),
+                ("GM", last("GM", "EA2003", "27.10"), "27.9", True), ("GM", last("GM", "EA2003", "27.2.0"), "27.2", True),
+                ("GM", last("GM", "EA2003", "27.2"), "27.2.0", False), ("GM", last("GM", "EA2003", "x"), "27.2", True),
+                ("GM", {**last("GM", "EA1910", "28.0"), **last("PTR", "EA1910", "27.2")}, "27.2", False),  # a GM Xcode goes by PTR's version first
+                ("GM", {**last("GM", "EA1910", "27.0"), **last("PTR", None, "28.0")}, "27.2", True),
+                ("Beta", last("Beta", None, "27.10"), "27.3", True), ("Beta", last("PTR", None, "28.0"), "27.2", False),
+                ("PTR", {}, "27.2", None)):                                                 # a kind Xcode itself refuses
+            with self.subTest(kind=kind, accepted=accepted, version=version):
+                self.assertIs(self.agreed(kind, accepted, version), answer)
+        with tempfile.TemporaryDirectory() as folder:                                       # the Command Line Tools have none
+            self.assertIsNone(health.license_agreed(pathlib.Path(folder), pathlib.Path(folder) / "none.plist"))
+
+    def test_the_developer_folder_is_developer_dirs_and_else_xcode_selects(self):
+        with tempfile.TemporaryDirectory() as folder:
+            link, developer = pathlib.Path(folder) / "xcode_select_link", pathlib.Path(folder) / "Xcode.app/Contents/Developer"
+            (developer / "usr/bin").mkdir(parents=True)
+            with mock.patch.object(health, "SELECTED", link), mock.patch.dict(health.os.environ, {"DEVELOPER_DIR": ""}):
+                self.assertEqual(health.developer_folder(), (None, None))                   # never chosen: not guessed at
+                self.assertIsNone(health.xcode_state())
+                link.symlink_to(developer)
+                self.assertEqual(health.developer_folder(), (developer.resolve(), "xcode-select"))
+                self.assertFalse(health.xcode_state()["simctl"])
+                (developer / "usr/bin/simctl").write_text("")
+                state = health.xcode_state()
+                self.assertEqual((state["simctl"], state["app"], state["licenseAgreed"]), (True, str((pathlib.Path(folder) / "Xcode.app").resolve()), None))
+                for chosen in (pathlib.Path(folder) / "Xcode.app", developer):
+                    with mock.patch.dict(health.os.environ, {"DEVELOPER_DIR": str(chosen)}):
+                        self.assertEqual(health.developer_folder(), (developer.resolve(), "DEVELOPER_DIR"))
 
 
 class BundleTests(unittest.TestCase):

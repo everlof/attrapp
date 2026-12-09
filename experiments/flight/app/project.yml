@@ -30,6 +30,17 @@ targets:
         CFBundleURLTypes:
           - CFBundleURLName: dev.scratch.simulacrum.flight
             CFBundleURLSchemes: [attrappflight]
+        # Why it would ask, which an app that uses these has: without its own, locationd takes a location answer back
+        # as soon as the app connects to it (flight-perms-3).
+        NSLocationWhenInUseUsageDescription: The flight recorder's fixture says what it was told of its permissions.
+        NSLocationAlwaysAndWhenInUseUsageDescription: The flight recorder's fixture says what it was told of its permissions.
+        NSContactsUsageDescription: The flight recorder's fixture says what it was told of its permissions.
+        NSCalendarsFullAccessUsageDescription: The flight recorder's fixture says what it was told of its permissions.
+        NSPhotoLibraryUsageDescription: The flight recorder's fixture says what it was told of its permissions.
+        NSMotionUsageDescription: The flight recorder's fixture says what it was told of its permissions.
+        NSMicrophoneUsageDescription: The flight recorder's fixture says what it heard when it opened.
+        NFCReaderUsageDescription: The flight recorder's fixture says what the tag near it held when it opened.
+        NSBluetoothAlwaysUsageDescription: The flight recorder's fixture follows a heart-rate strap.
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.scratch.simulacrum.flight

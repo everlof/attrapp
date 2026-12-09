@@ -204,6 +204,20 @@ def device():
     return (found[0]["udid"], found[0]["state"]) if found else (None, None)
 
 
+# Launch jobs as parsed, by file and its last change: the runtime's thousand are read each time a device is made light,
+# and a process that makes many, as the recorder does, need not parse them again (recorder.md).
+_JOBS = {}
+
+
+def launch_job(path):
+    """A launch job's plist, parsed once for as long as its file stays as it is. What it returns is not to be changed."""
+    found = path.stat()
+    key = (str(path), found.st_mtime_ns, found.st_size)
+    if key not in _JOBS:
+        _JOBS[key] = plistlib.loads(path.read_bytes())
+    return _JOBS[key]
+
+
 def jobs(udid):
     """Every launch job the runtime and the device define: {label: program}.
 
@@ -217,7 +231,7 @@ def jobs(udid):
     for folder in (root / "System/Library/LaunchDaemons", root / "System/Library/LaunchAgents", root / "System/Library/LaunchAngels", data / "Library/LaunchDaemons"):
         for path in sorted(folder.glob("*.plist")) if folder.exists() else []:
             try:
-                job = plistlib.loads(path.read_bytes())
+                job = launch_job(path)
             except Exception:
                 continue
             if job.get("Label"):
@@ -257,7 +271,7 @@ def on_demand(udid, events=True, asked=True):
     for folder in (root / "System/Library/LaunchDaemons", root / "System/Library/LaunchAgents", root / "System/Library/LaunchAngels", data / "Library/LaunchDaemons"):
         for path in sorted(folder.glob("*.plist")) if folder.exists() else []:
             try:
-                job = plistlib.loads(path.read_bytes())
+                job = launch_job(path)
             except Exception:
                 continue
             if not job.get("Label") or not (job.get("MachServices") or job.get("Sockets")) or job["Label"] in NOT_ON_DEMAND:
@@ -298,7 +312,7 @@ def lazy_copies(besides=(), only=FRAMEWORK_DAEMONS):
     found = {}
     for path in sorted((root / "System/Library/LaunchDaemons").glob("*.plist")):
         try:
-            job = plistlib.loads(path.read_bytes())
+            job = launch_job(path)
         except Exception:
             continue
         label = job.get("Label")

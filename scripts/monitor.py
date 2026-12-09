@@ -56,7 +56,12 @@ def level(udid, folder):
         return record.get("level")
     if (folder / "data/Library/LaunchDaemons" / f"{shared_device.lab().HOME_IDENTIFIER}.plist").exists():
         return "empty"
-    return "slim" if light_device.switches(udid).exists() else "whole"
+    # CoreSimulator writes this list for every device, a whole one too; slim is one that turns the lab's jobs off
+    try:
+        off = {label for label, disabled in plistlib.loads(light_device.switches(udid).read_bytes()).items() if disabled is True}
+    except (OSError, ValueError, AttributeError):
+        off = set()
+    return "slim" if off & set(light_device.slim_jobs()) else "whole"
 
 
 def kind(name, arguments, label=""):
