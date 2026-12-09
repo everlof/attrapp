@@ -11,7 +11,10 @@
 #import <Foundation/Foundation.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
+#include <ctype.h>
+#include <errno.h>
 #include <netdb.h>
+#include <stdatomic.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -41,22 +44,46 @@ static NSData *Bytes(id hex) {
     return data;
 }
 
-// A UUID as the app is given it: one on the Bluetooth base in its short form, as CoreBluetooth gives it.
-static CBUUID *UUIDNamed(NSString *string) {
-    NSString *upper = string.uppercaseString;
+// Whether CBUUID takes the string: 16, 32 or 128 bits in hex, the last with its dashes. It raises on anything else.
+static BOOL UUIDForm(NSString *string) {
+    NSUInteger length = string.length;
+    if (length != 4 && length != 8 && length != 36) return NO;
+    for (NSUInteger i = 0; i < length; i++) {
+        unichar c = [string characterAtIndex:i];
+        BOOL dash = length == 36 && (i == 8 || i == 13 || i == 18 || i == 23);
+        if (dash ? c != '-' : !(c < 128 && isxdigit(c))) return NO;
+    }
+    return YES;
+}
+
+// A UUID as the app is given it: one on the Bluetooth base in its short form, as CoreBluetooth gives it. nil for
+// what is not a UUID: a host's mistake is written to the log and left out, not raised in the app.
+static CBUUID *UUIDNamed(id string) {
+    if (![string isKindOfClass:NSString.class]) return nil;
+    NSString *upper = [string uppercaseString];
     if (upper.length == 36 && [upper hasSuffix:@"-0000-1000-8000-00805F9B34FB"]) {
         NSString *head = [upper substringToIndex:8];
         upper = [head hasPrefix:@"0000"] ? [head substringFromIndex:4] : head;
     }
-    return [CBUUID UUIDWithString:upper];
+    return UUIDForm(upper) ? [CBUUID UUIDWithString:upper] : nil;
 }
 
 static NSArray<CBUUID *> *UUIDs(id strings) {
     NSMutableArray *uuids = [NSMutableArray array];
     for (id each in [strings isKindOfClass:NSArray.class] ? strings : @[]) {
-        if ([each isKindOfClass:NSString.class]) [uuids addObject:UUIDNamed(each)];
+        CBUUID *uuid = UUIDNamed(each);
+        if (uuid) [uuids addObject:uuid];
     }
     return uuids;
+}
+
+// A field of the host's that should be a number or a truth; NSNull or a string in its place answers `otherwise`.
+static NSInteger Integer(id value, NSInteger otherwise) {
+    return [value isKindOfClass:NSNumber.class] ? [value integerValue] : otherwise;
+}
+
+static BOOL Truth(id value, BOOL otherwise) {
+    return [value isKindOfClass:NSNumber.class] ? [value boolValue] : otherwise;
 }
 
 // The host's "error": an ATT error code in answers about a characteristic, a CBError code in connection events.
@@ -112,6 +139,8 @@ static int Connect(NSString *where) {
 
 @implementation ATBLink {
     int _socket;
+    atomic_bool _isUp, _isReady;                     // written by the reader, read by any thread of the app's
+    BOOL _stopped;                                   // the writes' own: no line goes out after it, on the writes' queue
     dispatch_queue_t _writes;
     NSMutableArray<ATBCentralManager *> *_managers;
 }
@@ -129,9 +158,10 @@ static int Connect(NSString *where) {
     _managers = [NSMutableArray array];
     NSString *where = NSProcessInfo.processInfo.environment[@"ATTRAPP_BLUETOOTH"] ?: @"127.0.0.1:5810";
     _socket = Connect(where);
-    _up = _socket >= 0;
-    Say(@"host", @{@"at": where, @"up": @(_up)});
-    if (_up) {
+    atomic_init(&_isUp, _socket >= 0);
+    atomic_init(&_isReady, NO);
+    Say(@"host", @{@"at": where, @"up": @(self.up)});
+    if (self.up) {
         [self send:@{@"op": @"hello", @"version": @(Version), @"app": NSBundle.mainBundle.bundleIdentifier ?: @"",
                      @"process": @(NSProcessInfo.processInfo.processIdentifier)}];
         [NSThread detachNewThreadSelector:@selector(read) toTarget:self withObject:nil];
@@ -139,34 +169,55 @@ static int Connect(NSString *where) {
     return self;
 }
 
+- (BOOL)up { return atomic_load(&_isUp); }
+- (BOOL)ready { return atomic_load(&_isReady); }
+
+// A line longer than this is not one the protocol has: the host is taken to be gone rather than kept in memory.
+static const NSUInteger Longest = 8 << 20;
+
 - (void)read {
     NSMutableData *pending = [NSMutableData data];
     NSData *newline = [NSData dataWithBytes:"\n" length:1];
     char buffer[65536];
     for (;;) {
         ssize_t got = recv(_socket, buffer, sizeof buffer, 0);
+        if (got < 0 && errno == EINTR) continue;     // a signal, not the host's end
         if (got <= 0) break;
-        [pending appendBytes:buffer length:(NSUInteger)got];
-        for (;;) {
-            NSRange end = [pending rangeOfData:newline options:0 range:NSMakeRange(0, pending.length)];
-            if (end.location == NSNotFound) break;
-            NSData *line = [pending subdataWithRange:NSMakeRange(0, end.location)];
-            [pending replaceBytesInRange:NSMakeRange(0, NSMaxRange(end)) withBytes:NULL length:0];
-            NSDictionary *event = [NSJSONSerialization JSONObjectWithData:line options:0 error:NULL];
-            if (![event isKindOfClass:NSDictionary.class]) continue;
-            if ([event[@"event"] isEqual:@"hello"]) {
-                _ready = [event[@"version"] isEqual:@(Version)];
-                Say(@"host said hello", event);
-            } else if ([event[@"event"] isEqual:@"problem"]) {
-                Say(@"host had a problem", event);
-                continue;
+        // The thread runs for the life of the process: what each chunk's lines made is let go of after it.
+        @autoreleasepool {
+            [pending appendBytes:buffer length:(NSUInteger)got];
+            for (;;) {
+                NSRange end = [pending rangeOfData:newline options:0 range:NSMakeRange(0, pending.length)];
+                if (end.location == NSNotFound) break;
+                NSData *line = [pending subdataWithRange:NSMakeRange(0, end.location)];
+                [pending replaceBytesInRange:NSMakeRange(0, NSMaxRange(end)) withBytes:NULL length:0];
+                NSDictionary *event = [NSJSONSerialization JSONObjectWithData:line options:0 error:NULL];
+                if (![event isKindOfClass:NSDictionary.class]) continue;
+                if ([event[@"event"] isEqual:@"hello"]) {
+                    atomic_store(&_isReady, [event[@"version"] isEqual:@(Version)]);
+                    Say(@"host said hello", event);
+                } else if ([event[@"event"] isEqual:@"problem"]) {
+                    Say(@"host had a problem", event);
+                    continue;
+                }
+                [self deliver:event];
             }
-            [self deliver:event];
+        }
+        if (pending.length > Longest) {
+            Say(@"host sent a line longer than", @(Longest));
+            break;
         }
     }
-    _up = _ready = NO;
+    atomic_store(&_isUp, NO);
+    atomic_store(&_isReady, NO);
     Say(@"host", @"gone");
     [self deliver:@{@"event": @"down"}];
+    // Closed after the lines already queued, and none written after it: the number may be the app's next file's.
+    int fd = _socket;
+    dispatch_async(_writes, ^{
+        self->_stopped = YES;
+        close(fd);
+    });
 }
 
 - (void)deliver:(NSDictionary *)event {
@@ -176,16 +227,24 @@ static int Connect(NSString *where) {
 }
 
 - (void)send:(NSDictionary *)message {
-    if (!_up) return;
+    if (!self.up) return;
     NSMutableData *line = [[NSJSONSerialization dataWithJSONObject:message options:0 error:NULL] mutableCopy];
+    if (!line) return;
     [line appendBytes:"\n" length:1];
     int fd = _socket;
     dispatch_async(_writes, ^{
+        if (self->_stopped) return;
         const char *bytes = line.bytes;
         size_t left = line.length;
         while (left) {
             ssize_t sent = send(fd, bytes, left, 0);
-            if (sent <= 0) return;
+            if (sent < 0 && errno == EINTR) continue;
+            if (sent <= 0) {
+                // Half a line would run into the next one. The connection is ended instead, and the reader says so.
+                self->_stopped = YES;
+                shutdown(fd, SHUT_RDWR);
+                return;
+            }
             bytes += sent;
             left -= (size_t)sent;
         }
@@ -201,8 +260,8 @@ static int Connect(NSString *where) {
 @interface ATBCharacteristic : CBMutableCharacteristic
 @property (nonatomic) NSInteger atbHandle;
 @property (nonatomic, weak) ATBService *atbService;
-@property (nonatomic, copy) NSData *atbValue;
-@property (nonatomic) BOOL atbNotifying;
+@property (copy) NSData *atbValue;                   // set on the manager's queue, read by the app's threads
+@property BOOL atbNotifying;
 @end
 
 @implementation ATBCharacteristic
@@ -217,7 +276,7 @@ static int Connect(NSString *where) {
 @property (nonatomic) NSInteger atbHandle;
 @property (nonatomic, weak) ATBPeripheral *atbPeripheral;
 @property (nonatomic, copy) NSArray<ATBCharacteristic *> *atbAll;      // every characteristic the host has for it
-@property (nonatomic, copy) NSArray<ATBCharacteristic *> *atbFound;    // the ones discovered so far
+@property (copy) NSArray<ATBCharacteristic *> *atbFound;               // the ones discovered so far, read by the app's threads
 @end
 
 @implementation ATBService
@@ -244,8 +303,11 @@ static CBCharacteristicProperties Properties(NSArray *names) {
 @interface ATBPeripheral : CBPeripheral
 - (instancetype)initWithManager:(ATBCentralManager *)manager identifier:(NSString *)identifier name:(NSString *)name queue:(dispatch_queue_t)queue;
 @property (nonatomic, readonly) NSString *atbIdentifier;
-@property (nonatomic) CBPeripheralState atbState;
+@property CBPeripheralState atbState;                 // set by the app's calls and by the host's events, on other threads
+@property (copy) NSArray<CBUUID *> *atbOffered;         // the services it has advertised or listed
+@property (copy) NSArray<ATBService *> *atbFound;       // the services discovered so far, read by the app's threads
 - (void)atbApply:(NSDictionary *)event;
+- (void)atbForget;
 @end
 
 @implementation ATBPeripheral {
@@ -255,7 +317,6 @@ static CBCharacteristicProperties Properties(NSArray *names) {
     NSString *_atbName;
     __weak id<CBPeripheralDelegate> _atbDelegate;
     NSArray<ATBService *> *_atbAll;                  // the host's whole table, once it has sent it
-    NSArray<ATBService *> *_atbFound;                // the services discovered so far
     NSMutableArray<NSArray<CBUUID *> *> *_atbAsked;  // discoverServices: calls waiting for the table
     NSMutableDictionary<NSNumber *, ATBCharacteristic *> *_atbHandles;
 }
@@ -279,7 +340,7 @@ static CBCharacteristicProperties Properties(NSArray *names) {
 - (CBPeripheralState)state { return self.atbState; }
 - (id<CBPeripheralDelegate>)delegate { return _atbDelegate; }
 - (void)setDelegate:(id<CBPeripheralDelegate>)delegate { _atbDelegate = delegate; }
-- (NSArray<CBService *> *)services { return _atbFound; }
+- (NSArray<CBService *> *)services { return self.atbFound; }
 - (BOOL)canSendWriteWithoutResponse { return YES; }
 - (BOOL)isANCSAuthorized { return NO; }
 - (NSUInteger)maximumWriteValueLengthForType:(CBCharacteristicWriteType)type { return 512; }
@@ -302,21 +363,25 @@ static CBCharacteristicProperties Properties(NSArray *names) {
     [ATBLink.shared send:@{@"op": @"rssi", @"peripheral": _atbIdentifier}];
 }
 
+// What was asked for and found is kept on the manager's queue, where the host's events change it too.
 - (void)discoverServices:(NSArray<CBUUID *> *)serviceUUIDs {
-    [_atbAsked addObject:serviceUUIDs ?: @[]];
-    if (_atbAll) [self answerDiscoveries];
-    else [ATBLink.shared send:@{@"op": @"discover", @"peripheral": _atbIdentifier}];
+    NSArray *uuids = serviceUUIDs.copy ?: @[];
+    dispatch_async(_atbQueue, ^{
+        [self->_atbAsked addObject:uuids];
+        if (self->_atbAll) [self answerDiscoveries];
+        else [ATBLink.shared send:@{@"op": @"discover", @"peripheral": self->_atbIdentifier}];
+    });
 }
 
 - (void)answerDiscoveries {
     NSArray *asked = _atbAsked.copy;
     [_atbAsked removeAllObjects];
     for (NSArray<CBUUID *> *uuids in asked) {
-        NSMutableArray *found = [NSMutableArray arrayWithArray:_atbFound ?: @[]];
+        NSMutableArray *found = [NSMutableArray arrayWithArray:self.atbFound ?: @[]];
         for (ATBService *service in _atbAll) {
             if ((!uuids.count || [uuids containsObject:service.UUID]) && ![found containsObject:service]) [found addObject:service];
         }
-        _atbFound = found;
+        self.atbFound = found;
         [self later:^(id<CBPeripheralDelegate> delegate) {
             if ([delegate respondsToSelector:@selector(peripheral:didDiscoverServices:)]) [delegate peripheral:self didDiscoverServices:nil];
         }];
@@ -332,18 +397,20 @@ static CBCharacteristicProperties Properties(NSArray *names) {
 
 - (void)discoverCharacteristics:(NSArray<CBUUID *> *)characteristicUUIDs forService:(CBService *)service {
     ATBService *ours = (ATBService *)service;
-    if ([ours isKindOfClass:ATBService.class]) {
-        NSMutableArray *found = [NSMutableArray arrayWithArray:ours.atbFound ?: @[]];
-        for (ATBCharacteristic *characteristic in ours.atbAll) {
-            if ((!characteristicUUIDs.count || [characteristicUUIDs containsObject:characteristic.UUID]) && ![found containsObject:characteristic])
-                [found addObject:characteristic];
+    NSArray *uuids = characteristicUUIDs.copy;
+    dispatch_async(_atbQueue, ^{
+        if ([ours isKindOfClass:ATBService.class]) {
+            NSMutableArray *found = [NSMutableArray arrayWithArray:ours.atbFound ?: @[]];
+            for (ATBCharacteristic *characteristic in ours.atbAll) {
+                if ((!uuids.count || [uuids containsObject:characteristic.UUID]) && ![found containsObject:characteristic])
+                    [found addObject:characteristic];
+            }
+            ours.atbFound = found;
         }
-        ours.atbFound = found;
-    }
-    [self later:^(id<CBPeripheralDelegate> delegate) {
+        id<CBPeripheralDelegate> delegate = self->_atbDelegate;
         if ([delegate respondsToSelector:@selector(peripheral:didDiscoverCharacteristicsForService:error:)])
             [delegate peripheral:self didDiscoverCharacteristicsForService:service error:nil];
-    }];
+    });
 }
 
 - (void)discoverDescriptorsForCharacteristic:(CBCharacteristic *)characteristic {
@@ -369,19 +436,48 @@ static CBCharacteristicProperties Properties(NSArray *names) {
 - (void)writeValue:(NSData *)data forDescriptor:(CBDescriptor *)descriptor {}
 - (void)openL2CAPChannel:(CBL2CAPPSM)PSM {}
 
+// On the manager's queue, when the connection ends: CoreBluetooth invalidates a peripheral's services, characteristics
+// and subscriptions then, and the host gives handles only for as long as the central is connected (PROTOCOL.md).
+- (void)atbForget {
+    for (ATBCharacteristic *characteristic in _atbHandles.allValues) characteristic.atbNotifying = NO;
+    [_atbHandles removeAllObjects];
+    [_atbAsked removeAllObjects];
+    _atbAll = nil;
+    self.atbFound = nil;
+}
+
+static NSArray *Listed(id value) {
+    return [value isKindOfClass:NSArray.class] ? value : @[];
+}
+
 // On the manager's queue, as CoreBluetooth calls a peripheral's delegate on its central's queue.
 - (void)atbApply:(NSDictionary *)event {
     NSString *kind = event[@"event"];
     id<CBPeripheralDelegate> delegate = _atbDelegate;
+    if ([kind isEqual:@"services"] && _atbAll) {           // asked twice before the first answer: the table is the same
+        [self answerDiscoveries];
+        return;
+    }
     if ([kind isEqual:@"services"]) {
         NSMutableArray *all = [NSMutableArray array];
-        for (NSDictionary *each in event[@"services"]) {
-            ATBService *service = [[ATBService alloc] initWithType:UUIDNamed(each[@"uuid"]) primary:[each[@"primary"] ?: @YES boolValue]];
-            service.atbHandle = [each[@"handle"] integerValue];
+        NSMutableArray *offered = [NSMutableArray arrayWithArray:self.atbOffered ?: @[]];
+        for (NSDictionary *each in Listed(event[@"services"])) {
+            CBUUID *type = [each isKindOfClass:NSDictionary.class] ? UUIDNamed(each[@"uuid"]) : nil;
+            if (!type) {
+                Say(@"host listed a service without a UUID", each);
+                continue;
+            }
+            ATBService *service = [[ATBService alloc] initWithType:type primary:Truth(each[@"primary"], YES)];
+            service.atbHandle = Integer(each[@"handle"], 0);
             service.atbPeripheral = self;
             NSMutableArray *characteristics = [NSMutableArray array];
-            for (NSDictionary *spec in each[@"characteristics"]) {
-                ATBCharacteristic *characteristic = [[ATBCharacteristic alloc] initWithType:UUIDNamed(spec[@"uuid"])
+            for (NSDictionary *spec in Listed(each[@"characteristics"])) {
+                CBUUID *uuid = [spec isKindOfClass:NSDictionary.class] ? UUIDNamed(spec[@"uuid"]) : nil;
+                if (!uuid || ![spec[@"handle"] isKindOfClass:NSNumber.class]) {
+                    Say(@"host listed a characteristic without a UUID or a handle", spec);
+                    continue;
+                }
+                ATBCharacteristic *characteristic = [[ATBCharacteristic alloc] initWithType:uuid
                     properties:Properties(spec[@"properties"]) value:nil permissions:CBAttributePermissionsReadable | CBAttributePermissionsWriteable];
                 characteristic.atbHandle = [spec[@"handle"] integerValue];
                 characteristic.atbService = service;
@@ -390,8 +486,10 @@ static CBCharacteristicProperties Properties(NSArray *names) {
             }
             service.atbAll = characteristics;
             [all addObject:service];
+            if (![offered containsObject:type]) [offered addObject:type];
         }
         _atbAll = all;
+        self.atbOffered = offered;
         [self answerDiscoveries];
         return;
     }
@@ -411,17 +509,20 @@ static CBCharacteristicProperties Properties(NSArray *names) {
         if ([delegate respondsToSelector:@selector(peripheral:didWriteValueForCharacteristic:error:)])
             [delegate peripheral:self didWriteValueForCharacteristic:characteristic error:error];
     } else if ([kind isEqual:@"notifying"]) {
-        if (!error) characteristic.atbNotifying = [event[@"on"] boolValue];
+        if (!error) characteristic.atbNotifying = Truth(event[@"on"], NO);
         if ([delegate respondsToSelector:@selector(peripheral:didUpdateNotificationStateForCharacteristic:error:)])
             [delegate peripheral:self didUpdateNotificationStateForCharacteristic:characteristic error:error];
     }
 }
 @end
 
+// The app calls a manager from any thread and the host's events reach it on its queue: what both change is kept under
+// @synchronized (self), and the delegate is called outside it.
 @implementation ATBCentralManager {
     __weak id<CBCentralManagerDelegate> _atbDelegate;
     dispatch_queue_t _atbQueue;
-    CBManagerState _atbState;
+    _Atomic(CBManagerState) _atbState;
+    CBManagerState _atbTold;                         // the state the delegate last heard of, on the queue
     BOOL _atbScanning, _atbDuplicates;
     NSArray<CBUUID *> *_atbScanFor;
     NSMutableSet<NSString *> *_atbSeen;
@@ -448,32 +549,51 @@ static CBCharacteristicProperties Properties(NSArray *names) {
     _atbSeen = [NSMutableSet set];
     _atbPeripherals = [NSMutableDictionary dictionary];
     ATBLink *link = ATBLink.shared;
+    atomic_init(&_atbState, [ATBCentralManager atbStateOf:link]);   // what `state` says until the queue has run
+    _atbTold = CBManagerStateUnknown;
+    // Kept first and asked after, so that a hello that comes in between reaches this manager too; the delegate hears
+    // of the state once, on its queue, whichever comes first.
     [link keep:self];
-    _atbState = link.ready ? CBManagerStatePoweredOn : link.up ? CBManagerStateUnknown : CBManagerStatePoweredOff;
-    if (_atbState != CBManagerStateUnknown) {
-        dispatch_async(_atbQueue, ^{ [self->_atbDelegate centralManagerDidUpdateState:self]; });
-    }
+    dispatch_async(_atbQueue, ^{
+        CBManagerState now = [ATBCentralManager atbStateOf:link];
+        if (self->_atbTold == CBManagerStateUnknown && now != CBManagerStateUnknown) [self atbBecome:now];
+    });
     return self;
+}
+
++ (CBManagerState)atbStateOf:(ATBLink *)link {
+    return link.ready ? CBManagerStatePoweredOn : link.up ? CBManagerStateUnknown : CBManagerStatePoweredOff;
+}
+
+// On the queue: the new state, and the delegate told of it when it is one it has not heard of.
+- (void)atbBecome:(CBManagerState)now {
+    atomic_store(&_atbState, now);
+    if (now == _atbTold) return;
+    _atbTold = now;
+    [_atbDelegate centralManagerDidUpdateState:self];
 }
 
 - (id<CBCentralManagerDelegate>)delegate { return _atbDelegate; }
 - (void)setDelegate:(id<CBCentralManagerDelegate>)delegate { _atbDelegate = delegate; }
-- (CBManagerState)state { return _atbState; }
+- (CBManagerState)state { return atomic_load(&_atbState); }
 - (CBManagerAuthorization)authorization { return CBManagerAuthorizationAllowedAlways; }
-- (BOOL)isScanning { return _atbScanning; }
+- (BOOL)isScanning { @synchronized (self) { return _atbScanning; } }
 
 - (void)scanForPeripheralsWithServices:(NSArray<CBUUID *> *)serviceUUIDs options:(NSDictionary<NSString *, id> *)options {
-    _atbScanning = YES;
-    _atbScanFor = serviceUUIDs.copy;
-    _atbDuplicates = [options[CBCentralManagerScanOptionAllowDuplicatesKey] boolValue];
-    [_atbSeen removeAllObjects];
+    BOOL duplicates = [options[CBCentralManagerScanOptionAllowDuplicatesKey] boolValue];
+    @synchronized (self) {
+        _atbScanning = YES;
+        _atbScanFor = serviceUUIDs.copy;
+        _atbDuplicates = duplicates;
+        [_atbSeen removeAllObjects];
+    }
     NSMutableArray *strings = [NSMutableArray array];
     for (CBUUID *uuid in serviceUUIDs) [strings addObject:uuid.UUIDString];
-    [ATBLink.shared send:@{@"op": @"scan", @"services": strings, @"duplicates": @(_atbDuplicates)}];
+    [ATBLink.shared send:@{@"op": @"scan", @"services": strings, @"duplicates": @(duplicates)}];
 }
 
 - (void)stopScan {
-    _atbScanning = NO;
+    @synchronized (self) { _atbScanning = NO; }
     [ATBLink.shared send:@{@"op": @"stop"}];
 }
 
@@ -491,17 +611,24 @@ static CBCharacteristicProperties Properties(NSArray *names) {
     [ATBLink.shared send:@{@"op": @"disconnect", @"peripheral": ours.atbIdentifier}];
 }
 
+- (NSArray<ATBPeripheral *> *)atbKnown {
+    @synchronized (self) { return _atbPeripherals.allValues; }
+}
+
 - (NSArray<CBPeripheral *> *)retrievePeripheralsWithIdentifiers:(NSArray<NSUUID *> *)identifiers {
     NSMutableArray *found = [NSMutableArray array];
-    for (ATBPeripheral *peripheral in _atbPeripherals.allValues)
+    for (ATBPeripheral *peripheral in self.atbKnown)
         if ([identifiers containsObject:peripheral.identifier]) [found addObject:peripheral];
     return found;
 }
 
+// The connected peripherals with one of the services, as far as they have advertised or listed them.
 - (NSArray<CBPeripheral *> *)retrieveConnectedPeripheralsWithServices:(NSArray<CBUUID *> *)serviceUUIDs {
     NSMutableArray *found = [NSMutableArray array];
-    for (ATBPeripheral *peripheral in _atbPeripherals.allValues)
-        if (peripheral.atbState == CBPeripheralStateConnected) [found addObject:peripheral];
+    for (ATBPeripheral *peripheral in self.atbKnown) {
+        if (peripheral.atbState != CBPeripheralStateConnected) continue;
+        if (!serviceUUIDs.count || [peripheral.atbOffered firstObjectCommonWithArray:serviceUUIDs]) [found addObject:peripheral];
+    }
     return found;
 }
 
@@ -515,48 +642,51 @@ static CBCharacteristicProperties Properties(NSArray *names) {
     NSString *kind = event[@"event"];
     id<CBCentralManagerDelegate> delegate = _atbDelegate;
     if ([kind isEqual:@"hello"]) {
-        CBManagerState now = ATBLink.shared.ready ? CBManagerStatePoweredOn : CBManagerStateUnsupported;
-        if (now != _atbState) {
-            _atbState = now;
-            [delegate centralManagerDidUpdateState:self];
-        }
+        [self atbBecome:ATBLink.shared.ready ? CBManagerStatePoweredOn : CBManagerStateUnsupported];
         return;
     }
     if ([kind isEqual:@"down"]) {
-        _atbState = CBManagerStatePoweredOff;
-        _atbScanning = NO;
-        for (ATBPeripheral *peripheral in _atbPeripherals.allValues) {
-            if (peripheral.atbState != CBPeripheralStateConnected) continue;
+        @synchronized (self) { _atbScanning = NO; }
+        for (ATBPeripheral *peripheral in self.atbKnown) {
+            CBPeripheralState was = peripheral.atbState;
             peripheral.atbState = CBPeripheralStateDisconnected;
-            if ([delegate respondsToSelector:@selector(centralManager:didDisconnectPeripheral:error:)])
+            [peripheral atbForget];
+            if (was == CBPeripheralStateConnected && [delegate respondsToSelector:@selector(centralManager:didDisconnectPeripheral:error:)])
                 [delegate centralManager:self didDisconnectPeripheral:peripheral error:[NSError errorWithDomain:CBErrorDomain code:CBErrorPeripheralDisconnected userInfo:nil]];
         }
-        [delegate centralManagerDidUpdateState:self];
+        [self atbBecome:CBManagerStatePoweredOff];
         return;
     }
     NSString *identifier = event[@"peripheral"];
     if (![identifier isKindOfClass:NSString.class]) return;
-    ATBPeripheral *peripheral = _atbPeripherals[identifier];
+    ATBPeripheral *peripheral;
+    @synchronized (self) { peripheral = _atbPeripherals[identifier]; }
     if ([kind isEqual:@"advertisement"]) {
-        if (!_atbScanning) return;
         NSArray<CBUUID *> *services = UUIDs(event[@"services"]);
-        if (_atbScanFor.count && ![services firstObjectCommonWithArray:_atbScanFor]) return;
-        if (!peripheral) {
-            peripheral = [[ATBPeripheral alloc] initWithManager:self identifier:identifier name:event[@"name"] queue:_atbQueue];
-            _atbPeripherals[identifier] = peripheral;
+        @synchronized (self) {
+            if (!_atbScanning) return;
+            if (_atbScanFor.count && ![services firstObjectCommonWithArray:_atbScanFor]) return;
+            if (!peripheral) {
+                peripheral = [[ATBPeripheral alloc] initWithManager:self identifier:identifier name:event[@"name"] queue:_atbQueue];
+                _atbPeripherals[identifier] = peripheral;
+            }
+            if (!_atbDuplicates && [_atbSeen containsObject:identifier]) return;
+            [_atbSeen addObject:identifier];
         }
-        if (!_atbDuplicates && [_atbSeen containsObject:identifier]) return;
-        [_atbSeen addObject:identifier];
+        NSMutableArray *offered = [NSMutableArray arrayWithArray:peripheral.atbOffered ?: @[]];
+        for (CBUUID *uuid in services) if (![offered containsObject:uuid]) [offered addObject:uuid];
+        peripheral.atbOffered = offered;
         NSMutableDictionary *advertisement = [NSMutableDictionary dictionary];
         if ([event[@"name"] isKindOfClass:NSString.class]) advertisement[CBAdvertisementDataLocalNameKey] = event[@"name"];
         advertisement[CBAdvertisementDataServiceUUIDsKey] = services;
-        advertisement[CBAdvertisementDataIsConnectable] = @([event[@"connectable"] ?: @YES boolValue]);
+        advertisement[CBAdvertisementDataIsConnectable] = @(Truth(event[@"connectable"], YES));
         if ([event[@"manufacturerData"] isKindOfClass:NSString.class]) advertisement[CBAdvertisementDataManufacturerDataKey] = Bytes(event[@"manufacturerData"]);
         if ([event[@"txPower"] isKindOfClass:NSNumber.class]) advertisement[CBAdvertisementDataTxPowerLevelKey] = event[@"txPower"];
         if ([event[@"serviceData"] isKindOfClass:NSDictionary.class]) {
             NSMutableDictionary *data = [NSMutableDictionary dictionary];
             [event[@"serviceData"] enumerateKeysAndObjectsUsingBlock:^(id uuid, id hex, BOOL *stop) {
-                if ([uuid isKindOfClass:NSString.class]) data[UUIDNamed(uuid)] = Bytes(hex);
+                CBUUID *key = UUIDNamed(uuid);
+                if (key) data[key] = Bytes(hex);
             }];
             advertisement[CBAdvertisementDataServiceDataKey] = data;
         }
@@ -571,10 +701,12 @@ static CBCharacteristicProperties Properties(NSArray *names) {
         if ([delegate respondsToSelector:@selector(centralManager:didConnectPeripheral:)]) [delegate centralManager:self didConnectPeripheral:peripheral];
     } else if ([kind isEqual:@"failed"]) {
         peripheral.atbState = CBPeripheralStateDisconnected;
+        [peripheral atbForget];
         if ([delegate respondsToSelector:@selector(centralManager:didFailToConnectPeripheral:error:)])
             [delegate centralManager:self didFailToConnectPeripheral:peripheral error:ConnectionFailure(event, CBErrorConnectionFailed)];
     } else if ([kind isEqual:@"disconnected"]) {
         peripheral.atbState = CBPeripheralStateDisconnected;
+        [peripheral atbForget];
         if ([delegate respondsToSelector:@selector(centralManager:didDisconnectPeripheral:error:)])
             [delegate centralManager:self didDisconnectPeripheral:peripheral error:event[@"error"] ? ConnectionFailure(event, CBErrorPeripheralDisconnected) : nil];
     } else {

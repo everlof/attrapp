@@ -260,7 +260,15 @@ def watch():
 def folders():
     """Every folder a call may have written to."""
     import glob
-    return list(dict.fromkeys([*PLACES, *(Path(path) for path in sorted(glob.glob(ELSEWHERE)))]))
+    return list(dict.fromkeys([*PLACES, *(Path(path) for path in sorted(glob.glob(ELSEWHERE)) if ours(path))]))
+
+
+def ours(path):
+    """Whether a folder in /private/tmp is this user's: another's could put calls into what health says."""
+    try:
+        return os.stat(path).st_uid == os.getuid()
+    except OSError:
+        return False
 
 
 def calls(hours=None):
@@ -364,6 +372,11 @@ def tally(values):
     return dict(sorted(counts.items(), key=lambda item: -item[1]))
 
 
+def hint(seen, means, do):
+    """One of the choices' hints, with what it means and what to do, as `attrapp health` says each finding."""
+    return dict(seen=seen, means=means, do=do)
+
+
 def choices(found, served=()):
     """Which way each device went and why, and what that took, from what the stand-in noted: so that whoever reads the
     journal sees why an agent's device cost what it did, and what to ask agents to choose instead (TODO T34, 7 December).
@@ -389,23 +402,31 @@ def choices(found, served=()):
     hints = []
     other = tally(device["model"] or "an unknown model" for device in found if device["way"] == "simulator" and device["why"] == "model")
     if other and served:
-        hints.append("Devices of a model no shared device serves went to the Simulator, a device of its own each: "
-                     + ", ".join(f"{model} ×{count}" for model, count in other.items())
-                     + ". Agents asked for " + " or ".join(f"an {model}" for model in served) + " on iOS 27.2 are served from a shared device instead.")
+        hints.append(hint("Devices of a model no shared device serves went to the Simulator, a device of its own each: "
+                          + ", ".join(f"{model} ×{count}" for model, count in other.items())
+                          + ". Agents asked for " + " or ".join(f"an {model}" for model in served) + " on iOS 27.2 are served from a shared device instead.",
+                          "Each was booted as a Simulator of its own, a whole one unless it was made light.",
+                          "Where any iPhone will do, ask agents for one of the models the sentence names."))
     runtimes = sum(device["way"] == "simulator" and device["why"] == "runtime" for device in found)
     if runtimes:
-        hints.append(f"{runtimes} device{'s' * (runtimes != 1)} on another iOS went to the Simulator: shared devices are on iOS 27.2.")
+        hints.append(hint(f"{runtimes} device{'s' * (runtimes != 1)} on another iOS went to the Simulator: shared devices are on iOS 27.2.",
+                          "Each was booted as a Simulator of its own, a whole one unless it was made light.",
+                          "Where the app runs on iOS 27.2, ask agents for that."))
     promoted = [each for device in found for each in device["promoted"]]
     if promoted:
         seconds = sorted(each["seconds"] for each in promoted if isinstance(each.get("seconds"), (int, float)))
-        hints.append("Commands the shared device cannot carry out made devices the Simulator's own: "
-                     + ", ".join(f"{command} ×{count}" for command, count in tally(each["by"] for each in promoted).items())
-                     + (f", {seconds[0]}–{seconds[-1]} s each" if len(seconds) > 1 else f", {seconds[0]} s" if seconds else "")
-                     + ". Each boots the device for real; an agent that does without them stays served.")
+        hints.append(hint("Commands the shared device cannot carry out made devices the Simulator's own: "
+                          + ", ".join(f"{command} ×{count}" for command, count in tally(each["by"] for each in promoted).items())
+                          + (f", {seconds[0]}–{seconds[-1]} s each" if len(seconds) > 1 else f", {seconds[0]} s" if seconds else "")
+                          + ". Each boots the device for real; an agent that does without them stays served.",
+                          "The device was booted for real, almost empty, and stays a Simulator of its own until it is shut down.",
+                          "Nothing, if the agents needed those commands; if not, ask them to do without the ones named."))
     ups = sorted(value for device in found for value in device["sharedUpSeconds"] if isinstance(value, (int, float)))
     if ups:
-        hints.append(f"A shared device came up {len(ups)} time{'s' * (len(ups) != 1)}, at the first command that needed it, in "
-                     + (f"{ups[0]}–{ups[-1]} s." if len(ups) > 1 else f"{ups[0]} s."))
+        hints.append(hint(f"A shared device came up {len(ups)} time{'s' * (len(ups) != 1)}, at the first command that needed it, in "
+                          + (f"{ups[0]}–{ups[-1]} s." if len(ups) > 1 else f"{ups[0]} s."),
+                          "The first command for a served device waits while its shared device boots; the commands after it do not.",
+                          "Nothing; it is here so that a slow first command is not a mystery."))
     return dict(devices=found, ways=tally(device["way"] or "unknown" for device in found), hints=hints)
 
 

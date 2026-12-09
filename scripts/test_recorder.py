@@ -219,7 +219,7 @@ class Lighten(unittest.TestCase):
             patch.start()
             self.addCleanup(patch.stop)
 
-    def apply(self, udid, level):
+    def apply(self, udid, level, unless_light=False):
         self.applied.append((udid, level))
         return dict(level=level)
 
@@ -251,13 +251,20 @@ class Lighten(unittest.TestCase):
         self.assertEqual(self.applied, [])
 
     def test_a_boot_that_began_while_it_was_made_light_is_said(self):
-        def apply(udid, level):
+        def apply(udid, level, unless_light=False):
             self.state = 2
             return dict(level=level)
         import light_device
         with mock.patch.object(light_device, "apply", side_effect=apply):
             made = recorder.lighten(UDID, "Hints", None, "app", str(self.set))
         self.assertEqual(made["raced"], "a boot began while it was made light")
+
+    def test_one_the_stand_in_made_light_meanwhile_is_left_as_it_is(self):
+        import light_device
+        with mock.patch.object(light_device, "apply", return_value=None) as apply:
+            made = recorder.lighten(UDID, "Hints", None, "gone", str(self.set))
+        self.assertEqual(made, dict(left="it was light already"))
+        self.assertEqual(apply.call_args.kwargs, dict(unless_light=True))
 
     def test_a_failure_leaves_it_whole_and_says_why(self):
         import light_device
@@ -289,6 +296,15 @@ class Tailing(unittest.TestCase):
             self.addCleanup(again.close)
             self.assertEqual(again.lines(), [b"five"])
 
+
+    def test_the_journals_first_call_is_read_and_half_a_line_is_not(self):
+        call = lambda pid: json.dumps(dict(time=journal.now(), pid=pid, asked=["simctl", "list"]))
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(journal, "PLACES", [pathlib.Path(folder)]):
+            path = pathlib.Path(folder) / journal.NAME
+            path.write_text(call(1) + "\n" + call(2) + "\n")
+            self.assertEqual([each["pid"] for each in recorder.recent_calls()], [1, 2])
+            path.write_text("x" * (600 * 1024) + call(1) + "\n" + call(2) + "\n")
+            self.assertEqual([each["pid"] for each in recorder.recent_calls()], [2])
 
 class Summary(unittest.TestCase):
     def test_health_says_what_went_around_and_whether_the_recorder_runs(self):

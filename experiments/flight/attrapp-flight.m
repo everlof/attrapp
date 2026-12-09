@@ -13,7 +13,8 @@
 // the way up from it, since a touch often begins on a control's inner view (a button's label, a switch's knob).
 // "uptime" is the touch's own time, the Mac's monotonic clock, which a clock moved by
 // attrapp-clock.m leaves alone. A line {"event": "active"} is written whenever the app becomes active, and the first
-// such line of a flight is the moment its touches are timed from.
+// such line of a flight is the moment its touches are timed from. It holds the arguments the process was started with,
+// which a replay opens the app with again where Xcode's launch for a UI test opened it (flight_device.py, by_xcode).
 //
 // How the app ended, when a fault ends it while a flight is held: {"event": "ended", "uptime", "signal": N} for a
 // signal that ends it, a Swift runtime's trap (SIGTRAP) and an access to nowhere (SIGSEGV, SIGBUS) among them, and
@@ -259,8 +260,10 @@ __attribute__((constructor)) static void TakeTheTouches(void) {
         for (UIScene *scene in UIApplication.sharedApplication.connectedScenes)
             if ([scene isKindOfClass:UIWindowScene.class]) screen = ((UIWindowScene *)scene).screen;
         CGSize size = screen.fixedCoordinateSpace.bounds.size;
+        NSArray<NSString *> *arguments = NSProcessInfo.processInfo.arguments;
         Write([@{@"event": @"active", @"uptime": @(NSProcessInfo.processInfo.systemUptime), @"bundle": NSBundle.mainBundle.bundleIdentifier ?: @"",
-                 @"screen": @[@(size.width), @(size.height), @(screen.scale)]} mutableCopy], flight, NO);
+                 @"screen": @[@(size.width), @(size.height), @(screen.scale)],
+                 @"arguments": arguments.count > 1 ? [arguments subarrayWithRange:NSMakeRange(1, arguments.count - 1)] : @[]} mutableCopy], flight, NO);
     }];
     mach_timebase_info_data_t base;
     mach_timebase_info(&base);
@@ -269,7 +272,13 @@ __attribute__((constructor)) static void TakeTheTouches(void) {
         strlcpy(EndPath, [Folder() stringByAppendingPathComponent:@"touches.ndjson"].fileSystemRepresentation, sizeof EndPath);
         strlcpy(EndState, [Folder() stringByAppendingPathComponent:@"flight.json"].fileSystemRepresentation, sizeof EndState);
     }
-    Flight();
+    // An app opened again while its flight is held talks to the flight's Bluetooth host, the proxy that writes down what
+    // is said or the player that answers from a flight, as its first opening was told to with ATTRAPP_BLUETOOTH: the
+    // home screen would give it the device's own (flight_device.py, "bluetooth" in the held flight). attrapp's Bluetooth
+    // library reads the variable when the app makes its first central, after this.
+    NSDictionary *flight = Flight();
+    id via = [flight[@"bluetooth"] isKindOfClass:NSDictionary.class] ? flight[@"bluetooth"][@"via"] : nil;
+    if ([via isKindOfClass:NSString.class] && [via length]) setenv("ATTRAPP_BLUETOOTH", [via UTF8String], 1);
     struct sigaction mine = {.sa_sigaction = Signalled, .sa_flags = SA_SIGINFO};
     sigemptyset(&mine.sa_mask);
     for (size_t index = 0; index < sizeof Ending / sizeof *Ending; index++) sigaction(Ending[index], &mine, &Before[Ending[index]]);

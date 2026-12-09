@@ -2,6 +2,7 @@
 // `node --test collector/worker.test.js` from the repository. It needs no Cloudflare and no network.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { digest, line, wrong } from "./report.js";
 import worker from "./worker.js";
@@ -48,9 +49,43 @@ test("Slack's line and the week's message hold the report's words and numbers", 
   assert.equal(digest([]), "*attrapp* this week: no Mac sent a report.");
 });
 
+// D1 as SQLite in memory, made with schema.sql: the worker's own statements run against it.
 const database = () => {
-  const kept = [];
-  return { kept, DB: { prepare: (sql) => ({ bind: (...values) => ({ run: async () => kept.push({ sql, values }) }) }) } };
+  const db = new DatabaseSync(":memory:");
+  db.exec(readFileSync(new URL("./schema.sql", import.meta.url), "utf8"));
+  return {
+    db,
+    get kept() { return db.prepare("SELECT * FROM reports").all(); },
+    DB: { prepare: (sql) => ({ bind: (...values) => ({
+      run: async () => ({ meta: { changes: Number(db.prepare(sql).run(...values).changes) } }),
+      first: async () => db.prepare(sql).get(...values),
+      all: async () => ({ results: db.prepare(sql).all(...values) }),
+    }) }) },
+  };
+};
+
+// Slack played here: what was posted to it, while `steps` runs.
+const slack = async (steps) => {
+  const posted = [];
+  const fetched = globalThis.fetch;
+  globalThis.fetch = async (address, options) => {
+    posted.push([address, JSON.parse(options.body).text]);
+    return new Response("ok");
+  };
+  try {
+    await steps();
+  } finally {
+    globalThis.fetch = fetched;
+  }
+  return posted;
+};
+
+const sent = async (env, report) => {
+  const told = [];
+  const response = await worker.fetch(new Request("https://collector.example/report", { method: "POST", body: JSON.stringify(report) }),
+    { ...env, SLACK_WEBHOOK: "https://hooks.example/x" }, { waitUntil: (promise) => told.push(promise) });
+  await Promise.all(told);
+  return response.status;
 };
 
 test("the worker keeps a report it takes, and nothing of where it came from", async () => {
@@ -58,7 +93,10 @@ test("the worker keeps a report it takes, and nothing of where it came from", as
   const told = [];
   const posted = [];
   const fetched = globalThis.fetch;
-  globalThis.fetch = async (address, options) => posted.push([address, JSON.parse(options.body).text]);   // Slack, played here
+  globalThis.fetch = async (address, options) => {                                         // Slack, played here
+    posted.push([address, JSON.parse(options.body).text]);
+    return new Response("ok");
+  };
   const sent = await worker.fetch(new Request("https://collector.example/report", {
     method: "POST", body: JSON.stringify(made()), headers: { "cf-connecting-ip": "203.0.113.9", "user-agent": "attrapp/f0adad9" },
   }), { ...env, SLACK_WEBHOOK: "https://hooks.example/x" }, { waitUntil: (promise) => told.push(promise) });
@@ -66,7 +104,7 @@ test("the worker keeps a report it takes, and nothing of where it came from", as
   globalThis.fetch = fetched;
   assert.equal(sent.status, 201);
   assert.equal(env.kept.length, 1);
-  assert.deepEqual(env.kept[0].values.slice(1, 3), ["00112233aabbccdd", "f0adad9"]);
+  assert.deepEqual([env.kept[0].installation, env.kept[0].version], ["00112233aabbccdd", "f0adad9"]);
   assert.doesNotMatch(JSON.stringify(env.kept), /203\.0\.113\.9|user-agent/);
   assert.deepEqual(posted, [["https://hooks.example/x", line(made())]]);
 });
@@ -116,4 +154,43 @@ test("partial format 1 reports and unavailable measurements remain accepted and 
     assert.doesNotThrow(() => line(report));
     assert.doesNotThrow(() => digest([report]));
   }
+});
+
+test("Slack hears of an installation once a day, and of no more than twenty installations", async () => {
+  const env = database();
+  const posted = await slack(async () => {
+    assert.equal(await sent(env, made()), 201);
+    assert.equal(await sent(env, { ...made(), hours: 24 }), 201);                       // again that day: kept in its place
+    for (let i = 0; i < 30; i++) assert.equal(await sent(env, { ...made(), installation: i.toString(16).padStart(16, "0") }), 201);
+  });
+  assert.equal(env.kept.length, 31);
+  assert.equal(JSON.parse(env.kept.find((row) => row.installation === "00112233aabbccdd").body).hours, 24);
+  assert.equal(posted.length, 20);
+});
+
+test("a day takes no more than 500 installations, and those it has may send again", async () => {
+  const env = database();
+  const day = new Date().toISOString().slice(0, 10);
+  const add = env.db.prepare("INSERT INTO reports (day, installation, body) VALUES (?, ?, '{}')");
+  for (let i = 0; i < 500; i++) add.run(day, i.toString(16).padStart(16, "0"));
+  await slack(async () => {
+    assert.equal(await sent(env, made()), 429);
+    assert.equal(await sent(env, { ...made(), installation: "0000000000000007" }), 201);
+  });
+  assert.equal(env.kept.length, 500);
+});
+
+test("the week's message holds the seven days up to now's, not the day of the last one", async () => {
+  const env = database();
+  const day = (ago) => new Date(Date.now() - ago * 86400e3).toISOString().slice(0, 10);
+  const add = env.db.prepare("INSERT INTO reports (day, installation, body) VALUES (?, ?, ?)");
+  add.run(day(7), "0000000000000001", JSON.stringify(made()));
+  add.run(day(6), "0000000000000002", JSON.stringify(made()));
+  add.run(day(0), "0000000000000003", JSON.stringify(made()));
+  const told = [];
+  const posted = await slack(async () => {
+    await worker.scheduled({}, { ...env, SLACK_WEBHOOK: "https://hooks.example/x" }, { waitUntil: (promise) => told.push(promise) });
+    await Promise.all(told);
+  });
+  assert.deepEqual(posted, [["https://hooks.example/x", digest([made(), made()])]]);
 });

@@ -24,9 +24,9 @@
 // when sent, on a busy Mac, a replay told the app of a move 2 ms after the one before where the flight had 20, and a
 // slider, which carries on with the finger's last speed, ended 0.046 further (flight-run-10).
 //
-// A touch reaches the compositor as audit/hidtap.m's tap does: a digitizer event of a hand from the built-in touch
-// screen's HID service (ACEFADE00000007), dispatched into the compositor's HID event system as a client, so that it
-// finds what is under each finger and sends the touch to the process that owns it. The hand holds every finger that
+// A touch reaches the compositor as audit/hidtap.m's tap does: a digitizer event of a hand from the main display's touch
+// screen's HID service (TouchScreen), dispatched into the compositor's HID event system as a client, so that it finds
+// what is under each finger and sends the touch to the process that owns it. The hand holds every finger that
 // is on the screen, each by its own number, and says what changed: a finger down, a finger moved, a finger lifted. A
 // cancelled touch is lifted, and the compositor and the app decide again whether to cancel it. A finger still down at
 // the end is lifted.
@@ -38,7 +38,9 @@
 //
 // One line of JSON per step sent goes to stdout: {"step": N, "phase", "finger", "late": MILLISECONDS}, with "hand" or
 // "key" or "text" in place of "phase" for those; the first says how many services the event system has and whether the
-// thread is a real-time one: {"services": N, "realTime": true | false}.
+// thread is a real-time one, which service is the touch screen and whether the device has it, and which of the
+// services the steps name it has: {"services": N, "realTime": true | false, "touchScreen": "HEX", "touchScreenThere":
+// true | false, "named": {"HEX": true | false}}.
 #import <Foundation/Foundation.h>
 #import <dlfcn.h>
 #import <mach/mach.h>
@@ -129,6 +131,38 @@ static NSSet<NSNumber *> *Present(Client client) {
     return found;
 }
 
+// The main display's touch screen, which the compositor takes a finger's touches from. In a device whose HID is the
+// Simulator's own it is ACEFADE00000007, built in and display-integrated (flightwatch-probe-2). A device that Xcode
+// 27.2's DeviceHub attaches to, every booted one while it is open, has HID of CoreDevice's in its place: a "CoreDevice
+// touchscreen" on each display, with a number of each boot, and no ACEFADE00000007, so that a hand from that number
+// reached nothing, nor one from ACEFADE00000008, a digitizer on the resizable display. One from the touch screen whose
+// displayUUID is QuartzCore's main display's uniqueId reached the app (hid-taps-1, hid-services-2). Once DeviceHub
+// quits, such a device has neither until it boots again, which the first line says (touchScreenThere).
+static uint64_t TouchScreen(Client client, NSSet<NSNumber *> *present) {
+    const uint64_t simulators = 0xACEFADE00000007ULL;
+    if ([present containsObject:@(simulators)]) return simulators;
+    CFArrayRef (*copyServices)(Client) = Call("IOHIDEventSystemClientCopyServices");
+    CFTypeRef (*idOf)(void *) = Call("IOHIDServiceClientGetRegistryID");
+    CFTypeRef (*property)(void *, CFStringRef) = Call("IOHIDServiceClientCopyProperty");
+    NSString *main = [[[NSClassFromString(@"CADisplay") valueForKey:@"mainDisplay"] valueForKey:@"uniqueId"] description];
+    uint64_t found = simulators;
+    BOOL builtIn = NO;
+    for (id service in CFBridgingRelease(copyServices(client)) ?: @[]) {
+        void *each = (__bridge void *)service;
+        id page = CFBridgingRelease(property(each, CFSTR("PrimaryUsagePage"))), usage = CFBridgingRelease(property(each, CFSTR("PrimaryUsage")));
+        id display = CFBridgingRelease(property(each, CFSTR("displayUUID"))), inside = CFBridgingRelease(property(each, CFSTR("Built-In")));
+        id registry = (__bridge id)idOf(each);
+        if (![page isKindOfClass:NSNumber.class] || [page intValue] != 13 || ![usage isKindOfClass:NSNumber.class] || [usage intValue] != 4
+            || !main || ![[display description] isEqual:main] || ![registry isKindOfClass:NSNumber.class])
+            continue;
+        if (found == simulators || (!builtIn && [inside boolValue])) {
+            found = [registry unsignedLongLongValue];
+            builtIn = [inside boolValue];
+        }
+    }
+    return found;
+}
+
 // A hand as flightwatch.m wrote it down, from its own service if that is there (PRESENT), else from SENDER.
 static Event Recorded(NSDictionary *step, uint64_t sender, NSSet<NSNumber *> *present, uint64_t now) {
     Event (*digitizer)(CFAllocatorRef, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, double, double, double, double, double, Boolean, Boolean,
@@ -192,7 +226,6 @@ int main(int argc, char **argv) {
         }
         double start = atof(argv[2]);
         mach_timebase_info(&Base);
-        uint64_t sender = argc > 3 ? strtoull(argv[3], NULL, 16) : 0xACEFADE00000007ULL;
         dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW);
         Client (*create)(CFAllocatorRef) = Call("IOHIDEventSystemClientCreate");
         void (*dispatch)(Client, Event) = Call("IOHIDEventSystemClientDispatchEvent");
@@ -202,7 +235,13 @@ int main(int argc, char **argv) {
             return 1;
         }
         NSSet<NSNumber *> *present = Present(client);
-        Say(@{@"services": @(present.count), @"realTime": @(RealTime())});
+        uint64_t sender = argc > 3 ? strtoull(argv[3], NULL, 16) : TouchScreen(client, present);
+        NSMutableDictionary<NSString *, NSNumber *> *named = [NSMutableDictionary dictionary];
+        for (NSDictionary *step in steps)
+            if ([step isKindOfClass:NSDictionary.class] && [step[@"sender"] isKindOfClass:NSString.class])
+                named[step[@"sender"]] = @([present containsObject:@(strtoull([step[@"sender"] UTF8String], NULL, 16))]);
+        Say(@{@"services": @(present.count), @"realTime": @(RealTime()), @"touchScreen": [NSString stringWithFormat:@"%llX", sender],
+              @"touchScreenThere": @([present containsObject:@(sender)]), @"named": named});
         NSMutableDictionary<NSNumber *, NSArray *> *on = [NSMutableDictionary dictionary];
         NSUInteger index = 0, sent = 0;
         NSDictionary *first = [steps.firstObject isKindOfClass:NSDictionary.class] ? steps.firstObject : nil;

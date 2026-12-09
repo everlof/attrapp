@@ -12,10 +12,11 @@ final class FlightUITests: XCTestCase {
     }
 
     // Three items asked for from the journey's server, on the port the journey serves them on, the switch turned on, the
-    // slider dragged and a word typed into the note, each with XCTest's own taps and keys.
+    // slider dragged and a word typed into the note, each with XCTest's own taps and keys. The app is opened with an
+    // argument that the flight's own opening did not have, which its replay opens it with again.
     func testSession() {
         let app = XCUIApplication()
-        app.launchArguments = ["-base", "http://127.0.0.1:5900"]
+        app.launchArguments = ["-base", "http://127.0.0.1:5900", "-opener", "XCTest"]
         app.launch()
         let next = app.buttons["next"]
         XCTAssertTrue(next.waitForExistence(timeout: 30))

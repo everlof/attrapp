@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -1105,6 +1106,19 @@ class SharedTests(Folders):
         with patch.dict(os.environ, dict(ATTRAPP_SIMCTL="0")), self.assertRaises(Executed):
             simctl.main(["simctl", "erase", ONE])
 
+    def test_erase_all_that_fails_for_a_booted_device_makes_the_erased_ones_light_again(self):
+        for udid, state in ((PRO, 1), (ONE, 3)):
+            (simctl.DEVICES / udid).mkdir(parents=True, exist_ok=True)
+            (simctl.DEVICES / udid / "light.json").write_text(json.dumps(dict(level="empty", asked="empty")))
+        self.simulator(PRO, "Work phone", "iPhone-17-Pro")
+        self.simulator(ONE, "Agent one", "iPhone-18-Pro", state=3)
+        failed = lambda arguments, **options: self.calls.append(arguments) or subprocess.CompletedProcess(arguments, 149)
+        with patch.object(simctl.subprocess, "run", side_effect=failed), \
+                patch.object(simctl.light_device, "apply", return_value=dict(level="empty")) as apply, \
+                patch.dict(os.environ, dict(ATTRAPP_SIMCTL="0")):
+            self.assertEqual(simctl.main(["simctl", "erase", "all"]), 149)
+        self.assertEqual([call.args for call in apply.call_args_list], [(PRO, "empty")])    # the booted one was not erased
+
     def test_a_url_goes_to_the_app_that_declares_its_scheme(self):
         self.boot(ONE)
         self.install(ONE)
@@ -1242,7 +1256,7 @@ class SharedTests(Folders):
         lab = "77777777-2222-3333-4444-555555555555"
         self.simulator(PRO, "Work phone", "iPhone-18-Pro")
         self.simulator(lab, "SIMULACRUM XCTEST", "iPhone-18-Pro")
-        listing = "\n".join(["== Devices ==", "-- iOS 27.2 --", f"    Work phone ({PRO}) (Shutdown) ", f"    SIMULACRUM XCTEST ({lab}) (Shutdown) ", ""])
+        listing = "\n".join(["== Devices ==", "-- iOS 27.2 --", f"    Work phone ({PRO}) (Shutdown) ", f"    SIMULACRUM XCTEST ({lab}) (Shutting Down) ", ""])
         devices = {shared_device.RUNTIME: [dict(udid=PRO, name="Work phone", state="Shutdown"), dict(udid=lab, name="SIMULACRUM XCTEST", state="Shutdown")]}
         with patch.object(simctl.Path, "cwd", return_value=Path("/Users/someone/elsewhere")):
             _, text = self.listed("devices", output=listing)
@@ -1293,9 +1307,9 @@ class SharedTests(Folders):
                 for device in found["devices"]}
         self.assertEqual(ways, {ONE: ("shared", None, "iPhone 18 Pro", ["privacy"]), PRO: ("simulator", "model", "iPhone 17", [])})
         # What a user could tell agents: which models are served, and what made a device the Simulator's own.
-        self.assertIn("iPhone 17 ×1", found["hints"][0])
-        self.assertIn("Agents asked for an iPhone 18 Pro or an iPhone 17 Pro on iOS 27.2 are served", found["hints"][0])
-        self.assertIn("privacy ×1", found["hints"][1])
+        self.assertIn("iPhone 17 ×1", found["hints"][0]["seen"])
+        self.assertIn("Agents asked for an iPhone 18 Pro or an iPhone 17 Pro on iOS 27.2 are served", found["hints"][0]["seen"])
+        self.assertIn("privacy ×1", found["hints"][1]["seen"])
 
     def test_status_names_the_shared_device_and_off_shuts_it_down(self):
         self.boot(ONE)
@@ -1679,6 +1693,23 @@ class LightTests(Folders):
         self.assertTrue(light_device.remove(PRO))
         self.assertEqual(switches.read_bytes(), original)
         self.assertIsNone(light_device.state(PRO))
+
+    def test_one_apply_at_a_time_and_none_over_a_light_device_when_asked(self):
+        # The stand-in's create and the recorder can come to one new device at once (review of 9 December).
+        self.simulator(PRO, "Work phone", "iPhone-18-Pro")
+        done = []
+        with light_device.held(PRO):
+            other = threading.Thread(target=lambda: done.append(light_device.apply(PRO, "slim")))
+            other.start()
+            other.join(0.3)
+            self.assertTrue(other.is_alive())                  # it waits for the lock
+            self.assertIsNone(light_device.state(PRO))
+        other.join(10)
+        self.assertEqual(done[0]["level"], "slim")
+        since = light_device.state(PRO)["since"]
+        self.assertIsNone(light_device.apply(PRO, "slim", unless_light=True))
+        self.assertEqual(light_device.state(PRO)["since"], since)
+        self.assertEqual([path.name for path in light_device.switches(PRO).parent.iterdir() if path.name.endswith(".tmp")], [])
 
     def test_a_home_job_left_without_a_record_is_taken_away(self):
         lab = types.SimpleNamespace(HOME_IDENTIFIER="dev.home", LAZY_LABEL="lab.lazy.")

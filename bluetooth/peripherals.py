@@ -14,8 +14,9 @@ FILE says which peripherals there are (heart-rate-strap.json beside this file wh
 
 A characteristic has a value in hex, or plays one: "heartRate" is a rate that moves between `from` and `to`, in the
 Heart Rate Measurement's form. A characteristic that notifies sends its value every `every` seconds to a central
-that has asked. Handles are given in the order of the file, from 1. Every line that comes and goes is written to
-stdout with the time: the run's record of what the app asked and what it was told.
+that has asked. Handles are given in the order of the file, from 1. A value a central writes is that central's
+alone: another central reads the file's, as no central sees what another does. Every line that comes and goes is
+written to stdout with the time: the run's record of what the app asked and what it was told.
 """
 import asyncio
 import json
@@ -27,6 +28,16 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 VERSION = 1
 INVALID_HANDLE, NOT_READABLE, NOT_WRITABLE = 1, 2, 3
+BASE = "-0000-1000-8000-00805F9B34FB"
+LONGEST = 1 << 20                                        # a line longer than this is answered with a problem
+
+
+def short(uuid):
+    """A UUID as one: in either case, and one on the Bluetooth base in its short form, as PROTOCOL.md has it."""
+    text = str(uuid).upper()
+    if len(text) == 36 and text.endswith(BASE):
+        text = text[4:8] if text.startswith("0000") else text[:8]
+    return text
 
 
 def say(**line):
@@ -38,7 +49,7 @@ class Peripheral:
         self.id, self.name, self.rssi = spec["identifier"], spec["name"], spec.get("rssi", -60)
         self.advertisement = spec.get("advertisement", {})
         self.began = time.time()
-        self.services, self.characteristics = [], {}     # the table as it is sent, and handle -> (spec, value)
+        self.services, self.characteristics = [], {}     # the table as it is sent, and handle -> (spec, the file's value)
         handle = 0
         for service in spec["services"]:
             handle += 1
@@ -46,12 +57,12 @@ class Peripheral:
             for characteristic in service["characteristics"]:
                 handle += 1
                 entry["characteristics"].append(dict(uuid=characteristic["uuid"], handle=handle, properties=characteristic["properties"]))
-                self.characteristics[handle] = [characteristic, bytes.fromhex(characteristic.get("value", ""))]
+                self.characteristics[handle] = (characteristic, bytes.fromhex(characteristic.get("value", "")))
             self.services.append(entry)
 
     def offers(self, uuids):
-        offered = {service["uuid"].upper() for service in self.services}
-        return not uuids or bool(offered & {str(uuid).upper() for uuid in uuids})
+        offered = {short(service["uuid"]) for service in self.services}
+        return not uuids or bool(offered & {short(uuid) for uuid in uuids})
 
     def value(self, handle):
         spec, stored = self.characteristics[handle]
@@ -67,27 +78,40 @@ class Session:
 
     def __init__(self, peripherals, reader, writer):
         self.peripherals, self.reader, self.writer = peripherals, reader, writer
-        self.scan, self.connected, self.notifying = None, set(), {}
+        self.scan, self.connected, self.notifying, self.written = None, set(), {}, {}
         self.who = writer.get_extra_info("peername")
+        self.draining = asyncio.Lock()               # Python before 3.10 lets one task at a time wait in drain()
 
     async def send(self, **event):
         say(to=self.who, event=event)
         self.writer.write((json.dumps(event) + "\n").encode())
-        await self.writer.drain()
+        async with self.draining:
+            await self.writer.drain()
+
+    def value(self, peripheral, handle):
+        """What this central reads: what it wrote itself, else the peripheral's own."""
+        key = (peripheral.id, handle)
+        return self.written[key] if key in self.written else peripheral.value(handle)
 
     async def advertise(self, uuids):
-        while True:
-            for peripheral in self.peripherals.values():
-                if peripheral.offers(uuids):
-                    await self.send(event="advertisement", peripheral=peripheral.id, name=peripheral.name, rssi=peripheral.rssi,
-                                    services=[service["uuid"] for service in peripheral.services], connectable=True,
-                                    **peripheral.advertisement)
-            await asyncio.sleep(1)
+        try:
+            while True:
+                for peripheral in self.peripherals.values():
+                    if peripheral.offers(uuids):
+                        await self.send(event="advertisement", peripheral=peripheral.id, name=peripheral.name, rssi=peripheral.rssi,
+                                        services=[service["uuid"] for service in peripheral.services], connectable=True,
+                                        **peripheral.advertisement)
+                await asyncio.sleep(1)
+        except ConnectionError:                      # the central is gone; run() ends the session
+            pass
 
     async def notify(self, peripheral, handle):
-        while True:
-            await self.send(event="value", peripheral=peripheral.id, handle=handle, value=peripheral.value(handle).hex(), notification=True)
-            await asyncio.sleep(peripheral.characteristics[handle][0].get("every", 1.0))
+        try:
+            while True:
+                await self.send(event="value", peripheral=peripheral.id, handle=handle, value=self.value(peripheral, handle).hex(), notification=True)
+                await asyncio.sleep(peripheral.characteristics[handle][0].get("every", 1.0))
+        except ConnectionError:
+            pass
 
     def stop(self, peripheral=None, handle=None):
         for key in [key for key in self.notifying if (peripheral is None or key[0] == peripheral) and (handle is None or key[1] == handle)]:
@@ -146,13 +170,13 @@ class Session:
             properties = set(spec["properties"])
             if op == "read":
                 if "read" in properties:
-                    await self.send(event="value", value=peripheral.value(handle).hex(), **about)
+                    await self.send(event="value", value=self.value(peripheral, handle).hex(), **about)
                 else:
                     await self.send(event="value", error=NOT_READABLE, **about)
             elif op == "write":
                 allowed = bool(properties & {"write", "writeWithoutResponse"})
                 if allowed and not spec.get("play"):
-                    peripheral.characteristics[handle][1] = bytes.fromhex(message.get("value", ""))
+                    self.written[(peripheral.id, handle)] = bytes.fromhex(message.get("value", ""))
                 if message.get("response"):
                     await self.send(event="written", **about, **({} if allowed else {"error": NOT_WRITABLE}))
             else:
@@ -168,28 +192,40 @@ class Session:
     async def run(self):
         say(central=self.who, state="connected")
         try:
-            while line := await self.reader.readline():
+            while True:
+                try:
+                    line = await self.reader.readline()
+                except ValueError:                   # longer than the reader's limit; what there was of it is dropped
+                    await self.send(event="problem", message=f"a line longer than {LONGEST} bytes")
+                    continue
+                if not line:
+                    break
                 try:
                     message = json.loads(line)
                 except ValueError:
                     await self.send(event="problem", message="not a line of JSON")
                     continue
                 say(**{"from": self.who, "message": message})
-                if isinstance(message, dict):
+                if not isinstance(message, dict):
+                    continue
+                try:
                     await self.handle(message)
+                except (ValueError, TypeError, KeyError) as error:     # a field of the wrong kind: bad hex, a list for a handle
+                    await self.send(event="problem", op=str(message.get("op")), message=f"{type(error).__name__}: {error}")
         except (ConnectionError, asyncio.IncompleteReadError):
             pass
         finally:
             if self.scan:
                 self.scan.cancel()
             self.stop()
+            self.writer.close()
             say(central=self.who, state="gone")
 
 
 async def serve(path, host, port):
     spec = json.loads(Path(path).read_text())
     peripherals = {each["identifier"]: Peripheral(each) for each in spec["peripherals"]}
-    server = await asyncio.start_server(lambda r, w: Session(peripherals, r, w).run(), host, port)
+    server = await asyncio.start_server(lambda r, w: Session(peripherals, r, w).run(), host, port, limit=LONGEST)
     say(serving=f"{host}:{port}", version=VERSION, peripherals=[p.name for p in peripherals.values()])
     async with server:
         await server.serve_forever()

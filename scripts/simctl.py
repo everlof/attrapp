@@ -142,10 +142,16 @@ def read_json(path):
 
 
 def write_json(path, value):
+    """The file whole or not at all, through a temporary file of this writer's own: the watcher of the shared route and a
+    command can write one device's record at the same moment, and with one name between them one lost its file."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + ".tmp")
-    temporary.write_text(json.dumps(value, indent=2) + "\n")
-    temporary.replace(path)
+    descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "w") as file:
+            file.write(json.dumps(value, indent=2) + "\n")
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
 
 
 @contextmanager
@@ -769,12 +775,22 @@ def watch_served(pause=1.0):
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             return 0
-        while standing := shared_device.standing_all():
-            models = {state.get("profile", shared_device.MODEL) for _, state in previews() if shared(state)}
-            if set(standing) - models:
-                release()                               # a shared device whose last device has gone
-            if not models:
-                break
+        faults = 0
+        while True:
+            try:
+                standing = shared_device.standing_all()
+                if not standing:
+                    break
+                models = {state.get("profile", shared_device.MODEL) for _, state in previews() if shared(state)}
+                if set(standing) - models:
+                    release()                           # a shared device whose last device has gone
+                if not models:
+                    break
+                faults = 0
+            except Exception:                           # asked again in a second; a watcher that ended left the device up
+                faults += 1
+                if faults * pause >= 60:
+                    raise
             time.sleep(pause)
     return 0
 
@@ -840,7 +856,11 @@ def erase(arguments):
     global SERVED
     SERVED = "light"                                 # erased by the Simulator here, and made light again
     erased = subprocess.run([XCRUN, "simctl", "erase", *arguments])
-    for udid, record in light.items() if not erased.returncode else ():
+    # Whatever simctl's exit: `erase all` fails for a booted device after it has erased the shut-down ones. A device that
+    # is not shut down was not erased, and keeps what makes it light.
+    for udid, record in light.items():
+        if (light_device.simulator(udid) or {}).get("state") != 1:
+            continue
         try:
             journal.note(device=udid, light=light_device.apply(udid, record.get("asked") or record["level"])["level"])
         except (OSError, ValueError, RuntimeError, KeyError, subprocess.SubprocessError) as error:
@@ -915,7 +935,7 @@ def listing(arguments):
         return 0
     lines, kept = [], []
     for line in result.stdout.splitlines():
-        device = re.search(rf"\(({UDID})\) \((\w+)\)", line)
+        device = re.search(rf"\(({UDID})\) \(([^)]+)\)", line)                # "(Shutting Down)" too
         if device and device[1] in hidden:
             continue
         if device and device[1] in booted:

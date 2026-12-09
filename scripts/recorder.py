@@ -159,8 +159,9 @@ def recent_calls(minutes=15):
     path = journal.PLACES[0] / journal.NAME
     try:
         with path.open("rb") as file:
-            file.seek(max(0, file.seek(0, 2) - 512 * 1024))
-            lines = file.read().splitlines()[1:]
+            start = max(0, file.seek(0, 2) - 512 * 1024)
+            file.seek(start)
+            lines = file.read().splitlines()[1 if start else 0:]      # the first line is half a line only past the start
     except OSError:
         return []
     found, since = [], time.time() - minutes * 60
@@ -238,9 +239,13 @@ def lighten(udid, name, came, reason, device_set):
         return dict(left="it was booting before it could be made light")
     began = time.monotonic()
     try:
-        made = light_device.apply(udid, level_now)
+        # Asked again under apply's lock: the stand-in's `create` may be making it light this moment, when the recorder could
+        # not tell that the call was the stand-in's (its process had ended before CoreSimulator's line was read).
+        made = light_device.apply(udid, level_now, unless_light=True)
     except (OSError, ValueError, RuntimeError, KeyError) as error:   # apply takes back what it wrote: the device stays whole
         return dict(left=str(error)[:300])
+    if made is None:
+        return dict(left="it was light already")
     result = dict(level=made["level"], seconds=round(time.monotonic() - began, 3))
     after = light_device.simulator(udid)
     if after and after.get("state") != 1:

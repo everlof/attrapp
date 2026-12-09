@@ -242,6 +242,17 @@ class DailyTests(Isolated):
             daily.run()                                                               # offline: tried again at the next start
             self.assertEqual(updated.call_count, 3)
 
+    def test_a_start_that_only_sends_the_report_keeps_the_update_it_refused(self):
+        settings.store("update.auto", "true")
+        settings.store("stats.send", "true")
+        refused = dict(done="refused", why="the unit tests of abc1234 did not pass on this Mac")
+        with mock.patch.object(update, "update", return_value=refused), mock.patch.object(stats, "send", return_value=dict(sent=True)):
+            stats.remember(sent=time.time())
+            self.assertEqual(daily.run()["did"], dict(update=refused))
+            stats.remember(sent=time.time() - daily.WEEK - 1)
+            self.assertEqual(daily.run()["did"], dict(stats=dict(sent=True)))          # the update is not due again for a day
+        self.assertEqual(daily.read()["did"], dict(update=refused, stats=dict(sent=True)))
+
     def test_nothing_is_done_with_both_off(self):
         with mock.patch.object(update, "update") as updated, mock.patch.object(stats, "send") as sent:
             self.assertEqual(daily.run()["did"], {})

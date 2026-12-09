@@ -217,6 +217,17 @@ OPENERS = ("launch", "openurl")
 # How a flight says that a tap on the app's icon on the lab's home screen brought an opening of it (by_icon): the replay
 # sends the tap again, and times what came after from the opening, as after OPENERS'.
 ICON_TAP = "a tap on its icon"
+# And that Xcode's launch brought one (by_xcode): an open request of the app's that waits for a debugger, as xcodebuild's
+# does when a UI test's XCUIApplication.launch() asks for the app, and Xcode's when it runs it. The replay makes it again
+# as a launch of the app with the arguments the flight's process had, at the moment of the request, and times what came
+# after from the opening.
+XCODE_LAUNCH = "Xcode's launch"
+# The variables such a request names that are Xcode's own, not those of a test's launchEnvironment or a scheme's.
+XCODE_VARIABLES = ("DYLD_", "__XPC_", "XCODE_", "__XCODE_", "PERFC_", "OS_ACTIVITY_", "CA_", "LLVM_PROFILE_FILE", "NSUnbufferedIO",
+                   "IDE_CHOSEN_LOGGING_METHOD", "APP_DISTRIBUTOR_ID_OVERRIDE", "SWIFT_BACKTRACE", "TERM")
+# How the device's launchd says that XCTest ended a process of the app's, as it does before it opens the app again for a
+# test and at XCUIApplication.terminate() (process_ends): the replay ends the app's there with simctl's terminate.
+XCTEST_ENDED = "Terminating for automation testing"
 # launch's own options that a replay keeps; the others say where its output goes, or wait for a debugger.
 LAUNCH_KEPT = ("--terminate-running-process",)
 # Where the Mac's crash reporter writes its report of a process that a fault ended, a Simulator app's among them, and
@@ -261,7 +272,8 @@ def build(label):
     clang = ["/usr/bin/xcrun", "--sdk", "iphonesimulator", "clang", "-target", "arm64-apple-ios17.0-simulator", "-fobjc-arc", "-Wall", "-Werror"]
     library = subprocess.run(clang + ["-dynamiclib", "-framework", "Foundation", "-framework", "UIKit", str(HERE / "flight" / "attrapp-flight.m"),
                                       "-o", str(folder / LIBRARY)], capture_output=True, text=True, timeout=600)
-    player = subprocess.run(clang + ["-framework", "Foundation", str(HERE / "flight" / "flightplay.m"), "-o", str(folder / PLAYER)],
+    # QuartzCore for the main display's touch screen (flightplay.m, TouchScreen).
+    player = subprocess.run(clang + ["-framework", "Foundation", "-framework", "QuartzCore", str(HERE / "flight" / "flightplay.m"), "-o", str(folder / PLAYER)],
                             capture_output=True, text=True, timeout=600)
     # A monitor of the HID event system is shown events only with its entitlement, which a Simulator reads from this
     # section of the executable (flightwatch-probe-1).
@@ -409,8 +421,8 @@ def cuts_of(opened, given_steps):
     """Where a replay is timed afresh, in seconds of the flight: each opening of the app after the first that one of
     the flight's own commands brought (OPENERS, given after the opening before), or a tap on its icon on the lab's home
     screen (ICON_TAP). The replay makes such an opening again by giving that command or sending that tap, and what came
-    after it is timed from when it came. An opening that nothing given or sent brought, as XCTest's when it opens the
-    app again for a test, the replay does not make, and keeps the flight's times."""
+    after it is timed from when it came. Xcode's launch is given so too (by_xcode). An opening that nothing given or
+    sent brought, the replay does not make, and keeps the flight's times."""
     return [opening["at"] for before, opening in zip(opened, opened[1:])
             if opening.get("by") == ICON_TAP
             or any(each.get("operation") == "simctl" and each.get("command") in OPENERS and before["at"] <= each["at"] <= opening["at"]
@@ -541,6 +553,31 @@ def question_came(udid, flight_questions, question, since, start, unshown):
     return came
 
 
+def in_replay(played, at):
+    """When the moment AT of a flight, in seconds after its app became active, is due in its replay as PLAYED (play's
+    result): as long after the last cut before it as it came after that cut in the flight, where a cut is an opening that
+    the replay made again or a question of the system's that a finger answered, which the replay times what came after
+    from (timeline); AT itself before the first."""
+    cuts = []
+    openings = played.get("openings") or {}
+    flown, again = [each["at"] for each in openings.get("flight") or []], [each["at"] for each in openings.get("replay") or []]
+    for cut in openings.get("timedAfresh") or []:
+        if cut in flown and flown.index(cut) < len(again):
+            cuts.append((cut, again[flown.index(cut)]))
+    questions = played.get("questions") or {}
+    for cut in questions.get("timedAfresh") or []:
+        question = next((each for each in questions.get("flight") or [] if each.get("at") == cut), None)
+        if question is None or cut in questions.get("notShown", []):
+            continue                                 # one that did not come was waited for no longer than the flight's moment
+        alike = lambda each: (each.get("source"), each.get("header")) == (question.get("source"), question.get("header"))
+        number = sum(1 for each in questions.get("flight") or [] if alike(each) and each["at"] < cut)
+        same = [each for each in questions.get("replay") or [] if alike(each)]
+        if number < len(same):
+            cuts.append((cut, same[number]["at"]))
+    last = max((each for each in cuts if each[0] <= at), default=None)
+    return at if last is None else round(at + last[1] - last[0], 3)
+
+
 def ending_of(lines, active):
     """How the app ended, as its library wrote it (attrapp-flight.m): when, in seconds after it became active, its
     process, and the signal, or the exception nobody caught and why; None if no fault ended it."""
@@ -586,6 +623,53 @@ def process_ends(udid, bundle, since, active):
         if when >= since:
             found[int(matched[2])] = dict(at=round(when - offset - active, 3), how=re.sub(r"\[\d+\]", "", matched[3].split("\n", 1)[0]).strip())
     return found
+
+
+def xcode_opens(lines, since, active, bundle):
+    """The app's open requests since SINCE (the Unix clock's) that waited for a debugger, as Xcode's launch of it does,
+    from what the lab's home-screen process wrote (homescreen.m), in seconds after ACTIVE as in icon_taps: (at, the
+    names of their variables that are not Xcode's own). The request names its variables but never their values."""
+    offset, found = time.time() - time.clock_gettime(time.CLOCK_UPTIME_RAW), []
+    for each in lines or []:
+        detail = each.get("detail") if isinstance(each.get("detail"), dict) else {}
+        options = detail.get("options") if isinstance(detail.get("options"), dict) else {}
+        debugging = options.get("__DebugOptions") if isinstance(options.get("__DebugOptions"), dict) else {}
+        if each.get("step") == "open request" and detail.get("bundle") == bundle and debugging.get("__WaitForDebugger") \
+                and isinstance(each.get("at"), (int, float)) and each["at"] + REFERENCE_DATE >= since:
+            names = [name for name in debugging.get("__Environment") or [] if isinstance(name, str) and not name.startswith(XCODE_VARIABLES)]
+            found.append((round(each["at"] + REFERENCE_DATE - offset - active, 3), names))
+    return found
+
+
+def by_xcode(opened, requests, given_steps, bundle):
+    """OPENED, the app's openings in turn, with each after the first that Xcode's launch brought said to be so: one of
+    REQUESTS (xcode_opens) came after the opening before and before it, nothing given or sent brought it, and its
+    process wrote the arguments it was started with (opened_of). And the steps that make what Xcode and XCTest did to
+    the app's processes again in a replay, given as simctl's commands are: a launch at each such request's moment with
+    those arguments and the names of the variables whose values the flight has not, and a terminate wherever XCTest
+    ended a process of the app's (XCTEST_ENDED)."""
+    marked, steps = [], []
+    for index, each in enumerate(opened):
+        if XCTEST_ENDED in (each.get("end") or {}).get("how", ""):
+            steps.append(dict(at=each["end"]["at"], operation="simctl", command="terminate", what=[bundle], by=XCODE_LAUNCH))
+        before = opened[index - 1] if index else None
+        request = next((found for found in requests if before is not None and before["at"] <= found[0] <= each["at"]), None)
+        brought = before is not None and (each.get("by") or any(
+            step.get("operation") == "simctl" and step.get("command") in OPENERS and before["at"] <= step["at"] <= each["at"] for step in given_steps))
+        if request is None or brought or "arguments" not in each:
+            marked.append(each)
+            continue
+        marked.append(dict(each, by=XCODE_LAUNCH))
+        steps.append(dict(at=request[0], operation="simctl", command="launch", what=[bundle, *each["arguments"]],
+                          options=["--terminate-running-process"], variables=request[1], by=XCODE_LAUNCH))
+    return marked, sorted(steps, key=lambda step: step["at"])
+
+
+def opened_of(lines, active):
+    """The app's openings in what its library wrote, as a flight keeps them: each in seconds after ACTIVE (the uptime
+    clock's), with its process and the arguments that process was started with, where the library wrote them."""
+    given = {each.get("pid"): each["arguments"] for each in lines if each.get("event") == "active" and isinstance(each.get("arguments"), list)}
+    return [dict(at=round(uptime - active, 4), pid=pid, **({"arguments": given[pid]} if pid in given else {})) for uptime, pid in openings(lines)]
 
 
 def with_ends(opened, ends):
@@ -1932,8 +2016,10 @@ def stop(device, out):
             shutil.copytree(app, out / "app" / app.name, symlinks=True)
     screen = next((each.get("screen") for each in lines if each.get("event") == "active"), None)
     home_lines = home_said(udid)
-    opened = by_icon(with_ends([dict(at=round(uptime - active, 4), pid=pid) for uptime, pid in openings(lines)], process_ends(udid, bundle, began, active)),
-                     icon_taps(home_lines, began, active, bundle))
+    opened = by_icon(with_ends(opened_of(lines, active), process_ends(udid, bundle, began, active)), icon_taps(home_lines, began, active, bundle))
+    # Xcode's launches of the app and XCTest's ends of it, which the replay makes again with simctl's launch and terminate.
+    opened, xcode_steps = by_xcode(opened, xcode_opens(home_lines, began, active, bundle), given_steps, bundle)
+    given_steps = sorted(given_steps + xcode_steps, key=lambda each: each["at"])
     asked = questions_of(home_lines, began, active)
     ended = ending_of(lines, active)
     report = crash_report(bundle, ended["pid"], began - 5, limit=120) if ended else None
@@ -2073,7 +2159,9 @@ def play(device, flight_folder, fresh=False, real_clock=False):
     gave = []
     library = xctest.into_apps(udid, built / LIBRARY)
     began, slept = time.time(), asleep()
-    hold(udid, dict(id=play_id, kind="playing", app=bundle, of=flight["id"], began=began))
+    # The player's address in the flight that is played, which the library gives the app opened again (attrapp-flight.m).
+    hold(udid, dict(id=play_id, kind="playing", app=bundle, of=flight["id"], began=began,
+                    **({"bluetooth": dict(via=left["bluetooth"]["via"])} if left.get("bluetooth") else {})))
     try:
         stand_ins(udid)
         if "motion" in flight:                       # as far gone on as when the flight's app was opened
@@ -2122,8 +2210,7 @@ def play(device, flight_folder, fresh=False, real_clock=False):
         _, replay_steps = steps_of(replay)
         replay_ended = ending_of(replay, start)
         home_lines = home_said(udid)
-        replay_opened = by_icon(with_ends([dict(at=round(uptime - start, 4), pid=pid) for uptime, pid in openings(replay)],
-                                          process_ends(udid, bundle, began, start)), icon_taps(home_lines, began, start, bundle))
+        replay_opened = by_icon(with_ends(opened_of(replay, start), process_ends(udid, bundle, began, start)), icon_taps(home_lines, began, start, bundle))
         replay_asked = questions_of(home_lines, began, start)
         replayed, _ = net.archive(udid, f"{int(time.time() - began) + 60}s", bundle, since=began)
     finally:
@@ -2157,6 +2244,9 @@ def play(device, flight_folder, fresh=False, real_clock=False):
                 libraries=left.get("libraries"), given=dict(of=len(given_steps), done=gave),
                 sent=next((each for each in said if "sent" in each), None), shifted=next((each["shifted"] for each in said if "shifted" in each), 0),
                 services=next((each["services"] for each in said if "services" in each), None),
+                # The touch screen the player sent from, and whether the device had it: one that DeviceHub left when it
+                # quit has none until it boots again (flightplay.m, TouchScreen).
+                touchScreen=next((dict(sender=each["touchScreen"], there=each.get("touchScreenThere")) for each in said if "touchScreen" in each), None),
                 realTime=next((each["realTime"] for each in said if "realTime" in each), None), lateMedian=late[len(late) // 2] if late else 0,
                 sentLog=str(folder(udid) / f"{play_id}.sent.ndjson"),
                 lateMost=max(late or [0]), screen=dict(flight=flight.get("screen"), replay=screen, same=flight.get("screen") == screen),
@@ -2889,6 +2979,9 @@ def run(label, fixture, port=5900):
                                                                              for name, asked in (("flight", result["stopped"].get("questions") or []),
                                                                                                  ("replay", result["played"]["questions"]["replay"]))}),
             "s after the app became active")
+        # Where a moment of the flight's was due in the replay, which times what came after a question from when it came:
+        # lsd took 2.7 s longer to ask in flight-run-64.
+        due = lambda at: in_replay(result["played"], at)
         result["checks"] = {
             "the flight holds every touch and request": result["stopped"]["touches"] >= 10 and result["stopped"]["requests"] == 3
                                                         and result["stopped"]["watched"],
@@ -2916,8 +3009,8 @@ def run(label, fixture, port=5900):
             "the flight holds what attrapp and simctl told the app, and gave it again": result["stopped"]["given"] == 13
                 and not result["stopped"]["notGiven"] and len(result["played"]["given"]["done"]) == 13
                 and not any("error" in each for each in result["played"]["given"]["done"]),
-            # Each is given again at the moment it began in the flight; how long it takes to tell the app is its own,
-            # a second or two on a busy Mac.
+            # Each is given again at the moment it began in the flight, timed from the question before it as in the
+            # flight (due); how long it takes to tell the app is its own, a second or two on a busy Mac.
             # Moved since: `play` gives the device the route it was on when the flight began, as far along as when the
             # flight's app was opened, which is as long after the route began as the journey took to open it. Begun again
             # from its start, the replay's app would be told places that much behind. How long an app takes to open
@@ -2926,32 +3019,32 @@ def run(label, fixture, port=5900):
                 all(on_route(said) for said in (recorded, replayed)) and behind >= 80
                 and abs(along(recorded) - along(replayed)) <= behind / 2
                 and told_places(recorded)[-1][1:] == told_places(replayed)[-1][1:] == as_place(PLACES["during"])
-                and abs(told_places(recorded)[-1][0] - told_places(replayed)[-1][0]) <= 2.0,
+                and abs(due(told_places(recorded)[-1][0]) - told_places(replayed)[-1][0]) <= 2.0,
             # Dark since the flight: `play` gives the device the light it had when the flight began.
             "the app began light, as the device was when the flight began, and was told it turned dark when it turned":
                 result["stopped"].get("appearance") == "light"
                 and [style for _, style in told_appearances(recorded)] == [style for _, style in told_appearances(replayed)] == [LIGHT, DARK]
-                and abs(told_appearances(recorded)[1][0] - told_appearances(replayed)[1][0]) <= 2.0,
+                and abs(due(told_appearances(recorded)[1][0]) - told_appearances(replayed)[1][0]) <= 2.0,
             # Small text since the flight: `play` gives the device the text size and contrast it had when the flight began,
             # which the buttons the touches land on are sized by.
             "the app began with the flight's text size and contrast, and was told of their change when it came":
                 result["stopped"].get("look") == LOOK["before"]
                 and [size for _, size in told_sizes(recorded)] == [size for _, size in told_sizes(replayed)] == TOLD_SIZES
                 and [contrast for _, contrast in told_contrasts(recorded)] == [contrast for _, contrast in told_contrasts(replayed)] == [1, 0]
-                and abs(told_sizes(recorded)[1][0] - told_sizes(replayed)[1][0]) <= 2.0
-                and abs(told_contrasts(recorded)[1][0] - told_contrasts(replayed)[1][0]) <= 2.0,
+                and abs(due(told_sizes(recorded)[1][0]) - told_sizes(replayed)[1][0]) <= 2.0
+                and abs(due(told_contrasts(recorded)[1][0]) - told_contrasts(replayed)[1][0]) <= 2.0,
             # Asked again in the replay's new installation, where the replayed finger allowed it once it was asked.
             "the app was allowed to send notifications, in the replay too, and told of the notification when the flight's was":
                 recorded.get("allowed") is True and replayed.get("allowed") is True and asked_to_notify(out) == (2, 2)
                 and told_notification(recorded)[0] == told_notification(replayed)[0] == NOTIFICATION
-                and abs(told_notification(recorded)[1] - told_notification(replayed)[1]) <= 2.0,
+                and abs(due(told_notification(recorded)[1]) - told_notification(replayed)[1]) <= 2.0,
             # Asked to send them quietly before the flight: the server held no answer for the replay's new installation
             # but the flight's, which `play` gave it.
             "the app was told it could send notifications quietly when it opened, in the replay's new installation too":
                 result["before"]["notifying"] == recorded.get("notifying") == replayed.get("notifying") == QUIETLY
                 and (result["stopped"].get("notifications") or {}).get("answer") == "provisional",
             "Low Power Mode came when it came": None not in (told_low_power(recorded), told_low_power(replayed))
-                                                and abs(told_low_power(recorded) - told_low_power(replayed)) <= 2.0,
+                                                and abs(due(told_low_power(recorded)) - told_low_power(replayed)) <= 2.0,
             # The finger's Open is timed from when the question came on the screen, which lsd took 3.6 s longer to ask in
             # the replay of flight-run-40, and the URL comes when it is answered.
             "the replayed finger answered the system's question as long after it came as in the flight":
@@ -2963,10 +3056,10 @@ def run(label, fixture, port=5900):
                 and abs((told_url(recorded)[1] - answered_at(result["stopped"]["questions"]))
                         - (told_url(replayed)[1] - answered_at(result["played"]["questions"]["replay"]))) <= 2.0,
             "the shake came when it came": None not in (told_shake(recorded), told_shake(replayed))
-                                           and abs(told_shake(recorded) - told_shake(replayed)) <= 2.0,
+                                           and abs(due(told_shake(recorded)) - told_shake(replayed)) <= 2.0,
             # A day on, give or take the seconds that the opening's label and the wall clock are rounded to.
             "the app's clock moved a day when it moved": None not in (told_time(recorded)[0], told_time(replayed)[0])
-                and abs(told_time(recorded)[0] - told_time(replayed)[0]) <= 2.0
+                and abs(due(told_time(recorded)[0]) - told_time(replayed)[0]) <= 2.0
                 and all(abs(told_time(each)[1] - 86400) <= 5 for each in (recorded, replayed)),
             # iOS 27's slider carries on with the finger's last speed, which UIKit takes from the events' stamps. Stamped
             # when sent, on a busy Mac, it ended 0.005 to 0.046 apart (flight-run-2 to -10); stamped with their moments
@@ -2977,7 +3070,7 @@ def run(label, fixture, port=5900):
             "two fingers pinched, and the app was told the same scale when it was told it":
                 None not in (told_pinch(recorded)[0], told_pinch(replayed)[0]) and told_pinch(recorded)[1] > 1.5
                 and abs(told_pinch(recorded)[1] - told_pinch(replayed)[1]) <= 0.01
-                and abs(told_pinch(recorded)[0] - told_pinch(replayed)[0]) <= 0.5,
+                and abs(due(told_pinch(recorded)[0]) - told_pinch(replayed)[0]) <= 0.5,
             "the app's clock began where it began": len(opened) == 2 and abs((opened[0] - opened[1]).total_seconds()) <= 15,
             # Standing still since: `play` gives the device the walk the flight's app was opened into, as far gone on,
             # and the replay's app, whose clock is the flight's, is told it on that clock.
@@ -2995,11 +3088,11 @@ def run(label, fixture, port=5900):
                 for said in (recorded, replayed)),
             # Given again at their moments, as `attrapp motion`, `audio` and `nfc` gave them in the flight.
             "the walk turned to a run when it did": None not in (later["flight"]["ran"], later["replay"]["ran"])
-                                                    and abs(later["flight"]["ran"] - later["replay"]["ran"]) <= 1.0,
+                                                    and abs(due(later["flight"]["ran"]) - later["replay"]["ran"]) <= 1.0,
             "Listen heard the tone an octave up, as in the flight": all(
                 each["heard"] and abs(each["heard"][1][0] - (TONE_PEAK - 3)) <= 1 and abs(each["heard"][1][1] - 2 * TONE) <= 5 for each in later.values()),
             "Read read the sticker put near while it waited, when it was put near": all(each["read"] and each["read"][1] == [STICKER] for each in later.values())
-                and abs(later["flight"]["read"][0] - later["replay"]["read"][0]) <= 1.0,
+                and abs(due(later["flight"]["read"][0]) - later["replay"]["read"][0]) <= 1.0,
             # The sound file and the tag's, gone before the replay, and simctl push's payload.
             "the flight kept a copy of each file a command read, and the replay was given the copies":
                 sorted(re.sub(r"^(simctl-)?\d+-", "", name) for name in result["keptFiles"]) == ["notification.json", "octave.wav", "sticker.json"]
@@ -3146,6 +3239,14 @@ def uitest(label, fixture):
             "the slider ended where it ended, where the flight's app was told every move":
                 slider_alike(recorded, replayed, result["played"]["compared"]) is not False,
         }
+        # XCTest ended the app's first process and Xcode opened it again for the test, with the test's arguments: the
+        # replay does both where they came, and times the test's touches from its own opening again.
+        flown, again = result["stopped"]["openings"], result["played"]["openings"]["replay"]
+        result["checks"]["the replay ended the app where XCTest ended it, within a second"] = len(flown) == len(again) == 2 \
+            and XCTEST_ENDED in (flown[0].get("end") or {}).get("how", "") and abs(((again[0].get("end") or {}).get("at") or 99) - flown[0]["end"]["at"]) <= 1.0
+        result["checks"]["and opened it again where Xcode's launch did, with the test's arguments, timed afresh from there"] = len(flown) == len(again) == 2 \
+            and flown[1].get("by") == XCODE_LAUNCH and flown[1].get("arguments") == again[1].get("arguments") != flown[0].get("arguments") \
+            and result["played"]["openings"]["timedAfresh"] == [flown[1]["at"]]
         if slider_alike(recorded, replayed, result["played"]["compared"]) is None:
             say(f"the flight's app was told {result['played']['compared']['touches']['steps']} touch steps and the replay's "
                 f"{result['played']['compared']['touches']['stepsAgain']}: the slider is not compared")
@@ -3437,13 +3538,20 @@ def again(label, kept):
         result["hardwareKeyboardBefore"] = set_keyboard_mode(udid, {})
         result["played"] = played = play(udid, flown_in, fresh=True)
         shutil.copyfile(played["sentLog"], out / "sent.ndjson")
+        # What the replay's last process showed, as `recorded` is what the flight's last showed: until one opened again
+        # writes, the file of the app's is the process's before it (the fixture keeps each process's own too).
+        last = (played["openings"]["replay"] or [{}])[-1].get("pid")
+
+        def showing():
+            return (shown(udid, bundle, last) if last else None) or shown(udid, bundle)
         if recorded.get("codes"):                    # the camera's codes, the last of which may come after the last touch
-            until(lambda: len(codes_told(shown(udid, bundle))) >= len(recorded["codes"]), 60)
+            until(lambda: len(codes_told(showing())) >= len(recorded["codes"]), 60)
         if recorded.get("bluetooth"):                # and the strap's rates
-            until(lambda: len(rates_of(strap_told(shown(udid, bundle)))) >= len(rates_of(strap_told(recorded))), 60)
-        replayed = result["replayed"] = shown(udid, bundle) or {}
+            until(lambda: len(rates_of(strap_told(showing()))) >= len(rates_of(strap_told(recorded))), 60)
+        replayed = result["replayed"] = showing() or {}
         xctest.simctl("io", udid, "screenshot", str(out / "replayed.png"), limit=120)
         compared = played["compared"]
+        due = lambda at: in_replay(played, at)       # where a moment of the flight's was due in the replay
         result["checks"] = {
             "each touch began on the same thing as in the flight": compared["touches"]["sameOrder"] and not compared["touches"]["different"],
             "every hand of the flight was sent": played["sent"]["sent"] == played["sent"]["of"] if played["sent"] else not flown.get("hands"),
@@ -3460,19 +3568,19 @@ def again(label, kept):
                 result["checks"][f"the app shows what it showed ({', '.join(shows)})"] = all(recorded[key] == replayed.get(key) for key in shows)
             for name, told in (("Low Power Mode", told_low_power), ("the shake", told_shake), ("the day's move of the clock", lambda said: told_time(said)[0])):
                 if told(recorded) is not None:
-                    result["checks"][f"{name} came when it came"] = told(replayed) is not None and abs(told(recorded) - told(replayed)) <= 2.0
+                    result["checks"][f"{name} came when it came"] = told(replayed) is not None and abs(due(told(recorded)) - told(replayed)) <= 2.0
             if told_url(recorded)[0]:
                 result["checks"]["the app was opened by the same URL"] = told_url(recorded)[0] == told_url(replayed)[0]
             if recorded.get("codes"):                # attrapp's camera: the first code as the camera starts, the others when shown
                 flown_codes, replay_codes = codes_told(recorded), codes_told(replayed)
                 result["checks"]["the camera's codes were read in turn, those after the first within a second of the flight's moments"] = \
                     [code for _, code in flown_codes] == [code for _, code in replay_codes] \
-                    and all(abs(flown_at - replay_at) <= 1.0 for (flown_at, _), (replay_at, _) in zip(flown_codes[1:], replay_codes[1:]))
+                    and all(abs(due(flown_at) - replay_at) <= 1.0 for (flown_at, _), (replay_at, _) in zip(flown_codes[1:], replay_codes[1:]))
             if recorded.get("bluetooth"):            # attrapp's Bluetooth, answered by the flight's own host
                 flown_strap, replay_strap = strap_told(recorded), strap_told(replayed)
                 result["checks"]["the app was told of its strap what the flight's was, in turn, each rate within a second of the flight's moment"] = \
                     [each[1:] for each in replay_strap][:len(flown_strap)] == [each[1:] for each in flown_strap] \
-                    and all(abs(flown_at - replay_at) <= 1.0 for (flown_at, _), (replay_at, _) in zip(rates_of(flown_strap), rates_of(replay_strap)))
+                    and all(abs(due(flown_at) - replay_at) <= 1.0 for (flown_at, _), (replay_at, _) in zip(rates_of(flown_strap), rates_of(replay_strap)))
             if recorded.get("levels"):               # the slider was moved in the flight
                 result["checks"]["the slider ended where it ended, where the flight's app was told every move"] = \
                     slider_alike(recorded, replayed, compared) is not False
@@ -3887,9 +3995,10 @@ def strap_host(peripherals, port, log):
 
 def bluetooth_journey(label, fixture, port=BLUETOOTH_PORT):
     """A flight of the fixture following a heart-rate strap through attrapp's Bluetooth, the strap played by the lab's
-    peripherals.py on PORT. The flight is played twice into new installations: with no host on the port, and with one
-    there that plays another strap, which the replay's app is not to reach. Whether each replay's app was told what the
-    flight's was, in turn, each rate within a second of the flight's moment, and asked what the flight's asked."""
+    peripherals.py on PORT, and opened again half way with simctl's launch, which says nothing of Bluetooth. The flight
+    is played twice into new installations: with no host on the port, and with one there that plays another strap,
+    which the replay's app is not to reach. Whether each process of each replay's app was told what the flight's was,
+    in turn, each rate within a second of the flight's moment, and asked what the flight's asked."""
     import flight_bluetooth as bt
     out = ROOT / "evidence" / label
     out.mkdir(parents=True)                          # a label is used once
@@ -3913,11 +4022,12 @@ def bluetooth_journey(label, fixture, port=BLUETOOTH_PORT):
     (out / "other-strap.json").write_text(json.dumps(OTHER_STRAP, indent=1) + "\n")
 
     def replayed(name, ended):
-        """A replay into a new installation, what its app was told once it had as many rates as the flight's, or in a
-        minute, and `end` after it."""
+        """A replay into a new installation, what each process of its app was told once the last had as many rates as
+        the flight's last, or in a minute, and `end` after it."""
         result[name] = played = play(udid, out / "flight", fresh=True)
-        until(lambda: len(rates_of(strap_told(shown(udid, bundle)))) >= len(rates_of(told_flight)), 60)
-        said = shown(udid, bundle)
+        pids = [each["pid"] for each in played["openings"]["replay"]]
+        until(lambda: len(rates_of(strap_told(shown(udid, bundle, pids[-1])))) >= len(rates_of(told_flight)), 60)
+        said = [shown(udid, bundle, pid) for pid in pids]
         result[ended] = end(udid, bundle)
         return played, said
     try:
@@ -3933,8 +4043,18 @@ def bluetooth_journey(label, fixture, port=BLUETOOTH_PORT):
         result["recording"] = record(udid, bundle, arguments=["-bluetooth", "YES"], environment={"ATTRAPP_BLUETOOTH": f"127.0.0.1:{port}"})
         assert result["recording"]["active"], result["recording"]
         assert until(lambda: len(rates_of(strap_told(shown(udid, bundle)))) >= RATES, 60), "the fixture was not told the strap's rates"
-        flown = result["recorded"] = shown(udid, bundle)   # what `again` compares a replay of the kept flight with
+        # Opened again with simctl's launch through the stand-in, which a replay gives again, and nothing said of
+        # Bluetooth: the flight's library gives the new process the proxy's address, which the home screen would not.
+        flight_id = result["recording"]["flight"]
+        reopened = subprocess.run(["xcrun", "simctl", "launch", "--terminate-running-process", udid, bundle, "-bluetooth", "YES"],
+                                  capture_output=True, text=True, timeout=300)
+        result["launchCommand"] = dict(exit=reopened.returncode, said=(reopened.stdout + reopened.stderr)[-400:])
+        assert until(lambda: len(openings(written(udid, flight_id))) >= 2, 90), "the app's library did not say it was opened again"
+        pids = [pid for _, pid in openings(written(udid, flight_id))[:2]]
+        assert until(lambda: len(rates_of(strap_told(shown(udid, bundle, pids[1])))) >= RATES, 60), "the app opened again was not told the strap's rates"
+        flown = result["recorded"] = shown(udid, bundle, pids[1])   # what `again` compares a replay of the kept flight with: the last process's
         told_flight = strap_told(flown)
+        told_first = strap_told(shown(udid, bundle, pids[0]))
         result["stopped"] = stop(udid, out / "flight")
         kept = json.loads((out / "flight" / "flight.json").read_text()).get("bluetooth")
         asked = [message.get("op") for session in bt.sessions(out / "flight" / "bluetooth" / SAID) for _, side, message in session or []
@@ -3951,35 +4071,50 @@ def bluetooth_journey(label, fixture, port=BLUETOOTH_PORT):
         again_played, second = replayed("playedAgain", "ended")
         other = [json.loads(line) for line in (out / "host-2.log").read_text().splitlines() if line.startswith("{")]
         result["otherHostCentrals"] = sum(1 for each in other if each.get("state") == "connected")
-        told = result["told"] = {name: strap_told(said) for name, said in (("flight", flown), ("replay", first), ("again", second))}
-        flight_said = [(what, value) for _, what, value in told["flight"]]
+        # What each process was told, in turn: the flight's, the first replay's and the second's.
+        told = result["told"] = dict(flight=[told_first, told_flight], replay=[strap_told(each) for each in first],
+                                     again=[strap_told(each) for each in second])
+        flight_said = [[(what, value) for _, what, value in each] for each in told["flight"]]
 
-        def same_told(name):                         # the flight may have kept a rate more than its app had shown when read
-            return [(what, value) for _, what, value in told[name]][:len(flight_said)] == flight_said
+        def same_told(name):
+            """Whether each process of a replay was told what the flight's same process was, in turn: up to the end of the
+            shorter where the flight ended the first process, and all the flight's app had shown when read for the last."""
+            said = [[(what, value) for _, what, value in each] for each in told[name]]
+            if len(said) != len(flight_said):
+                return False
+            ended = min(len(said[0]), len(flight_said[0]))
+            return said[0][:ended] == flight_said[0][:ended] and len(rates_of(told[name][0])) >= RATES \
+                and said[-1][:len(flight_said[-1])] == flight_said[-1]
 
         def apart(name):
-            pairs = list(zip(rates_of(told["flight"]), rates_of(told[name])))
-            return round(max(abs(one[0] - other[0]) for one, other in pairs), 3) if len(pairs) == len(rates_of(told["flight"])) else None
+            """How far apart, at most, each rate of each process came from the flight's, from that process's opening."""
+            pairs = [pair for flown_told, again_told in zip(told["flight"], told[name]) for pair in zip(rates_of(flown_told), rates_of(again_told))]
+            enough = len(told[name]) == len(told["flight"]) and len(rates_of(told[name][-1])) >= len(rates_of(told["flight"][-1]))
+            return round(max(abs(one[0] - other[0]) for one, other in pairs), 3) if pairs and enough else None
         result["ratesApart"] = {name: apart(name) for name in ("replay", "again")}
         compared = {name: (result[ended].get("bluetooth") or {}).get("compared") or {} for name, ended in (("replay", "endedFirst"), ("again", "ended"))}
         players = [((each.get("bluetooth") or {}).get("given") or {}).get("player") for each in (played, again_played)]
         result["checks"] = {
             "the fixture opened with attrapp's Bluetooth and the flight's library in it": bool(result["recording"]["active"])
                 and BLUETOOTH_LIBRARY in (flown or {}).get("libraries", []),
-            "the flight's app found the strap, was told where it sits and its battery, wrote to it and followed its rate":
-                ("found", "Pulse Strap") in flight_said and ("where", 1) in flight_said and ("battery", 90) in flight_said
-                and ("written", 0) in flight_said and len(rates_of(told["flight"])) >= RATES,
-            "the flight kept what the app and the strap's host said, through a proxy, from the app's address": bool(kept)
-                and kept.get("address") == f"127.0.0.1:{port}" and kept.get("connections") == 1 and not kept.get("refused")
+            "the flight's app found the strap, was told where it sits and its battery, wrote to it and followed its rate, "
+            "and so did the app opened again, which nothing told of Bluetooth": all(
+                ("found", "Pulse Strap") in each and ("where", 1) in each and ("battery", 90) in each and ("written", 0) in each
+                for each in flight_said) and all(len(rates_of(each)) >= RATES for each in told["flight"]),
+            "the flight kept what each process of the app and the strap's host said, through a proxy, from the app's address": bool(kept)
+                and kept.get("address") == f"127.0.0.1:{port}" and kept.get("connections") == 2 and not kept.get("refused")
                 and {"hello", "scan", "connect", "discover", "notify", "read", "write"} <= set(asked),
+            "each replay opened the app again where the flight's was, with simctl's launch": all(
+                len(each["openings"]["replay"]) == 2 and each["openings"]["timedAfresh"] == [result["stopped"]["openings"][1]["at"]]
+                for each in (played, again_played)),
             "with no host on the port, `play` gave the first replay's app a host of the flight's own":
                 result["answeringBeforeFirst"] is False and bool(players[0]),
-            "the first replay's app was told what the flight's was, in turn": same_told("replay"),
+            "each process of the first replay's app was told what the flight's was, in turn": same_told("replay"),
             "and asked what the flight's asked, in the same order": compared["replay"].get("sameOrder") is True
                 and compared["replay"].get("replay", 0) >= compared["replay"].get("flight", 1),
-            "with another strap's host on the port, the second replay's app was told the flight's and never reached it":
+            "with another strap's host on the port, the second replay's processes were told the flight's and never reached it":
                 same_told("again") and result["otherHostCentrals"] == 0 and compared["again"].get("sameOrder") is True,
-            "each rate reached each replay's app within a second of the flight's moment":
+            "each rate reached each replay's processes within a second of the flight's moment":
                 all(each is not None and each <= 1.0 for each in result["ratesApart"].values()),
             "`end` stopped the flight's host each time, and nothing of the flight's Bluetooth was left running":
                 all((result[ended].get("bluetooth") or {}).get("stopped") for ended in ("endedFirst", "ended"))

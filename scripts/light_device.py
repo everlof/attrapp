@@ -27,15 +27,18 @@ when memory is wanted; launchd starts it again when it is next asked for. The ho
 SpringBoard's service for the system's alerts and shows the permission questions tccd and locationd ask there,
 as SpringBoard does; with `simctl.lightPermissionAnswer` at allow or deny it answers one that nobody taps within
 10 seconds so, and with anything else, as the default `ask`, the question waits for a tap as other alerts do.
-Only an iPhone 18 Pro and an iPhone 17 Pro on iOS 27.2 have been booted empty; another device that is
-asked to be empty is made slim.
+Every iPhone on iOS 27.2 may be booted empty (EMPTY_FAMILY below, since 6 December 2026); another device that
+is asked to be empty is made slim.
 
 This file writes and removes the device's files and keeps a record of what it wrote, in the stand-in's
 folder for the device. It boots nothing. When `simctl create` does this, and for which devices, is in
 simctl.py; `attrapp light DEVICE LEVEL` does it for one device.
 """
 import base64
+import contextlib
+import fcntl
 import json
+import os
 from pathlib import Path
 import plistlib
 import time
@@ -124,12 +127,31 @@ def slim_jobs():
     return sorted({label for labels in json.loads(SLIM.read_text())["off"].values() for label in labels})
 
 
-def apply(udid, level):
+@contextlib.contextmanager
+def held(udid):
+    """One apply or remove at a time for a device, across processes: the stand-in's `create` and the recorder, which makes
+    light what was made around the stand-in, can both come to one new device, and each takes back the other's files.
+    A lock file of its own, beside simctl's: its callers may hold that one, and flock does not nest in one process."""
+    (DEVICES / udid).mkdir(parents=True, exist_ok=True)
+    with (DEVICES / udid / ".light.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def apply(udid, level, unless_light=False):
     """Write what makes the device boot at that level. It has to be shut down: its launchd reads the list at boot.
 
     Returns the record that is kept: the level it got, which is slim where empty was asked of a device that
-    has not been booted empty, how many jobs are off, and one sentence for whoever made the device.
+    has not been booted empty, how many jobs are off, and one sentence for whoever made the device. With
+    unless_light, a device that is light already is left as it is, and None is returned.
     """
+    with held(udid):
+        if unless_light and state(udid):
+            return None
+        return _apply_held(udid, level)
+
+
+def _apply_held(udid, level):
     if level not in LEVELS:
         raise ValueError(f"a light device is one of {', '.join(LEVELS)}, not {level}")
     device = simulator(udid)
@@ -149,7 +171,7 @@ def apply(udid, level):
     watch = bool(settings.value("simctl.lightWatch"))
     idle_exit = int(settings.value("simctl.lightIdleExit")) if level == "empty" else 0
     answer = str(settings.value("simctl.lightPermissionAnswer") or "none") if level == "empty" else None
-    remove(udid)
+    _remove(udid)
     # What this call writes, and the list somebody else had made: a write that fails half way takes the rest away again
     # and puts that list back, so that the device is whole, as `create` then says, and not half light with no record
     # that `attrapp light … off` could undo (review of 6 December, partial-apply.json).
@@ -159,9 +181,8 @@ def apply(udid, level):
     except BaseException:
         for path in reversed(written):
             path.unlink(missing_ok=True)
-        (DEVICES / udid / "light.json.tmp").unlink(missing_ok=True)
         if before is not None:
-            switches(udid).write_bytes(before)
+            _write(switches(udid), before)
         raise
 
 
@@ -179,7 +200,7 @@ def _apply(udid, level, asked, keyboard, notifications, lazy, idle_exit, answer,
         job = home_job(udid, tool)
         job.parent.mkdir(parents=True, exist_ok=True)
         written.append(job)
-        job.write_bytes(plistlib.dumps({
+        _write(job, plistlib.dumps({
             "Label": tool.HOME_IDENTIFIER, "Program": str(shared_device.home_screen(tool)), "RootedSimulatorPath": True, "ProgramArguments": ["SpringBoard"],
             "MachServices": {name: True for name in (*tool.SHELL_SERVICES, *([tool.KEYBOARD_SERVICE] if keyboard else []),
                                                      *(tool.NOTIFICATION_SERVICES if notifications else ()), tool.ALERT_SERVICE)},
@@ -198,7 +219,7 @@ def _apply(udid, level, asked, keyboard, notifications, lazy, idle_exit, answer,
             keep -= set(tool.WATCH_LAUNCHER)
         for label, copy in (tool.lazy_copies(besides=keep) if lazy else {}).items():
             written.append(job.parent / f"{label}.plist")
-            (job.parent / f"{label}.plist").write_bytes(plistlib.dumps(copy, fmt=plistlib.FMT_XML))
+            _write(job.parent / f"{label}.plist", plistlib.dumps(copy, fmt=plistlib.FMT_XML))
             keep.add(label)
         # A device that has not booted yet has only the runtime's jobs; the ones CoreSimulator writes into it at its
         # first boot are not in the list then and are on, which is what a test needs of them.
@@ -216,7 +237,7 @@ def _apply(udid, level, asked, keyboard, notifications, lazy, idle_exit, answer,
                 + (f". Questions for contacts, photos, calendars and location are answered {answer} when nobody taps" if answer in ("allow", "deny")
                    else ". Questions for contacts, photos, calendars and location wait for a tap"))
     written.append(switches(udid))
-    switches(udid).write_bytes(plistlib.dumps(off))
+    _write(switches(udid), plistlib.dumps(off))
     record = dict(level=level, asked=asked, since=time.time(), jobsOff=sum(off.values()), said=said)
     # Keep the original bytes across successful applies too, including a change from one light level to another.
     record["previousSwitches"] = base64.b64encode(before).decode("ascii") if before is not None else None
@@ -229,12 +250,20 @@ def _apply(udid, level, asked, keyboard, notifications, lazy, idle_exit, answer,
     return record
 
 
+def _write(path, data):
+    """A file whole or not at all: launchd reads these at boot, and a process ended half way must not leave half a list."""
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        temporary.write_bytes(data)
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def _keep(udid, record):
     """The record of what was written, last of all, whole or not at all."""
     (DEVICES / udid).mkdir(parents=True, exist_ok=True)
-    temporary = DEVICES / udid / "light.json.tmp"
-    temporary.write_text(json.dumps(record, indent=2) + "\n")
-    temporary.replace(DEVICES / udid / "light.json")
+    _write(DEVICES / udid / "light.json", (json.dumps(record, indent=2) + "\n").encode())
 
 
 def remove(udid):
@@ -243,6 +272,11 @@ def remove(udid):
     Only what this file wrote: a list that somebody else made, SimSlim for one, is left where it is. The lab's home-screen
     job and its copies of jobs are the lab's whatever the record says, and go also where the record is missing.
     """
+    with held(udid):
+        return _remove(udid)
+
+
+def _remove(udid):
     record = state(udid)
     if not record:
         return _remove_lab_jobs(udid)
@@ -253,7 +287,7 @@ def remove(udid):
     if previous is not None:
         original = base64.b64decode(previous, validate=True)
         switches(udid).parent.mkdir(parents=True, exist_ok=True)
-        switches(udid).write_bytes(original)
+        _write(switches(udid), original)
     else:
         switches(udid).unlink(missing_ok=True)
     if record.get("level") == "empty":

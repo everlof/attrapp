@@ -152,7 +152,8 @@ def run():
     if send and began - stats.last_sent() >= WEEK:
         did["stats"] = stats.send()
     trim(journal.PLACES[0] / "daily.err")
-    record = dict(last, ran=began, did=did) if did else dict(last, ran=began)
+    # Each piece keeps what came of it last: a start that only sent the report must not lose the update it refused.
+    record = dict(last, ran=began, did={**(last.get("did") or {}), **did})
     try:
         journal.PLACES[0].mkdir(mode=0o700, parents=True, exist_ok=True)
         temporary = journal.PLACES[0] / f"daily.json.{os.getpid()}"

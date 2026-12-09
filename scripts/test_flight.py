@@ -806,6 +806,39 @@ class Openings(unittest.TestCase):
         # A tap before the app's first opening brought none of the others.
         self.assertEqual(flight_device.by_icon([dict(at=0.0, pid=1), dict(at=17.0, pid=2)], [-3.0]), [dict(at=0.0, pid=1), dict(at=17.0, pid=2)])
 
+    def test_xcodes_launch_for_a_test_is_given_again_with_the_arguments_its_process_had(self):
+        # The home-screen process's wall time 450 is the uptime clock's 150, and the app became active at 140. XCTest
+        # ended its process at 11.4 s and Xcode's launch asked for it again at 15.5 s, waiting for a debugger, with a
+        # variable of the test's own among Xcode's; record's launch did not wait, and the test's runner is another app.
+        def request(bundle, at, debugging):
+            return dict(step="open request", detail=dict(bundle=bundle, options=dict(__DebugOptions=debugging)), at=at)
+        lines = [request("b", 439.5, {"__Arguments": {"count": 2}}),
+                 request("b.xctrunner", 445.0, {"__WaitForDebugger": True, "__Environment": ["XCTestConfigurationFilePath"]}),
+                 request("b", 455.5, {"__WaitForDebugger": True, "__Environment": ["DYLD_INSERT_LIBRARIES", "MODE", "TERM", "__XPC_DYLD_LIBRARY_PATH"]}),
+                 request("b", 300.0, {"__WaitForDebugger": True})]
+        with mock.patch.object(flight_device.time, "time", return_value=flight_device.REFERENCE_DATE + 500.0), \
+                mock.patch.object(flight_device.time, "clock_gettime", return_value=200.0):
+            requests = flight_device.xcode_opens(lines, flight_device.REFERENCE_DATE + 400.0, 140.0, "b")
+        self.assertEqual(requests, [(15.5, ["MODE"])])
+        library = [dict(event="active", uptime=140.0, pid=1, arguments=["-base", "u"]), touch(141.0, "began"),
+                   dict(event="active", uptime=156.7, pid=2, arguments=["-base", "u", "-x"])]
+        opened = flight_device.opened_of(library, 140.0)
+        self.assertEqual(opened, [dict(at=0.0, pid=1, arguments=["-base", "u"]), dict(at=16.7, pid=2, arguments=["-base", "u", "-x"])])
+        opened[0]["end"] = dict(at=11.4, how="with exit reason (namespace: 15 code: 0x0) - OS_REASON_RUNNINGBOARD | <RBSTerminateContext| "
+                                              "explanation:Terminating for automation testing. reportType:None maxTerminationResistance:Absolute>")
+        marked, steps = flight_device.by_xcode(opened, requests, [], "b")
+        self.assertEqual([each.get("by") for each in marked], [None, flight_device.XCODE_LAUNCH])
+        self.assertEqual(steps, [dict(at=11.4, operation="simctl", command="terminate", what=["b"], by=flight_device.XCODE_LAUNCH),
+                                 dict(at=15.5, operation="simctl", command="launch", what=["b", "-base", "u", "-x"],
+                                      options=["--terminate-running-process"], variables=["MODE"], by=flight_device.XCODE_LAUNCH)])
+        self.assertEqual(flight_device.cuts_of(marked, steps), [16.7])
+        # Where simctl's launch brought it, whatever it waited for, it is simctl's; XCTest's end is still given.
+        marked, steps = flight_device.by_xcode(opened, requests, [dict(at=15.0, operation="simctl", command="launch", what=["b"])], "b")
+        self.assertEqual(([each.get("by") for each in marked], [each["command"] for each in steps]), ([None, None], ["terminate"]))
+        # A process that wrote no arguments, from a library of before them, is not opened again by the replay.
+        marked, steps = flight_device.by_xcode([dict(at=0.0, pid=1), dict(at=16.7, pid=2)], requests, [], "b")
+        self.assertEqual((marked, steps), ([dict(at=0.0, pid=1), dict(at=16.7, pid=2)], []))
+
     def test_the_apps_icon_is_found_where_the_home_screen_lays_it_out(self):
         said = [dict(step="home screen apps", detail=["a"]), dict(step="home screen icon view", detail=dict(picture="{{0, 0}, {64, 64}}")),
                 dict(step="home screen apps", detail=["a", "b", "c", "d", "e"])]
@@ -870,6 +903,21 @@ class Questions(unittest.TestCase):
                 due = flight_device.timeline(100.0, [(10.0, flight_device.question_came("U", [question], question, 0.0, 100.0, late))], limit=0)
                 self.assertEqual(due(12.5), 112.5)
         self.assertEqual(late, [10.0, 10.0])
+
+    def test_a_moment_of_the_flight_is_compared_where_the_replay_had_it_due(self):
+        # Asked at 10 s in the flight and 12.7 s in the replay, the same question again at 30 and 32.5, and the app opened
+        # again at 40 and 39: what came after each is due as long after it as in the flight. The other's question at
+        # 5 s was not answered by a finger, so the replay did not wait for it.
+        played = dict(openings=dict(flight=[dict(at=0.0), dict(at=40.0)], replay=[dict(at=0.0), dict(at=39.0)], timedAfresh=[40.0]),
+                      questions=dict(flight=[dict(at=5.0, source="x", header="Other"), dict(at=10.0, source="lsd", header=self.HEADER),
+                                             dict(at=30.0, source="lsd", header=self.HEADER)],
+                                     replay=[dict(at=4.0, source="x", header="Other"), dict(at=12.7, source="lsd", header=self.HEADER),
+                                             dict(at=32.5, source="lsd", header=self.HEADER)], timedAfresh=[10.0, 30.0]))
+        self.assertEqual([flight_device.in_replay(played, at) for at in (9.0, 10.0, 14.0, 31.0, 41.5)], [9.0, 12.7, 16.7, 33.5, 40.5])
+        # One that did not come was waited for no longer than its moment in the flight; a replay with no cuts keeps them.
+        played["questions"]["notShown"] = [30.0]
+        self.assertEqual(flight_device.in_replay(played, 31.0), 33.7)
+        self.assertEqual(flight_device.in_replay({}, 31.0), 31.0)
 
     def test_the_home_screens_lines_are_found_by_its_launch_job(self):
         home = pathlib.Path(tempfile.mkdtemp())

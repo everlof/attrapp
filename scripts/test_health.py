@@ -196,6 +196,18 @@ class FindingsTests(unittest.TestCase):
         self.assertIn("as simctl does ×1", found["findings"][0]["seen"])
         self.assertIn("push ×1", found["findings"][0]["seen"])
 
+    def test_each_choice_says_what_it_means_and_what_to_do(self):
+        # Every hint once had the meaning of a device that went to the Simulator, a shared device's boot among them.
+        device = "0A1B2C3D-0000-4000-8000-00000000BEEF"
+        found = health.findings(data=gathered([call("boot", device, answer="shared", device=device, sharedUpSeconds=4.2),
+                                               call("privacy", device, "grant", "contacts", "x", answer="promoted", device=device, promoted="privacy",
+                                                    promotedSeconds=3.1)]))
+        said = {each["seen"].split(" ")[0]: each for each in found["findings"]}
+        self.assertIn("while its shared device boots", said["A"]["means"])
+        self.assertIn("not a mystery", said["A"]["do"])
+        self.assertIn("booted for real", said["Commands"]["means"])
+        self.assertIn("do without the ones named", said["Commands"]["do"])
+
     def test_devices_made_around_the_stand_in_are_worth_a_look_and_lists_are_not(self):
         lists = dict(since="12-08 10:00", programs={"simctl": 30}, simctl=dict(connected=30, throughTheStandIn=4, around=26, aroundFor={"no device": 26}),
                      boots={}, shutdowns={})

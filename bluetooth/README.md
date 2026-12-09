@@ -136,6 +136,7 @@ be reached from elsewhere.
 | a watch bridge | A bridge to a watch's firmware passes the conformance check. |
 | `watch-flow-2` | A shipping app paired with that watch, nothing of the app changed. The device was at 1.32 GB at its heaviest. |
 | `flight-bluetooth-1` | A flight of an app following the strap, recorded through a proxy between the app and its host, and played into new installations with the strap's host gone, and with another strap's host on its port: both replays were told the flight's rates in turn, within 0.015 s of its moments, by a host that answers from the recording ([flight_bluetooth.py](../experiments/flight_bluetooth.py)). |
+| `flight-bluetooth-2` | The same, with the app opened again half way by `simctl launch`, which says nothing of Bluetooth: the flight's library gave the new process the proxy's address, both processes' connections were kept, and each process of each replay was told what the flight's same process was, within 0.018 s. |
 
 The runs are folders under `evidence/` on the Mac that made them.
 

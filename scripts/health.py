@@ -615,7 +615,7 @@ def findings(hours=168.0, directory=None, data=None):
                 "Some program runs the real xcrun by its path. One that names no device asks for a list; Xcode and xcodebuild do their own work that way.",
                 "Nothing, unless a device you expected to be light is not.", aroundFor=around["simctl"]["aroundFor"])
     for hint in data["choices"]["hints"]:
-        say("note", hint, "A device that goes to the Simulator is a whole one unless it was made light.", "See the sentence itself: it says what to ask agents for instead.")
+        say("note", hint["seen"], hint["means"], hint["do"])
     kept_by = data.get("recorded") or {}
     if kept_by.get("wanted") and not kept_by.get("running"):
         say("look", "simctl.recorder is on, and the recorder is not running.",
