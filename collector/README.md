@@ -1,7 +1,9 @@
 # The collector
 
 Where attrapp's weekly reports go: a small Cloudflare Worker that takes what `attrapp health --report` prints, from
-the Macs whose owners said yes (`attrapp settings stats.send true`), and keeps it.
+the Macs whose owners said yes (`attrapp settings stats.send true`), and keeps it. It also keeps a bundle that a Mac's
+owner chooses to send, for the project's maintainer alone, and tells Slack of each issue opened in the project's
+repository.
 
 ## What it keeps
 
@@ -13,19 +15,35 @@ the Macs whose owners said yes (`attrapp settings stats.send true`), and keeps i
   text or key in it. Nothing anyone posts can put a path, a name or a sentence into it, or into the Slack message.
 - **One row a day for each installation** ([schema.sql](schema.sql)). A second report that day takes the first
   one's place. A day takes no more than 500 installations; one more is answered 429, to send it the next day.
+- **A bundle, only when its owner sends one.** `attrapp health --bundle --send` sends the zip that `attrapp health
+  --bundle` makes: the findings, the report, the journal's calls with their command lines and folders, CoreSimulator's
+  log, and the names of devices and apps. It is kept apart from the reports, in the KV namespace attrapp-bundles, for
+  30 days, after which KV removes it, and the sender is given a code to name it by in an issue. Only the account's API
+  token reads it back (`deploy.py --bundle CODE`); the Worker has no way to. A day takes no more than 20 bundles, of no
+  more than 24 MB each, and all that are kept no more than 900 MB.
 
-With a Slack incoming webhook in the secret `SLACK_WEBHOOK`, an installation's first report of a day is posted as one
-line, for no more than 20 installations a day, and on Mondays the seven days up to then in one message: how many Macs
-sent one, the calls, the devices made light, attrapp's own faults, the versions and the agents.
+With a Slack incoming webhook in the secret `SLACK_WEBHOOK`, an installation's first report of a day is posted, for no
+more than 20 installations a day: the Mac by Apple's name for its model, its memory and versions, the devices made
+light, the simctl calls and what attrapp adds to them, the agents, attrapp's version and whether it updates itself,
+the devices seen and the commands used most, and under them attrapp's own faults and the calls it could not carry out.
+A Mac that reported on no earlier day is headed New Mac. On Mondays the seven days up to then come in one message: how
+many Macs sent one and how many of them are new, the devices made light, the calls, the agents, the versions, the
+Macs, how many update themselves, and the faults.
+
+Each bundle that is kept is posted too, by its code and size, the Mac and the installation it came from, never what it
+holds. With a webhook in the project's repository (`--github`, below), so is each issue opened there: its number and
+title, who opened it, and the start of what they wrote. GitHub signs each event with a secret that only it and the
+collector have, and the collector takes no event that is not signed with it.
 
 ## Putting it on Cloudflare
 
 With an API token, so that nothing has to be signed in: no `wrangler login`, no Node, nothing to install.
 
 1. In Cloudflare's dashboard: Manage account, Account API tokens, Create token, a custom token with the permissions
-   **Workers: Admin**, which a new Worker needs, **Workers Scripts: Edit** and **D1: Edit**. An account's token belongs
-   to the account, not to whoever made it, and it reaches every Worker of the account: an account of the collector's
-   own keeps it from the others.
+   **Workers: Admin**, which a new Worker needs, **Workers Scripts: Edit**, **D1: Edit** and **Workers KV Storage:
+   Edit**, for the bundles: without it the rest goes up, and bundles are refused. An account's token belongs to the
+   account, not to whoever made it, and it reaches every Worker of the account: an account of the collector's own keeps
+   it from the others.
 2. Keep it, the account's ID and, for Slack, an incoming webhook's address in the login Keychain. Each is read from
    the clipboard, so it is never on the screen or in a command:
 
@@ -47,12 +65,19 @@ With an API token, so that nothing has to be signed in: no `wrangler login`, no 
    its certificate, some minutes later: until then the deploy says that the collector does not answer, and `--check`
    says it again later.
 
+`python3 collector/deploy.py --github OWNER/REPO` makes that repository's webhook for issues, or brings it up to date,
+with `gh` signed in as someone who may change the repository's settings. The secret it is signed with is made the first
+time, kept in the Keychain as `github-secret` and set on the Worker; GitHub pings the collector, and the answer says
+whether the two agree.
+
 `python3 collector/deploy.py --check` says what is there, changing nothing, and whether Slack takes the webhook kept
 here: it asks with an empty message, which Slack refuses without posting. A deploy stops where Slack refuses the
-webhook. A test report posts a line only as its installation's first of the day. To read what came:
+webhook. A test report is posted only as its installation's first of the day. To read what came:
 
 ```sh
 python3 collector/deploy.py --sql "SELECT day, installation, version FROM reports ORDER BY day DESC LIMIT 20"
+python3 collector/deploy.py --bundles                 # the bundles kept now
+python3 collector/deploy.py --bundle K7QM-2XPB        # one of them, onto the Desktop, or --to FOLDER
 ```
 
 ## Changing it
@@ -60,6 +85,10 @@ python3 collector/deploy.py --sql "SELECT day, installation, version FROM report
 `node --test collector/worker.test.js` from the repository tests it without Cloudflare or a network. With
 `ATTRAPP_REPORT=report.json` it takes that file, made with `attrapp health --report > report.json`, as the report
 that must be taken.
+
+Slack's Block Kit Builder shows how Slack draws a message without posting it: the address
+`https://app.slack.com/block-kit-builder/TEAM#`, with TEAM a workspace you are signed in to, followed by
+`{"blocks": …}` of [report.js](report.js)'s `post()` or `week()`, URL-encoded.
 
 When the lists in scripts/health.py change, words.js is made again, and a unit test fails until it is:
 

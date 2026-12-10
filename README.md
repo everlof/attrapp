@@ -193,8 +193,8 @@ attrapp simctl uninstall              # take the stand-in away
 
 **If you are an agent that was pointed here:** [AGENTS.md](AGENTS.md) is for you. Whoever sets attrapp up on a Mac
 is the one who follows up on it, since the agents that use it are told nothing. `attrapp health` is how, and
-`attrapp health --report` prints what may be put to this project when the Mac's owner says yes: counts and
-versions, no path, name or command line.
+`attrapp health --report` prints what `attrapp stats --send` sends this project when the Mac's owner says yes:
+counts and versions, no path, name or command line.
 
 ## How it works
 

@@ -1690,8 +1690,12 @@ def manage(action, directory=None):
         location.parent.mkdir(parents=True, exist_ok=True)
         location.write_text(stand_in())
         location.chmod(0o755)
-    elif action in ("install", "on"):
-        refresh(directory)
+    elif action in ("install", "on") and refresh(directory) is None:
+        # Another copy's stand-in: calls go to that copy, whatever this one says of itself.
+        named = re.search(r"^attrapp=(.+)$", location.read_text(errors="replace"), re.MULTILINE)
+        other = (shlex.split(named.group(1)) or ["?"])[0] if named else "another copy"
+        raise ValueError(f"{location} is the stand-in of {other}; `attrapp simctl uninstall`, then install again from the copy "
+                         "that is to be used")
     elif action == "uninstall" and ours:
         location.unlink()
     if action in ("on", "off"):

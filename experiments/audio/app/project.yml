@@ -1,7 +1,8 @@
 # Ears, the lab's fixture for an app's microphone and speaker (TODO T49): an app written as any is that asks for the
 # microphone, records two seconds three ways (AVAudioRecorder, an AVAudioEngine input tap, an audio queue), measures
 # the level and the strongest frequency of each, listens for six seconds in windows of half a second, and plays a
-# second of a tone with AVAudioPlayer. It listens only with attrapp's audio library in it. xcodegen makes the project
+# second of a tone with AVAudioPlayer. It plays in the background, as a phone lets an app with the audio background mode,
+# which it rings in. It listens only with attrapp's audio library in it. xcodegen makes the project
 # from this; experiments/xctest_device.py builds it, and experiments/audio_device.py runs it while it changes what the
 # microphone hears.
 name: Ears
@@ -29,6 +30,7 @@ targets:
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
         NSMicrophoneUsageDescription: Ears measures what the microphone hears.
+        UIBackgroundModes: [audio]
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.scratch.simulacrum.ears

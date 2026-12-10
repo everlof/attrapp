@@ -1,8 +1,9 @@
 """Bringing this copy of attrapp up to date with the repository it was cloned from.
 
     attrapp update            the newest commit of the branch this copy follows, once its unit tests pass on this Mac;
-                              then the stand-in and the daily job written again where their text changed, and what came,
-                              by the commits' subjects
+                              then the stand-in and the daily job written again where their text changed, the light
+                              devices that are shut down given the new home-screen process, and what came, by the
+                              commits' subjects
     attrapp update --check    whether a newer one is out and what it brings; nothing is changed
     attrapp update --back     the commit this copy had before its last update; the daily job leaves it there until a
                               newer commit than the one it left comes out
@@ -55,14 +56,18 @@ def remembered():
 
 def remember(**values):
     """update.json with these values on top of what it held. A folder that cannot be written keeps nothing."""
-    found = {**remembered(), **values}
     try:
         place().mkdir(mode=0o700, parents=True, exist_ok=True)
-        temporary = place() / f"update.json.{os.getpid()}"
-        temporary.write_text(json.dumps(found, indent=2) + "\n")
-        temporary.replace(place() / "update.json")
+        # Health's look writes while an update may: each reads what the other wrote. Not update.lock, which an update
+        # holds through the call, and which this process could not take again.
+        with open(place() / "update.json.lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            found = {**remembered(), **values}
+            temporary = place() / f"update.json.{os.getpid()}"
+            temporary.write_text(json.dumps(found, indent=2) + "\n")
+            temporary.replace(place() / "update.json")
     except OSError:
-        pass
+        found = {**remembered(), **values}
     return found
 
 
@@ -201,7 +206,7 @@ def tests(root, commit):
 
 def settle(root):
     """What the new code does once it is in place, run as the new code: the stand-in and the daily job written again where
-    their text changed (`settled`)."""
+    their text changed, and the light devices given its home-screen process (`settled`)."""
     try:
         done = subprocess.run([sys.executable, str(root / "bin/attrapp"), "update", "--settle"], capture_output=True, text=True, timeout=180)
     except (OSError, subprocess.SubprocessError) as error:
@@ -215,17 +220,22 @@ def settle(root):
 
 
 def settled():
-    """`attrapp update --settle`: the stand-in on PATH written again where it is this copy's and its script changed, and
-    the daily job and the recorder's as the settings want them."""
+    """`attrapp update --settle`: the stand-in on PATH written again where it is this copy's and its script changed, the
+    daily job and the recorder's as the settings want them, and the light devices that are shut down made light again
+    with this copy's home-screen process where they have another (light_device.renew). That build is kept, for
+    `attrapp health` to name the devices that were booted meanwhile."""
     import daily
+    import light_device
     import recorder
     import simctl
     made = {}
-    for name, step in (("standIn", simctl.refresh), ("daily", daily.sync), ("recorder", recorder.sync)):
+    for name, step in (("standIn", simctl.refresh), ("daily", daily.sync), ("recorder", recorder.sync), ("light", light_device.renew)):
         try:
             made[name] = step()
-        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        except (OSError, ValueError, RuntimeError, AssertionError, subprocess.SubprocessError) as error:
             made[name] = dict(error=str(error))
+    if made["light"].get("home"):
+        remember(home=made["light"]["home"])
     return made
 
 

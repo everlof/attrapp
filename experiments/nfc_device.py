@@ -8,7 +8,8 @@
     nfc_device.py probe LABEL LIBRARY       build LIBRARY's probe tools run against the Simulator runtime as ordinary
                                             processes with no device: once as built, then with the library and tags put
                                             in a field of its own, each kind of session and each way it ends checked,
-                                            Swift's tag session too; into evidence/LABEL. Boots nothing
+                                            Swift's tag session too, and NTAG, FeliCa and ISO 15693 tags; into
+                                            evidence/LABEL. Boots nothing
     nfc_device.py DEVICE present TAG …      put tags near a booted device: a tag file (experiments/nfc/tags/*.json),
                                             url:https://… or text:… (a sticker that holds that one record). Several
                                             are several tags at once; each is a tag that has just come near, so a
@@ -42,8 +43,9 @@ where). Nothing is drawn: a phone's scanning sheet is iOS's, and its words are w
 The field is the file Library/attrapp/nfc/field.json in the device's data folder, written here in one move:
     {"serial": N, "next": N, "tags": [TAG, …], "cancel": N, "sessionSeconds": 60}
 with each tag as experiments/nfc/tags/ has it, its records made into NDEF bytes ("ndef": {"message": HEX, "capacity":
-BYTES, "locked": false}) and the number it came near with ("presented"). What apps write to a tag is kept beside it in
-memory.json, and what the sessions did in events.ndjson.
+BYTES, "locked": false}), or an NTAG's and an ISO 15693 tag's into its pages or blocks as the NFC Forum's type 2 and
+type 5 tags hold them, and the number it came near with ("presented"). What apps write to a tag, its NDEF, pages or
+blocks, is kept beside it in memory.json, and what the sessions did in events.ndjson.
 """
 import hashlib
 import json
@@ -74,7 +76,7 @@ NOTIFY = "dev.scratch.simulacrum.tags."
 COMPILE = ["/usr/bin/xcrun", "--sdk", "iphonesimulator", "clang", "-target", "arm64-apple-ios17.0-simulator", "-fobjc-arc", "-Wall", "-Werror"]
 CLANG = COMPILE + ["-framework", "Foundation"]
 SWIFTC = ["/usr/bin/xcrun", "--sdk", "iphonesimulator", "swiftc", "-target", "arm64-apple-ios17.0-simulator", "-O"]
-TYPES = ("mifare-ultralight", "mifare-plus", "mifare-desfire", "mifare", "iso7816")
+TYPES = ("mifare-ultralight", "mifare-plus", "mifare-desfire", "mifare", "iso7816", "felica", "iso15693")
 ACTIONS = ("present", "remove", "cancel", "seconds", "show", "clear")
 
 
@@ -96,6 +98,9 @@ def build(label):
     folder = ROOT / "build" / f"nfc-{label}"
     folder.mkdir(parents=True)                       # a label is used once
     nfc, plist = HERE / "nfc", ["-sectcreate", "__TEXT", "__info_plist", str(HERE / "nfc" / "probe-Info.plist")]
+    # Entitlements where a Simulator build that was signed keeps them: NDEF and TAG, as an app with the capability has
+    # them; for the refusals, NDEF alone, and none at all, as a build with signing off.
+    entitled = lambda name: ["-sectcreate", "__TEXT", "__entitlements", str(nfc / name)]
 
     def run(command):
         return subprocess.run(command, capture_output=True, text=True, timeout=600)
@@ -106,9 +111,12 @@ def build(label):
     steps["swift half"] = run(SWIFTC + ["-module-name", "AttrappNFC", "-parse-as-library", "-import-objc-header", str(nfc / "attrapp-nfc-swift.h"),
                                         "-emit-library", str(nfc / "attrapp-nfc-swift.swift"), str(folder / "attrapp-nfc-swift-c.o"),
                                         "-o", str(folder / SWIFT_HALF), "-Xlinker", "-install_name", "-Xlinker", f"@rpath/{SWIFT_HALF}"])
-    steps["probe"] = run(CLANG + ["-framework", "CoreNFC", *plist, str(nfc / "probe.m"), "-o", str(folder / "probe")])
+    steps["probe"] = run(CLANG + ["-framework", "CoreNFC", *plist, *entitled("probe-entitlements.plist"), str(nfc / "probe.m"), "-o", str(folder / "probe")])
+    steps["probe, NDEF alone"] = run(CLANG + ["-framework", "CoreNFC", *plist, *entitled("probe-ndef-entitlements.plist"), str(nfc / "probe.m"),
+                                              "-o", str(folder / "probe-ndef")])
+    steps["probe, no entitlements"] = run(CLANG + ["-framework", "CoreNFC", *plist, str(nfc / "probe.m"), "-o", str(folder / "probe-unsigned")])
     steps["Swift probe"] = run(SWIFTC + ["-swift-version", "5", str(nfc / "probe-swift.swift"), "-o", str(folder / "probe-swift"),
-                                         *[word for each in plist for word in ("-Xlinker", each)]])
+                                         *[word for each in plist + entitled("probe-entitlements.plist") for word in ("-Xlinker", each)]])
     (folder / "build.txt").write_text("".join(f"== {name}: exited {done.returncode}\n{done.stdout}{done.stderr}" for name, done in steps.items()))
     say("; ".join(f"{name} {done.returncode}" for name, done in steps.items()) + f"; build/nfc-{label}")
     return next((done.returncode for done in steps.values() if done.returncode), 0)
@@ -246,16 +254,26 @@ def tag_from(given):
         except (OSError, ValueError) as error:
             raise ValueError(f"{given} is not a tag file, url:… or text:… ({error})")
         spec.setdefault("name", path.stem)
-    tag = {key: value for key, value in spec.items() if key not in ("records", "capacity", "locked", "about")}
+    tag = {key: value for key, value in spec.items() if key not in ("records", "capacity", "locked", "about", "blockCount")}
     tag["type"] = spec.get("type", "mifare-ultralight")
     if tag["type"] not in TYPES:
         raise ValueError(f"a tag's type is one of {', '.join(TYPES)}, not {tag['type']}")
     tag["identifier"] = plain_hex(spec.get("identifier", ""))
     if not tag["identifier"]:
         raise ValueError(f"{given} has no identifier")
+    if tag["type"] == "mifare-ultralight" and len(tag["identifier"]) != 14:
+        raise ValueError(f"{given}: an NTAG's or a MIFARE Ultralight's identifier is seven bytes, as 04A224B2C35E80")
+    if tag["type"] in ("felica", "iso15693") and len(tag["identifier"]) != 16:
+        raise ValueError(f"{given}: a {'FeliCa card' if tag['type'] == 'felica' else 'ISO 15693 tag'}'s identifier is eight bytes")
     if "records" in spec:
         message = encode(spec["records"])
         tag["ndef"] = dict(message=message.hex().upper(), capacity=int(spec.get("capacity", max(len(message), 137))), locked=bool(spec.get("locked")))
+    if tag["type"] == "mifare-ultralight":
+        ultralight(tag, spec, given)
+    if tag["type"] == "felica":
+        felica(tag, spec, given)
+    if tag["type"] == "iso15693":
+        vicinity(tag, spec, given)
     for key in ("historicalBytes", "applicationData", "otherwise"):
         if key in tag:
             tag[key] = plain_hex(tag[key])
@@ -265,6 +283,249 @@ def tag_from(given):
         tag["exchanges"] = [dict(command=plain_hex(each["command"].rstrip("*")) + ("*" if each["command"].endswith("*") else ""),
                                  response=plain_hex(each["response"])) for each in tag["exchanges"]]
     return tag
+
+
+# NTAG21x as NXP's data sheet has them: pages in all, the configuration's first page (MIRROR, RFUI, MIRROR_PAGE, AUTH0;
+# then ACCESS's page, PWD and PACK), how many pages a dynamic lock bit locks, GET_VERSION's answer, and the data area
+# its capability container names, in bytes.
+NTAGS = {
+    "ntag213": dict(pages=45, config=0x29, group=2, version="0004040201000F03", area=144),
+    "ntag215": dict(pages=135, config=0x83, group=16, version="0004040201001103", area=496),
+    "ntag216": dict(pages=231, config=0xE3, group=16, version="0004040201001303", area=872),
+}
+
+
+def ultralight(tag, spec, given):
+    """An NTAG's pages, made by type2() from its records or given as its file has them, and what the library answers it
+    by: its configuration's page, how far its dynamic lock bits reach, GET_VERSION's answer, its signature and its NFC
+    counter. The model is the file's `model`, else the smallest NTAG that holds the message and the capacity asked for.
+    The password (`password`, 4 bytes, and `pack`, 2), the first page it guards (`protectFrom`), whether it guards reads
+    too (`protectReads`) and the NFC counter's being on (`counting`) are in its configuration's pages."""
+    for key in ("model", "password", "pack", "protectFrom", "protectReads", "counting", "pages"):
+        tag.pop(key, None)
+    ndef = tag.pop("ndef", None)
+    message = bytes.fromhex(ndef["message"]) if ndef else None
+    wanted = max(int(spec.get("capacity", 0)), len(message or b""))
+    model = spec.get("model") or next((name for name in NTAGS if ndef_held(dict(pages=type2(b"", name, "04" + "00" * 6)))["capacity"] >= wanted),
+                                      None)
+    if model not in NTAGS:
+        raise ValueError(f"{given}: an NTAG is one of {', '.join(NTAGS)}" if spec.get("model") else
+                         f"{given}: a message of {wanted} bytes is more than an NTAG216 holds")
+    made = NTAGS[model]
+    if "pages" in spec:
+        tag["pages"] = [plain_hex(page) for page in spec["pages"]]
+        if len(tag["pages"]) != made["pages"] or any(len(page) != 8 for page in tag["pages"]):
+            raise ValueError(f"{given}: an {model.upper()} has {made['pages']} pages of 4 bytes")
+    else:
+        password, pack = plain_hex(spec.get("password", "FFFFFFFF")), plain_hex(spec.get("pack", "0000"))
+        if len(password) != 8 or len(pack) != 4:
+            raise ValueError(f"{given}: an NTAG's password is 4 bytes and its PACK 2")
+        protect = int(spec.get("protectFrom", 0xFF))
+        if not 0 <= protect <= 0xFF:
+            raise ValueError(f"{given}: protectFrom is a page, 0 to 255 (255 guards none)")
+        tag["pages"] = type2(message, model, tag["identifier"], locked=bool(spec.get("locked")), password=password, pack=pack,
+                             protect_from=protect, protect_reads=bool(spec.get("protectReads")), counting=bool(spec.get("counting")))
+    signature = plain_hex(spec.get("signature", "00" * 32))
+    if len(signature) != 64:
+        raise ValueError(f"{given}: an NTAG's signature is 32 bytes")
+    tag.update(configPage=made["config"], lockGroup=made["group"], version=plain_hex(spec.get("version", made["version"])),
+               signature=signature, counter=int(spec.get("counter", 0)))
+
+
+def type2(message, model, identifier, locked=False, password="FFFFFFFF", pack="0000", protect_from=0xFF, protect_reads=False,
+          counting=False):
+    """Pages as an NTAG holds a message, NDEF formatted as it leaves the factory: the UID with its check bytes, the static
+    lock bytes, the capability container (E1, version 1.0, the data area in 8-byte units, then 00, or 0F read only), on an
+    NTAG213 the lock control TLV of its data sheet, the message's TLV (03) and the end (FE); then the dynamic lock bytes
+    and the configuration: AUTH0, the first page the password guards (FF none), ACCESS (PROT 80 to guard reads too,
+    NFC_CNT_EN 10), PWD and PACK. A locked tag has all its lock bits set. With `message` None the tag is not NDEF
+    formatted: its capability container and data area are zeros."""
+    made, uid = NTAGS[model], bytes.fromhex(identifier)
+    held = bytearray(made["pages"] * 4)
+    held[0:4] = uid[0:3] + bytes([0x88 ^ uid[0] ^ uid[1] ^ uid[2]])
+    held[4:8] = uid[3:7]
+    held[8:12] = bytes([uid[3] ^ uid[4] ^ uid[5] ^ uid[6], 0x48, 0xFF if locked else 0, 0xFF if locked else 0])
+    if message is not None:
+        held[12:16] = bytes([0xE1, 0x10, made["area"] // 8, 0x0F if locked else 0x00])
+        head = bytes([0x03, len(message)]) if len(message) < 255 else bytes([0x03, 0xFF]) + len(message).to_bytes(2, "big")
+        data = (bytes.fromhex("0103A00C34") if model == "ntag213" else b"") + head + message
+        if len(data) > made["area"]:
+            raise ValueError(f"a message of {len(message)} bytes does not fit in an {model.upper()}")
+        data += b"\xFE" if len(data) < made["area"] else b""
+        held[16:16 + len(data)] = data
+    config = made["config"]
+    held[(config - 1) * 4:config * 4] = bytes([0xFF, 0xFF, 0xFF, 0xBD] if locked else [0, 0, 0, 0xBD])
+    held[config * 4:(config + 1) * 4] = bytes([0x04, 0x00, 0x00, protect_from])
+    held[(config + 1) * 4:(config + 2) * 4] = bytes([(0x80 if protect_reads else 0) | (0x10 if counting else 0), 0x05, 0x00, 0x00])
+    held[(config + 2) * 4:(config + 3) * 4] = bytes.fromhex(password)
+    held[(config + 3) * 4:(config + 4) * 4] = bytes.fromhex(pack) + bytes(2)
+    return [held[at:at + 4].hex().upper() for at in range(0, len(held), 4)]
+
+
+# A type 2 or type 5 tag's NDEF in its memory, found as the library finds it (attrapp-nfc.m, LayoutOf()).
+
+def contents(tag, written=None):
+    """A tag's pages or blocks as one run of bytes, with what apps wrote over them (memory.json's "pages" or "blocks")."""
+    key, size = ("pages", 4) if "pages" in tag else ("blocks", int(tag.get("blockSize", 4)))
+    over = (written or {}).get(key, {})
+    return b"".join(bytes.fromhex(over.get(str(number), unit)).ljust(size, b"\0")[:size] for number, unit in enumerate(tag[key]))
+
+
+def layout(data, type5):
+    """Where the NDEF is: None when the capability container does not say NDEF, else the TLV's place, the message's
+    place and length, the data area's end and whether it is read only. Without a message's TLV, an empty message where
+    one would go, after the others."""
+    cc = 0 if type5 else 12
+    area = cc + 4
+    if len(data) < area or not (data[cc] == 0xE1 or (type5 and data[cc] == 0xE2)):
+        return None
+    size = data[cc + 2] * 8
+    if type5 and not data[cc + 2] and len(data) >= cc + 8:
+        area, size = cc + 8, int.from_bytes(data[cc + 6:cc + 8], "big") * 8
+    locked = (data[cc + 1] & 3) == 3 if type5 else data[cc + 3] == 0x0F
+    end = min(len(data), area + size)
+    at = place = area
+    while at < end:
+        kind = data[at]
+        if kind == 0x00:
+            at += 1
+            continue
+        if kind == 0xFE or at + 1 >= end:
+            break
+        length, head = data[at + 1], 2
+        if length == 0xFF:
+            if at + 3 >= end:
+                break
+            length, head = int.from_bytes(data[at + 2:at + 4], "big"), 4
+        if kind == 0x03:
+            message = min(at + head, end)
+            return dict(tlv=at, message=message, length=min(length, end - message), end=end, locked=locked)
+        at += head + length
+        place = at
+    place = min(place, end)
+    return dict(tlv=place, message=place, length=0, end=end, locked=locked)
+
+
+def ndef_held(tag, written=None):
+    """A type 2 or type 5 tag's NDEF as its memory holds it now: its message, capacity (with a one-byte length up to 254
+    bytes, else three) and whether it is read only; None when it is not NDEF formatted. A type 3 tag's is type3_held()'s."""
+    data = contents(tag, written)
+    found = layout(data, tag.get("type") == "iso15693")
+    if found is None:
+        return None
+    room = found["end"] - found["tlv"]
+    return dict(message=data[found["message"]:found["message"] + found["length"]].hex().upper(), locked=found["locked"],
+                capacity=0 if room < 2 else room - 2 if room - 2 < 255 else max(254, room - 4))
+
+
+def felica(tag, spec, given):
+    """A FeliCa card's PMm, systems, services and blocks as plain hex: a system's code two bytes, as is a service's,
+    which is written as people write it (090F) and goes on the air the other way round; a block 16 bytes at most. A
+    service can name another of its system instead of having blocks, and reads and writes that one's, as a type 3 tag's
+    000B does 0009's. A card with records and no system 12FC holds them in one, as an NFC Forum type 3 tag does
+    (type3(), `blockCount` blocks in all, 14 if not given); its NDEF is what that system's blocks hold (type3_held())."""
+    tag["pmm"] = plain_hex(tag.get("pmm", "00" * 8))
+    systems = []
+    for system in tag.get("systems", []):
+        made = dict(code=plain_hex(system.get("code", "")), services={})
+        if len(made["code"]) != 4:
+            raise ValueError(f"{given}: a FeliCa system's code is two bytes, as 0003")
+        if "idm" in system:
+            made["idm"] = plain_hex(system["idm"])
+        for service, blocks in system.get("services", {}).items():
+            if isinstance(blocks, str):
+                made["services"][plain_hex(service)] = plain_hex(blocks)
+                continue
+            if len(plain_hex(service)) != 4 or any(len(plain_hex(block)) > 32 for block in blocks):
+                raise ValueError(f"{given}: a FeliCa service's code is two bytes, as 090F, and each of its blocks 16 bytes at most")
+            made["services"][plain_hex(service)] = [plain_hex(block) for block in blocks]
+        for service, other in made["services"].items():
+            if isinstance(other, str) and not isinstance(made["services"].get(other), list):
+                raise ValueError(f"{given}: the FeliCa service {service} names {other}, whose blocks its system does not have")
+        systems.append(made)
+    if "ndef" in tag and not any(system["code"] == NDEF_SYSTEM for system in systems):
+        blocks = type3(bytes.fromhex(tag["ndef"]["message"]), int(spec.get("blockCount", 14)), locked=tag["ndef"]["locked"])
+        systems.append(dict(code=NDEF_SYSTEM, services={NDEF_SERVICE: blocks, NDEF_READ: NDEF_SERVICE}))
+    if any(system["code"] == NDEF_SYSTEM for system in systems):
+        tag.pop("ndef", None)
+    if not systems:
+        raise ValueError(f'{given}: a FeliCa card has a system at least, as {{"code": "0003", "services": {{"090F": [BLOCK, …]}}}}, or records')
+    tag["systems"] = systems
+
+
+# The NFC Forum's type 3 tag: a FeliCa card's NDEF in the service 0009 of the system 12FC, read and written without a
+# key, whose blocks 000B reads too.
+NDEF_SYSTEM, NDEF_SERVICE, NDEF_READ = "12FC", "0009", "000B"
+
+
+def type3(message, count=14, locked=False):
+    """COUNT blocks as an NFC Forum type 3 tag holds a message: the attribute information block (version 1.0; four
+    blocks read at once and one written, as a FeliCa Lite-S; the other blocks for the message; no write under way;
+    written unless locked; the message's length; the sum of the bytes before it), then the message, 16 bytes a block."""
+    if not 2 <= count <= 0xFFFF or len(message) > (count - 1) * 16:
+        raise ValueError(f"a message of {len(message)} bytes does not fit in {count - 1} blocks of 16 bytes")
+    head = bytes([0x10, 4, 1]) + (count - 1).to_bytes(2, "big") + bytes(5) + bytes([0x00 if locked else 0x01]) + len(message).to_bytes(3, "big")
+    head += (sum(head) & 0xFFFF).to_bytes(2, "big")
+    data = message.ljust((count - 1) * 16, b"\0")
+    return [head.hex().upper()] + [data[at:at + 16].hex().upper() for at in range(0, len(data), 16)]
+
+
+def type3_held(tag, written=None):
+    """A FeliCa card's NDEF as its system 12FC's blocks hold it now, with what apps wrote over them (memory.json's
+    "blocks"): its message, capacity and whether it is read only; None where it has no such system, or its attribute
+    information block is not one of version 1 with the right sum. The message is as long as that block says, as far as
+    the blocks go."""
+    for system in tag.get("systems", []):
+        services = system.get("services", {}) if system.get("code") == NDEF_SYSTEM else {}
+        name = next((each if isinstance(services[each], list) else services[each] for each in (NDEF_READ, NDEF_SERVICE) if each in services), None)
+        if not name or not services.get(name):
+            continue
+        over = (written or {}).get("blocks", {})
+        data = [bytes.fromhex(over.get(f"{NDEF_SYSTEM}/{name}/{number}", block)).ljust(16, b"\0")[:16] for number, block in enumerate(services[name])]
+        head = data[0]
+        if head[0] >> 4 != 1 or sum(head[:14]) & 0xFFFF != int.from_bytes(head[14:16], "big"):
+            return None
+        room = min(int.from_bytes(head[3:5], "big"), len(data) - 1) * 16
+        return dict(message=b"".join(data[1:])[:min(int.from_bytes(head[11:14], "big"), room)].hex().upper(), locked=head[10] == 0, capacity=room)
+    return None
+
+
+def vicinity(tag, spec, given):
+    """An ISO 15693 tag's blocks as plain hex, its locked blocks' numbers, its DSFID, AFI and IC reference, and the
+    answers to its maker's own commands by their code. A tag with records and no blocks holds them as an NFC Forum type
+    5 tag does; one with neither has blocks of nothing. Its NDEF is what its blocks hold (ndef_held())."""
+    size, count = int(spec.get("blockSize", 4)), int(spec.get("blockCount", 28))
+    tag["blockSize"] = size
+    if "blocks" in spec:
+        tag["blocks"] = [plain_hex(block) for block in spec["blocks"]]
+    elif "ndef" in tag:
+        tag["blocks"], _ = type5(bytes.fromhex(tag["ndef"]["message"]), size, count, locked=tag["ndef"]["locked"])
+    else:
+        tag["blocks"] = ["00" * size] * count
+    tag.pop("ndef", None)
+    if any(len(block) > 2 * size for block in tag["blocks"]):
+        raise ValueError(f"{given}: a block of this tag is {size} bytes at most")
+    tag["lockedBlocks"] = sorted({int(number) for number in spec.get("lockedBlocks", [])})
+    for key in ("dsfid", "afi", "icReference"):
+        if key in tag:
+            tag[key] = plain_hex(tag[key])
+    if "custom" in tag:
+        tag["custom"] = {plain_hex(code): plain_hex(answer) for code, answer in tag["custom"].items()}
+
+
+def type5(message, size, count, locked=False):
+    """Blocks as an NFC Forum type 5 tag holds a message: the capability container (E1; version 1.0 with read access,
+    and write access unless locked; the data area in 8-byte units; several blocks read at once), the message's TLV (03)
+    and the end (FE). With the largest message its data area holds."""
+    data = (count * size - 4) // 8 * 8
+    if not 3 <= data <= 255 * 8:
+        raise ValueError(f"{count} blocks of {size} bytes are not a type 5 tag with the short capability container")
+    head = bytes([0x03, len(message)]) if len(message) < 255 else bytes([0x03, 0xFF]) + len(message).to_bytes(2, "big")
+    held = bytes([0xE1, 0x43 if locked else 0x40, data // 8, 0x01]) + head + message + bytes([0xFE])
+    if len(held) > count * size:
+        raise ValueError(f"a message of {len(message)} bytes does not fit in {count} blocks of {size} bytes")
+    held += bytes(count * size - len(held))
+    return [held[at:at + size].hex().upper() for at in range(0, len(held), size)], data - 2 if data - 2 < 255 else data - 4
 
 
 # The field, in a device or in a folder of the probe's.
@@ -346,8 +607,8 @@ def events(home):
 
 
 def sessions(listed):
-    """Each session from its events: the app, what kind, the alert message it shows now, the tags it was told of and
-    how it ended."""
+    """Each session from its events: the app, what kind, the alert message it shows now, the tags it was told of, how it
+    ended, and why it was refused where the app's entitlement did not name its kind."""
     found = {}
     for event in listed:
         key = (event.get("pid"), event.get("session"))
@@ -359,6 +620,8 @@ def sessions(listed):
             session["alert"] = event.get("text")
         elif kind == "active":
             session["state"] = "active"
+        elif kind == "refused":
+            session["refused"] = event.get("why")
         elif kind == "detected":
             session["tags"] += event.get("tags", [])
         elif kind == "invalidated":
@@ -368,19 +631,57 @@ def sessions(listed):
     return list(found.values())
 
 
+def records_of(message):
+    """A message's records, or what it is when they cannot be read, as after an app wrote over them."""
+    try:
+        return decode(bytes.fromhex(message))
+    except (ValueError, IndexError) as error:
+        return f"not an NDEF message ({error}): {message}"
+
+
 def describe_tag(tag, memory):
     """A tag near, in words: what it holds now, with what was written to it."""
     words = dict(name=tag.get("name"), type=tag.get("type"), identifier=tag.get("identifier"))
-    ndef = tag.get("ndef")
-    if ndef is not None:
-        written = memory.get(tag["identifier"].upper(), {})
-        held = dict(ndef, **written)
-        words.update(records=decode(bytes.fromhex(held.get("message", ""))), capacity=held.get("capacity"), locked=bool(held.get("locked")),
-                     written=bool(written))
+    written = memory.get(tag["identifier"].upper(), {})
+    if any(system.get("code") == NDEF_SYSTEM for system in tag.get("systems", [])):
+        held, changed = type3_held(tag, written), any(name.startswith(NDEF_SYSTEM + "/") for name in written.get("blocks", {}))
+    elif "pages" in tag or "blocks" in tag:
+        held, changed = ndef_held(tag, written), "pages" in written or "blocks" in written
+    elif tag.get("ndef") is not None:
+        held = dict(tag["ndef"], **{key: written[key] for key in ("message", "locked", "capacity") if key in written})
+        changed = "message" in written
+    else:
+        held = None
+    if held is not None:
+        words.update(records=records_of(held.get("message", "")), capacity=held.get("capacity"), locked=bool(held.get("locked")),
+                     written=changed)
     else:
         words["ndef"] = "not formatted"
     if tag.get("aids"):
         words["aids"] = tag["aids"]
+    if tag.get("systems"):
+        words["systems"] = [system.get("code") for system in tag["systems"]]
+    if "blocks" in tag:
+        words["blocks"] = len(tag["blocks"])
+    if written.get("blocks"):
+        words["blocksWritten"] = sorted(written["blocks"], key=lambda name: (len(name), name))
+    if "pages" in tag:
+        words["pages"] = len(tag["pages"])
+    if written.get("pages"):
+        words["pagesWritten"] = sorted(written["pages"], key=lambda name: (len(name), name))
+    if "counter" in written:
+        words["counter"] = written["counter"]
+    return words
+
+
+def held_words(held):
+    """What apps did to a tag, in words: the NDEF they wrote or locked, the pages or blocks they wrote and what they
+    locked, an NTAG's counter."""
+    words = {}
+    if "message" in held:
+        words.update(records=records_of(held.get("message", "")), locked=bool(held.get("locked")))
+    words.update({key: held[key] for key in ("pages", "blocks", "lockedBlocks", "afi", "afiLocked", "dsfid", "dsfidLocked", "counter")
+                  if key in held})
     return words
 
 
@@ -392,8 +693,7 @@ def show(home, last=20):
         memory = {}
     listed = events(home)
     return dict(near=[describe_tag(tag, memory) for tag in field.get("tags", [])], sessionSeconds=field.get("sessionSeconds", 60),
-                written={identifier: dict(records=decode(bytes.fromhex(held.get("message", ""))), locked=bool(held.get("locked")))
-                         for identifier, held in memory.items()},
+                written={identifier: held_words(held) for identifier, held in memory.items() if isinstance(held, dict)},
                 sessions=sessions(listed)[-10:], events=listed[-last:])
 
 
@@ -656,6 +956,269 @@ def probe(label, build_label):
             told.append(sum(ended(line) for line in lines))
             tool.stop()
     check("the app's own invalidate from a Swift task, in ten fresh processes: each delegate told once", told == [1] * 10, told)
+
+    # FeliCa and ISO 15693, in a field of their own so that the sessions above are counted as they were.
+    other = out / "field-2"
+    elsewhere = out / "elsewhere.json"               # a card of a system that the probe's Info.plist does not list
+    elsewhere.write_text(json.dumps(dict(name="elsewhere", type="felica", identifier="0101010012345678", pmm="0120220427674EFF",
+                                         systems=[dict(code="8008", services={"0117": ["00" * 16]})])) + "\n")
+    felica_card, iso_label = tag_from(str(TAGS / "transit.json")), tag_from(str(TAGS / "vicinity.json"))
+    history = felica_card["systems"][0]["services"]["090F"][:2]
+    written = "5772697474656E2062792070726F6265"         # "Written by probe", the probe's block
+
+    def by_event(lines):
+        return {line.get("event"): line for line in lines}
+
+    def answered(told, event):
+        """The probe was told EVENT, with no error."""
+        return event in told and "code" not in told[event]
+
+    with open(out / "probe-felica-stderr.txt", "w") as errors:
+        tool = Tool(built / "probe", dict(ask_uikit.environment(out / "with-library-felica"), ATTRAPP_NFC=str(other),
+                                          DYLD_INSERT_LIBRARIES=str(built / LIBRARY)), errors)
+        present(other, [str(elsewhere), str(TAGS / "transit.json")])
+        lines = step(tool, "a FeliCa card", "felica", limit=30)
+        told = by_event(lines)
+        check("FeliCa: the card of the app's system code 0003, with that system's IDm; its two systems; the key versions of two services "
+              "it has and one it has not",
+              told.get("tags", {}).get("count") == 1 and (told.get("felica", {}).get("idm"), told.get("felica", {}).get("systemCode")) ==
+              ("0114B3A1C2D3E4F5", "0003") and told.get("system codes", {}).get("codes") == ["0003", "FE00"] and
+              told.get("services", {}).get("keyVersions") == ["0000", "0000", "FFFF"], lines)
+        check("FeliCa: two blocks of its history read without a key, a block written and read back beside a block of another service, "
+              "a service that needs a key refused with status 01 A5",
+              (told.get("read", {}).get("status"), told.get("read", {}).get("blocks")) == ([0, 0], history) and
+              told.get("written", {}).get("status") == [0, 0] and told.get("read back", {}).get("blocks") == [written, history[1]] and
+              told.get("read with a key", {}).get("status") == [1, 0xA5], lines)
+        check("FeliCa: Polling for the common area gives the PMm and FE00; Request Response, the app's own packet (its answer with the "
+              "length byte) and Reset Mode answered; Request Specification Version, which this card does not know, 102; then 200",
+              (told.get("polled", {}).get("pmm"), told.get("polled", {}).get("requestData")) == (felica_card["pmm"], "FE00") and
+              told.get("mode", {}).get("mode") == 0 and told.get("packet", {}).get("response") == "0F0D0114B3A1C2D3E4F5020003FE00" and
+              told.get("reset", {}).get("status") == [0, 0] and told.get("version", {}).get("code") == 102 and lines[-1].get("code") == 200,
+              lines)
+
+        present(other, [str(TAGS / "vicinity.json")])
+        lines = step(tool, "an ISO 15693 tag", "vicinity", limit=30)
+        told = by_event(lines)
+        info = {key: told.get("system info", {}).get(key) for key in ("uid", "dsfid", "afi", "blockSize", "blockCount", "icReference")}
+        check("ISO 15693: the UID as written, E0 first, with the maker (04) and serial; system information: the UID on the air, DSFID 0, "
+              "AFI 0, 28 blocks of 4 bytes, IC reference 1",
+              (told.get("vicinity", {}).get("identifier"), told.get("vicinity", {}).get("maker"), told.get("vicinity", {}).get("serial")) ==
+              ("E004015012345678", 4, "015012345678") and
+              info == dict(uid="78563412500104E0", dsfid=0, afi=0, blockSize=4, blockCount=28, icReference=1), lines)
+        check("ISO 15693: blocks read one and four at a time, the type 5 capability container first; one written, read back by a 16-bit "
+              "number, locked, then refused with the tag's error 12; the security status of three blocks",
+              told.get("block 0", {}).get("data") == iso_label["blocks"][0] and told.get("blocks 0-3", {}).get("data") == iso_label["blocks"][:4] and
+              answered(told, "written 20") and told.get("block 20, extended", {}).get("data") == "CAFEF00D" and
+              answered(told, "locked 20") and told.get("written 20 again", {}).get("tagError") == 0x12 and
+              told.get("security 19-21", {}).get("status") == [0, 1, 0], lines)
+        check("ISO 15693: the AFI written, locked and then refused (12), the system information showing it; a block the tag has not (10); "
+              "the maker's command A1 answered from the tag's file; Stay Quiet taken as quiet; then 200",
+              answered(told, "afi written") and answered(told, "afi locked") and
+              told.get("afi written again", {}).get("tagError") == 0x12 and told.get("system info again", {}).get("afi") == 7 and
+              told.get("block 200", {}).get("tagError") == 0x10 and told.get("custom A1", {}).get("response") == "C0FFEE" and
+              answered(told, "quiet") and lines[-1].get("code") == 200, lines)
+
+        present(other, [str(TAGS / "vicinity.json")])
+        lines = step(tool, "an ISO 15693 tag's NDEF", "read")
+        status = next((line for line in lines if line.get("event") == "status"), {})
+        check("ISO 15693: an NDEF session reads the tag's link, read-write with the capacity of its blocks, then 200",
+              (status.get("status"), status.get("capacity")) == (2, ndef_held(iso_label)["capacity"]) and
+              [record.get("url") for record in records(lines, "read")] == ["https://example.com/vicinity"] and lines[-1].get("code") == 200,
+              lines)
+
+        present(other, [str(TAGS / "vicinity.json")])
+        result["iOS11Session"] = step(tool, "iOS 11's NFCISO15693ReaderSession", "old-vicinity")
+        tool.stop()
+
+    with open(out / "probe-swift-felica-stderr.txt", "w") as errors:
+        tool = Tool(built / "probe-swift", dict(ask_uikit.environment(out / "with-library-swift-felica"), ATTRAPP_NFC=str(other),
+                                                 DYLD_INSERT_LIBRARIES=str(built / LIBRARY)), errors)
+        present(other, [str(TAGS / "transit.json")])
+        lines = step(tool, "a FeliCa card, from Swift", "felica", limit=30)
+        told = by_event(lines)
+        check("Swift: a FeliCa card given as .feliCa, connect(to:) and connectedTag, its systems, two blocks read, the common area polled, "
+              "then 200",
+              told.get("tags", {}).get("kinds") == ["feliCa"] and told.get("felica", {}).get("connectedTag") == "feliCa" and
+              told.get("system codes", {}).get("codes") == ["0003", "FE00"] and told.get("read", {}).get("blocks") == history and
+              told.get("polled", {}).get("requestData") == "FE00" and lines[-1].get("code") == 200, lines)
+        present(other, [str(TAGS / "transit.json")])
+        lines = step(tool, "a FeliCa card, from Swift with a configuration", "configured-felica FE00", limit=30)
+        told = by_event(lines)
+        check("Swift with a configuration's system code FE00: the card found by its common area, with that system's own IDm; a service of "
+              "the other system refused with status FF A6",
+              (told.get("felica", {}).get("idm"), told.get("felica", {}).get("systemCode")) == ("1114B3A1C2D3E4F5", "FE00") and
+              told.get("read", {}).get("status") == [0xFF, 0xA6] and lines[-1].get("code") == 200, lines)
+        present(other, [str(TAGS / "vicinity.json")])
+        lines = step(tool, "an ISO 15693 tag, from Swift", "vicinity", limit=30)
+        told = by_event(lines)
+        check("Swift: an ISO 15693 tag given as .iso15693, its UID, maker and serial, its system information, four blocks, one written "
+              "and read back, a block it has not (10), then 200",
+              told.get("tags", {}).get("kinds") == ["iso15693"] and told.get("vicinity", {}).get("identifier") == "E004015012345678" and
+              told.get("vicinity", {}).get("maker") == 4 and told.get("system info", {}).get("blocks") == 28 and
+              told.get("blocks 0-3", {}).get("data") == iso_label["blocks"][:4] and told.get("block 21", {}).get("data") == "53776966" and
+              told.get("vicinity failed", {}).get("tagError") == 0x10 and lines[-1].get("code") == 200, lines)
+        tool.stop()
+
+    events = [json.loads(line) for line in (other / "events.ndjson").read_text().splitlines() if line.strip()]
+    begun = [event for event in events if event.get("event") == "begun" and event.get("kind") == "tag"]
+    check("each FeliCa session polled by FeliCa's bit (16) with the system codes of its configuration, else of the app's Info.plist, "
+          "and the card of another system was passed over; each ISO 15693 session by bit 4",
+          [(event.get("pollingOption"), event.get("systemCodes")) for event in begun if event.get("pollingOption") == 16] ==
+          [(16, ["0003", "88B4", "12FC"]), (16, ["0003", "88B4", "12FC"]), (16, ["FE00"])] and
+          [event.get("pollingOption") for event in begun if event.get("pollingOption") != 16] == [4, 4, 4] and
+          [tag.get("tag") for event in events if event.get("event") == "passed over" for tag in event.get("tags", [])] == ["elsewhere"],
+          dict(begun=begun))
+    memory = json.loads((other / "memory.json").read_text())
+    check("what the sessions wrote stays with the tags: the FeliCa block by system, service and number; the ISO 15693 blocks, the "
+          "blocks locked, the AFI and its lock",
+          memory.get(felica_card["identifier"], {}).get("blocks") == {"0003/1009/0": written} and
+          {key: memory.get(iso_label["identifier"], {}).get(key) for key in ("blocks", "lockedBlocks", "afi", "afiLocked")} ==
+          dict(blocks={"20": "CAFEF00D", "21": "53776966"}, lockedBlocks=[0, 20], afi="07", afiLocked=True), memory)
+    shutil.copyfile(other / "events.ndjson", out / "events-felica-iso15693.ndjson")
+    result["showFeliCaISO15693"] = show(other)
+
+    # An NTAG: its commands, its password, and its NDEF and pages as one memory.
+    third = out / "field-3"
+    sticker = tag_from(str(TAGS / "sticker.json"))
+
+    def response(told, event):
+        return told.get(event, {}).get("response")
+
+    def tlv_records(pages):
+        """The records of the NDEF TLV that these pages begin with, as hex."""
+        data = bytes.fromhex(pages or "")
+        return records_of(data[2:2 + data[1]].hex()) if len(data) > 2 and data[0] == 0x03 else None
+
+    with open(out / "probe-ntag-stderr.txt", "w") as errors:
+        tool = Tool(built / "probe", dict(ask_uikit.environment(out / "with-library-ntag"), ATTRAPP_NFC=str(third),
+                                          DYLD_INSERT_LIBRARIES=str(built / LIBRARY)), errors)
+        present(third, [str(TAGS / "sticker.json")])
+        lines = step(tool, "an NTAG", "ntag", limit=40)
+        told = by_event(lines)
+        check("NTAG: an NTAG215 as a MIFARE tag of the Ultralight family: its version, its UID's pages with their check bytes and "
+              "its capability container, its link's TLV in pages 4 to 15, its signature, and its NFC counter counted once by this "
+              "connection's reads",
+              told.get("ntag", {}).get("identifier") == sticker["identifier"] and told.get("ntag", {}).get("family") == 2 and
+              response(told, "version") == "0004040201001103" and response(told, "page 0") == "".join(sticker["pages"][0:4]) and
+              response(told, "pages 4-15") == "".join(sticker["pages"][4:16]) and
+              tlv_records(response(told, "pages 4-15")) == [{"url": "https://example.com/sticker"}] and
+              response(told, "signature") == sticker["signature"] and response(told, "count") == "2A0000", lines)
+        check("NTAG: its pages from 16 on refused without the password (NAK 00), a wrong password refused, the right one answered "
+              "with its PACK, then page 20 written (ACK 0A) and read back; the UID's page and a page past the end refused; a command "
+              "it does not know not answered (102)",
+              [response(told, event) for event in ("write 20 without the password", "a wrong password", "the password", "write 20")] ==
+              ["00", "00", "8080", "0A"] and response(told, "page 20") == "DEADBEEF" + "00" * 12 and
+              response(told, "write the UID's page") == "00" and response(told, "a page past the end") == "00" and
+              told.get("an unknown command", {}).get("code") == 102, lines)
+        check("NTAG: its NDEF and its pages are one memory: a link written with writeNDEF is in pages 4 to 15 as its TLV, and a text "
+              "written into pages 4 to 7 is what readNDEF reads; then 200",
+              answered(told, "ndef written") and
+              tlv_records(response(told, "pages 4-15 after")) == [{"url": "https://example.com/written-by-probe"}] and
+              [response(told, f"raw page {page}") for page in range(4, 8)] == ["0A"] * 4 and
+              (told.get("ndef read", {}).get("records"), told.get("ndef read", {}).get("payload")) == (1, "02656E526177") and
+              lines[-1].get("code") == 200, lines)
+        tool.stop()
+        tool = Tool(built / "probe-swift", dict(ask_uikit.environment(out / "with-library-swift-ntag"), ATTRAPP_NFC=str(third),
+                                                DYLD_INSERT_LIBRARIES=str(built / LIBRARY)), errors)
+        present(third, [str(TAGS / "sticker.json")])
+        lines = step(tool, "an NTAG, from Swift", "ntag", limit=30)
+        told = by_event(lines)
+        check("Swift: an NTAG given as .miFare of the family .ultralight, its version, page 4 with the text the Objective-C probe "
+              "wrote, which readNDEF() reads, and its UID's page refused with 00; then 200",
+              told.get("tags", {}).get("kinds") == ["miFare"] and told.get("ntag", {}).get("family") == "ultralight" and
+              response(told, "version") == "0004040201001103" and (response(told, "page 4") or "").startswith("030AD101") and
+              told.get("ndef read", {}).get("payload") == "02656E526177" and response(told, "write the UID's page") == "00" and
+              lines[-1].get("code") == 200, lines)
+        tool.stop()
+    held = json.loads((third / "memory.json").read_text()).get(sticker["identifier"], {})
+    check("what the sessions wrote stays with the NTAG: its pages written as NDEF and one by one, page 20, and its NFC counter at "
+          "43, once for each connection that read",
+          held.get("pages", {}).get("4") == "030AD101" and held.get("pages", {}).get("20") == "DEADBEEF" and held.get("counter") == 43,
+          held)
+    shutil.copyfile(third / "events.ndjson", out / "events-ntag.ndjson")
+    result["showNTAG"] = show(third)
+
+    # FeliCa's own NDEF: a sticker that holds it as an NFC Forum type 3 tag, read in an NDEF session, then in a tag
+    # session as NDEF and as blocks, written each way and read the other, and made read only.
+    type3_field, lite = out / "field-type3", tag_from(str(TAGS / "lite.json"))
+    ndef_blocks = next(system for system in lite["systems"] if system["code"] == NDEF_SYSTEM)["services"][NDEF_SERVICE]
+
+    def type3_of(blocks):
+        """What the attribute information block among BLOCKS says, and the records of the message the blocks hold."""
+        held = type3_held(dict(type="felica", systems=[dict(code=NDEF_SYSTEM, services={NDEF_SERVICE: blocks})])) if blocks else None
+        return held and dict(locked=held["locked"], records=[{key: value for key, value in record.items() if key in ("url", "text")}
+                                                              for record in decode(bytes.fromhex(held["message"]))])
+
+    def kept(records):
+        return [{key: value for key, value in record.items() if key in ("url", "text")} for record in records or []]
+
+    present(type3_field, [str(TAGS / "lite.json")])
+    with open(out / "type3-stderr.txt", "w") as errors:
+        tool = Tool(built / "probe", dict(ask_uikit.environment(out / "with-library-type3"), ATTRAPP_NFC=str(type3_field),
+                                          DYLD_INSERT_LIBRARIES=str(built / LIBRARY)), errors)
+        lines = step(tool, "an NDEF session, a type 3 tag near", "messages")
+        check("an NDEF session reads the FeliCa sticker's link and text from its system 12FC's blocks, then 204",
+              [kept(message) for line in lines if line.get("event") == "messages" for message in line.get("messages", [])] ==
+              [[{"url": "https://example.com/lite"}, {"text": "Type 3"}]] and lines and lines[-1].get("code") == 204, lines)
+        present(type3_field, [str(TAGS / "lite.json")])
+        lines = step(tool, "a tag session, a type 3 tag", "type3", limit=30)
+        told = by_event(lines)
+        check("type 3: the sticker found by the system 12FC, read-write with 13 blocks of room (208 bytes), its link and text read as "
+              "NDEF, and its attribute information block and first blocks read through 000B as the field holds them",
+              (told.get("felica", {}).get("idm"), told.get("felica", {}).get("systemCode")) == (lite["identifier"], NDEF_SYSTEM) and
+              (told.get("status", {}).get("status"), told.get("status", {}).get("capacity")) == (2, 208) and
+              kept(told.get("ndef read", {}).get("records")) == [{"url": "https://example.com/lite"}, {"text": "Type 3"}] and
+              (told.get("blocks 0-3", {}).get("status"), told.get("blocks 0-3", {}).get("blocks")) == ([0, 0], ndef_blocks[:4]), lines)
+        check("type 3: a link written with writeNDEF is in the blocks, its length in the attribute information block; a text written "
+              "into blocks 1 and 0 through 0009 is what readNDEF reads",
+              answered(told, "ndef written") and
+              type3_of((told.get("blocks 0-3 after") or {}).get("blocks")) == dict(locked=False, records=[{"url": "https://example.com/written-by-the-probe"}])
+              and (told.get("blocks 0-3 after") or {}).get("blocks", [""])[0][22:28] == "000025"
+              and [told.get(f"raw block {number}", {}).get("status") for number in (1, 0)] == [[0, 0], [0, 0]] and
+              kept(told.get("ndef read raw", {}).get("records")) == [{"text": "Raw"}], lines)
+        check("type 3: made read only, its attribute information block says so (00) and it is read only; writeNDEF refused with "
+              "NFCError 400, the text still there; 000B refuses a write (01 A5); then 200",
+              answered(told, "locked") and (told.get("status locked", {}).get("status"), told.get("status locked", {}).get("capacity")) == (3, 208)
+              and told.get("ndef written locked", {}).get("code") == 400 and
+              type3_of((told.get("blocks 0-3 locked") or {}).get("blocks")) == dict(locked=True, records=[{"text": "Raw"}]) and
+              told.get("written through 000B", {}).get("status") == [1, 0xA5] and lines and lines[-1].get("code") == 200, lines)
+        tool.stop()
+    held = json.loads((type3_field / "memory.json").read_text()).get(lite["identifier"], {}).get("blocks", {})
+    check("what the sessions wrote stays with the sticker, by its system 12FC, the service 0009 and the block, written as NDEF or "
+          "through either service", sorted(held) == [f"{NDEF_SYSTEM}/{NDEF_SERVICE}/{number}" for number in range(4)] and
+          type3_of([held.get(f"{NDEF_SYSTEM}/{NDEF_SERVICE}/{number}", block) for number, block in enumerate(ndef_blocks)]) ==
+          dict(locked=True, records=[{"text": "Raw"}]), held)
+    result["showType3"] = show(type3_field)
+    shutil.copyfile(type3_field / "events.ndjson", out / "events-type3.ndjson")
+
+    # The entitlement, as a phone's nfcd asks for it: a build whose entitlements name NDEF alone is refused a tag session
+    # with NFCError 2 and has its NDEF session; a build with no entitlements at all, as one built with signing off, has
+    # its tag session.
+    fourth = out / "field-entitlement"
+    present(fourth, [str(TAGS / "poster.json")])
+    events_of = lambda home: [json.loads(line) for line in (home / "events.ndjson").read_text().splitlines() if line.startswith("{")]
+    with open(out / "entitlement-stderr.txt", "w") as errors:
+        tool = Tool(built / "probe-ndef", dict(ask_uikit.environment(out / "with-library-ndef"), ATTRAPP_NFC=str(fourth),
+                                               DYLD_INSERT_LIBRARIES=str(built / LIBRARY)), errors)
+        refused = step(tool, "a tag session, NDEF alone entitled", "card")
+        check("NDEF alone entitled: a tag session is refused, never active, its delegate told NFCError 2, Missing required entitlement",
+              refused and not any(line.get("event") == "active" for line in refused) and refused[-1].get("code") == 2
+              and "entitlement" in (refused[-1].get("description") or refused[-1].get("error") or json.dumps(refused[-1])), refused)
+        lines = step(tool, "an NDEF session, NDEF alone entitled", "messages", limit=15)
+        check("and its NDEF session reads the poster", any(line.get("event") == "active" for line in lines) and lines and lines[-1].get("code") == 204,
+              lines)
+        tool.stop()
+        fifth = out / "field-unsigned"                # nothing near, so that the session waits until the tool cancels it
+        remove(fifth)
+        tool = Tool(built / "probe-unsigned", dict(ask_uikit.environment(out / "with-library-unsigned"), ATTRAPP_NFC=str(fifth),
+                                                   DYLD_INSERT_LIBRARIES=str(built / LIBRARY)), errors)
+        lines = step(tool, "a tag session, no entitlements in the build", "card", during=lambda: tool.send("cancel"))
+        check("no entitlements in the build: its tag session begins, and the library writes down that the build has none",
+              any(line.get("event") == "active" for line in lines) and lines and lines[-1].get("code") == 200
+              and any(event.get("event") == "begun" and event.get("entitlement") == "none in the build" for event in events_of(fifth)), lines)
+        tool.stop()
+    shutil.copyfile(fourth / "events.ndjson", out / "events-entitlement.ndjson")
+    shutil.copyfile(fifth / "events.ndjson", out / "events-unsigned.ndjson")
     shutil.copyfile(home / "events.ndjson", out / "events.ndjson")
     result["show"] = show(home)
     result["passed"] = bool(result["checks"]) and all(each["passed"] for each in result["checks"])

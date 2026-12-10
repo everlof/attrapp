@@ -1,6 +1,8 @@
 import AVFAudio
+import AVFoundation
 import AudioToolbox
 import Darwin
+import MediaPlayer
 import notify
 import OSLog
 import SwiftUI
@@ -8,8 +10,17 @@ import SwiftUI
 // What an app hears and plays, written as apps do it: it asks for the microphone, records two seconds three ways
 // (AVAudioRecorder into a file, a tap on AVAudioEngine's input node, an audio queue), measures the level and the strongest
 // frequency of each, listens for six seconds in windows of half a second, and plays a second of a 660 Hz tone with
-// AVAudioPlayer. Each step comes by button or by a Darwin notification posted in the device (dev.scratch.simulacrum.ears
-// .listen, .long, .play); everything goes into Documents/audio.json, which experiments/audio_device.py reads.
+// AVAudioPlayer. It also plays music as a music app does: a tone round and round that pauses when the audio is
+// interrupted and plays again when the interruption ends saying it should resume, in the session's category
+// PlayAndRecord or, as a game's sounds are, Ambient, with AVAudioPlayer or, as a video or podcast app does, AVPlayer;
+// while it plays it reads the device's volume as it changes, and is told when the route changes, pausing when the
+// headphones it played to are gone, as music apps do. And it rings as an app that finds a phone from a watch does,
+// turning the device's volume up with MPVolumeView's slider, in the background too (.ring). Each step comes by button
+// or by a Darwin notification posted in the device (dev.scratch.simulacrum.ears .listen, .long, .play, .music,
+// .ambient, .stream, .quiet, .ring), or
+// opened with -music YES, which plays music at once instead of listening, as a flight of it does (flight_device.py
+// audio); everything goes into Documents/audio.json, which experiments/audio_device.py reads, with when each line of
+// what the music was told came, in seconds of the uptime clock, which a flight's lines are timed by.
 //
 // It listens only with attrapp's audio library in it: without the library, a recording in a Simulator is the Mac's own
 // microphone, and the Mac asks on its own screen.
@@ -149,6 +160,24 @@ final class Ears: ObservableObject {
     private var tokens = [Int32]()
     private var busy = false
     private var player: AVAudioPlayer?
+    private var music: AVAudioPlayer?
+    private var stream: AVQueuePlayer?
+    private var looper: AVPlayerLooper?
+    private var rateObserver: NSObjectProtocol?
+    private var told = [String]()
+    private var toldAt = [Double]()
+    private var startedOut = ""
+    // When Ears began, which is as the app opens, in seconds of the uptime clock.
+    private let opened = ProcessInfo.processInfo.systemUptime
+    private var observers = [NSObjectProtocol]()
+    private var volumeRead: Float = -1
+    private var volumeTimer: Timer?
+    private var volumeObservation: NSKeyValueObservation?
+    // Made as the app starts, as an app that sets the volume with the view's slider makes it, and never on the screen.
+    private let volumeView = MPVolumeView()
+    private var ringer: AVAudioPlayer?
+    private var ringerDelegate: Ringer?
+    private var rang: [String: Any] = [:]
 
     @Published var status = "starting"
     @Published var heard = ""
@@ -178,19 +207,25 @@ final class Ears: ObservableObject {
         }
         state["state"] = "asking"
         write()
-        for (name, step) in [("listen", 0), ("long", 1), ("play", 2)] {
+        for (name, step) in [("listen", 0), ("long", 1), ("play", 2), ("music", 3), ("quiet", 4), ("ambient", 5), ("stream", 6), ("ring", 7)] {
             var token: Int32 = 0
             notify_register_dispatch("dev.scratch.simulacrum.ears.\(name)", &token, DispatchQueue.main) { _ in
                 Task { @MainActor in
                     switch step {
                     case 0: await Ears.shared.listen()
                     case 1: await Ears.shared.listenLong()
-                    default: await Ears.shared.play()
+                    case 2: await Ears.shared.play()
+                    case 3: Ears.shared.playMusic()
+                    case 5: Ears.shared.playMusic(ambient: true)
+                    case 6: Ears.shared.playMusic(stream: true)
+                    case 7: Ears.shared.ring()
+                    default: Ears.shared.quiet()
                     }
                 }
             }
             tokens.append(token)
         }
+        watchInterruptions()
         status = "asking for the microphone"
         AVAudioApplication.requestRecordPermission { granted in
             Task { @MainActor in await Ears.shared.answered(granted) }
@@ -224,6 +259,10 @@ final class Ears: ObservableObject {
             state["session"] = ["error": "\(error)"]
         }
         ready = true
+        if UserDefaults.standard.bool(forKey: "music") {
+            playMusic()
+            return
+        }
         await listen()
     }
 
@@ -378,6 +417,185 @@ final class Ears: ObservableObject {
         write()
     }
 
+    // What a music app is told: the interruption and its end, and since iOS 27 the session's deactivation and the
+    // system's recommendation to resume. It is told on the main queue, which it asks for.
+    private func watchInterruptions() {
+        let center = NotificationCenter.default
+        observers.append(center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { note in
+            let info = note.userInfo ?? [:]
+            let type = (info[AVAudioSessionInterruptionTypeKey] as? UInt).flatMap(AVAudioSession.InterruptionType.init(rawValue:))
+            Ears.shared.interrupted(type, info)
+        })
+        observers.append(center.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { note in
+            let info = note.userInfo ?? [:]
+            let reason = (info[AVAudioSessionRouteChangeReasonKey] as? UInt).flatMap(AVAudioSession.RouteChangeReason.init(rawValue:))
+            Ears.shared.routeChanged(reason, info[AVAudioSessionRouteChangePreviousRouteKey] as? AVAudioSessionRouteDescription)
+        })
+        if #available(iOS 27.0, *) {
+            observers.append(center.addObserver(forName: AVAudioSession.didBecomeInactiveNotification, object: nil, queue: .main) { note in
+                let context = note.userInfo?[AVAudioSession.deactivationContextKey] as? AVAudioSession.DeactivationContext
+                let reason = context?.interruptionContext.map { "\($0.reason.rawValue)" } ?? "none"
+                Ears.shared.note("became inactive, source \(context?.source.rawValue ?? -1), reason \(reason)")
+            })
+            observers.append(center.addObserver(forName: AVAudioSession.resumptionRecommendationNotification, object: nil, queue: .main) { note in
+                let context = note.userInfo?[AVAudioSession.resumptionContextKey] as? AVAudioSession.ResumptionContext
+                Ears.shared.note("resumption recommended \(context?.recommendation.rawValue ?? -1)")
+            })
+        }
+    }
+
+    private var playsMusic: Bool { music != nil || stream != nil }
+
+    private var musicPlays: Bool { music?.isPlaying ?? (stream.map { $0.rate != 0 } ?? false) }
+
+    private func playAgain() -> Bool {
+        if let music { return music.play() }
+        stream?.play()
+        return stream.map { $0.rate != 0 } ?? false
+    }
+
+    // A line of what the music was told, with when, in seconds of the uptime clock.
+    private func tell(_ line: String) {
+        told.append(line)
+        toldAt.append((ProcessInfo.processInfo.systemUptime * 1000).rounded() / 1000)
+    }
+
+    private func note(_ line: String) {
+        guard playsMusic else { return }
+        tell(line)
+        writeMusic()
+    }
+
+    // As a music app does: told that the route changed, and paused when the headphones it played to are gone.
+    private func routeChanged(_ reason: AVAudioSession.RouteChangeReason?, _ before: AVAudioSessionRouteDescription?) {
+        guard playsMusic else { return }
+        let now = AVAudioSession.sharedInstance().currentRoute.outputs.map(\.portType.rawValue).joined(separator: "+")
+        let was = before?.outputs.map(\.portType.rawValue).joined(separator: "+") ?? "none"
+        tell("route changed, reason \(reason?.rawValue ?? 0), out \(now), was \(was)")
+        let headphones: [AVAudioSession.Port] = [.headphones, .bluetoothA2DP, .bluetoothHFP, .bluetoothLE]
+        if reason == .oldDeviceUnavailable, before?.outputs.contains(where: { headphones.contains($0.portType) }) == true {
+            music?.pause()
+            stream?.pause()
+            tell("paused: the headphones went")
+            status = "paused: the headphones went"
+        }
+        writeMusic()
+    }
+
+    private func interrupted(_ type: AVAudioSession.InterruptionType?, _ info: [AnyHashable: Any]) {
+        guard playsMusic else { return }
+        switch type {
+        case .began:
+            let reason = (info[AVAudioSessionInterruptionReasonKey] as? UInt).map { "\($0)" } ?? "none"
+            tell("began, reason \(reason), playing \(musicPlays)")
+            status = "interrupted"
+        case .ended:
+            let options = AVAudioSession.InterruptionOptions(rawValue: info[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0)
+            tell("ended, should resume \(options.contains(.shouldResume))")
+            if options.contains(.shouldResume) {
+                try? AVAudioSession.sharedInstance().setActive(true)
+                tell("played again \(playAgain())")
+                status = "playing music again"
+            }
+        default:
+            tell("an interruption of no known type")
+        }
+        writeMusic()
+    }
+
+    private func writeMusic() {
+        state["music"] = ["playing": musicPlays, "told": told, "toldAt": toldAt, "openedAt": opened, "startedOut": startedOut, "at": Date().timeIntervalSince1970,
+                          "category": AVAudioSession.sharedInstance().category.rawValue, "player": stream != nil ? "AVPlayer" : "AVAudioPlayer"]
+        write()
+    }
+
+    // The volume as an app reads it, and whether key-value observing tells of a change, as it does on a phone.
+    private func readVolume() {
+        let now = AVAudioSession.sharedInstance().outputVolume
+        guard playsMusic, now != volumeRead else { return }
+        volumeRead = now
+        tell("volume read \(String(format: "%.2f", now))")
+        writeMusic()
+    }
+
+    // 523.25 Hz at -12 dB round and round with AVAudioPlayer, until .quiet; in the category Ambient with .ambient; with
+    // AVPlayer and AVPlayerLooper, and told why its rate changes, with .stream.
+    func playMusic(ambient: Bool = false, stream: Bool = false) {
+        guard library, ready, !playsMusic else { return }
+        if ambient {
+            try? AVAudioSession.sharedInstance().setCategory(.ambient)
+        }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("music.wav")
+        do {
+            try? FileManager.default.removeItem(at: url)
+            let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 44100, channels: 1, interleaved: false)!
+            let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 44100)!
+            buffer.frameLength = 44100
+            for i in 0..<44100 { buffer.floatChannelData![0][i] = Float(0.25 * sin(2 * Double.pi * 523.25 * Double(i) / 44100)) }
+            do {
+                let file = try AVAudioFile(forWriting: url, settings: format.settings)
+                try file.write(from: buffer)
+            }
+            try AVAudioSession.sharedInstance().setActive(true)
+            if stream {
+                let player = AVQueuePlayer()
+                looper = AVPlayerLooper(player: player, templateItem: AVPlayerItem(url: url))
+                self.stream = player
+                rateObserver = NotificationCenter.default.addObserver(forName: AVPlayer.rateDidChangeNotification, object: player, queue: .main) { note in
+                    let reason = (note.userInfo?[AVPlayer.rateDidChangeReasonKey] as? AVPlayer.RateDidChangeReason)?.rawValue ?? "none"
+                    let rate = (note.object as? AVPlayer)?.rate ?? -1
+                    Ears.shared.note("rate \(String(format: "%.1f", rate)), reason \(reason.replacingOccurrences(of: "AVPlayerRateDidChangeReason", with: ""))")
+                }
+                player.play()
+                told = []
+                toldAt = []
+                tell("started \(player.rate != 0)")
+            } else {
+                let player = try AVAudioPlayer(contentsOf: url)
+                player.numberOfLoops = -1
+                music = player
+                told = []
+                toldAt = []
+                tell("started \(player.play())")
+            }
+            startedOut = AVAudioSession.sharedInstance().currentRoute.outputs.map(\.portType.rawValue).joined(separator: "+")
+            status = stream ? "playing music with AVPlayer" : ambient ? "playing music, ambient" : "playing music"
+            volumeRead = -1
+            readVolume()
+            volumeTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { _ in
+                Task { @MainActor in Ears.shared.readVolume() }
+            }
+            volumeObservation = AVAudioSession.sharedInstance().observe(\.outputVolume, options: [.new]) { _, change in
+                let told = "volume told \(String(format: "%.2f", change.newValue ?? -1))"
+                Task { @MainActor in Ears.shared.note(told) }
+            }
+        } catch {
+            told = []
+            toldAt = []
+            tell("failed: \(error)")
+        }
+        writeMusic()
+    }
+
+    func quiet() {
+        guard playsMusic else { return }
+        music?.stop()
+        stream?.pause()
+        looper?.disableLooping()
+        if let rateObserver { NotificationCenter.default.removeObserver(rateObserver) }
+        volumeTimer?.invalidate()
+        volumeTimer = nil
+        volumeObservation = nil
+        tell("stopped")
+        writeMusic()
+        self.music = nil
+        self.stream = nil
+        looper = nil
+        rateObserver = nil
+        try? AVAudioSession.sharedInstance().setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker])
+        status = "quiet"
+    }
+
     // A second of 660 Hz at -6 dB written to a file and played with AVAudioPlayer.
     func play() async {
         guard library, ready, !busy else { return }
@@ -415,5 +633,102 @@ final class Ears: ObservableObject {
         status = "played"
         busy = false
         write()
+    }
+
+    // As an app rings a phone that a watch asked to find: the view's slider found, the session made to play on the
+    // speaker while others duck, the volume kept and turned up to full with the slider, three seconds of 1318.5 Hz at -6 dB
+    // played once with AVAudioPlayer, and the volume put back with the slider and the session let go when it has played.
+    // What the app read of each, and whether it was in the background, goes into audio.json as "ring".
+    func ring() {
+        let session = AVAudioSession.sharedInstance()
+        rang = ["at": ProcessInfo.processInfo.systemUptime, "applicationState": Self.applicationState(), "volumeBefore": session.outputVolume]
+        defer { writeRing() }
+        guard let slider = volumeView.subviews.compactMap({ $0 as? UISlider }).first else {
+            rang["slider"] = false
+            return
+        }
+        rang["slider"] = true
+        do {
+            try session.setCategory(.playAndRecord, options: .duckOthers)
+            try session.overrideOutputAudioPort(.speaker)
+            try session.setActive(true)
+            rang["activated"] = true
+        } catch {
+            rang["activated"] = false
+            rang["error"] = "\(error)"
+            return
+        }
+        let kept = slider.value
+        rang["kept"] = kept
+        slider.value = 1.0
+        rang["sliderSet"] = slider.value
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("ring.wav")
+        do {
+            try? FileManager.default.removeItem(at: url)
+            let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 44100, channels: 1, interleaved: false)!
+            let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 3 * 44100)!
+            buffer.frameLength = 3 * 44100
+            for i in 0..<Int(buffer.frameLength) { buffer.floatChannelData![0][i] = Float(0.5 * sin(2 * Double.pi * 1318.5 * Double(i) / 44100)) }
+            do {
+                let file = try AVAudioFile(forWriting: url, settings: format.settings)
+                try file.write(from: buffer)
+            }
+            let player = try AVAudioPlayer(contentsOf: url)
+            let delegate = Ringer { [weak self] finished in self?.rung(finished, kept: kept, slider: slider) }
+            player.delegate = delegate
+            ringer = player
+            ringerDelegate = delegate
+            rang["started"] = player.play()
+        } catch {
+            rang["started"] = false
+            rang["error"] = "\(error)"
+            slider.value = kept
+        }
+        Task { @MainActor in
+            await self.pause(1.0)
+            self.rang["volumeWhileRinging"] = session.outputVolume
+            self.writeRing()
+        }
+    }
+
+    private func rung(_ finished: Bool, kept: Float, slider: UISlider) {
+        rang["finished"] = finished
+        rang["applicationStateAtTheEnd"] = Self.applicationState()
+        slider.value = kept
+        rang["putBack"] = slider.value
+        ringer = nil
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        writeRing()
+        Task { @MainActor in
+            await self.pause(1.0)
+            self.rang["volumeAfter"] = AVAudioSession.sharedInstance().outputVolume
+            self.writeRing()
+        }
+    }
+
+    private func writeRing() {
+        state["ring"] = rang
+        write()
+    }
+
+    private static func applicationState() -> String {
+        switch UIApplication.shared.applicationState {
+        case .active: return "active"
+        case .inactive: return "inactive"
+        case .background: return "background"
+        @unknown default: return "unknown"
+        }
+    }
+}
+
+private final class Ringer: NSObject, AVAudioPlayerDelegate {
+    private let done: @MainActor (Bool) -> Void
+
+    init(_ done: @escaping @MainActor (Bool) -> Void) {
+        self.done = done
+    }
+
+    func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        Task { @MainActor in self.done(flag) }
     }
 }

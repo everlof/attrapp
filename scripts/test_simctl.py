@@ -3,6 +3,7 @@ shared device, the shared device's own coming up and going down, and the journal
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import io
+import itertools
 import json
 import os
 from pathlib import Path
@@ -235,6 +236,16 @@ class SettingsTests(Folders):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 settings.store(name, text)
 
+    def test_a_word_simctl_would_refuse_is_refused_when_it_is_stored(self):
+        self.assertEqual(settings.store("simctl.light", "slim"), "slim")
+        for name, text in (("simctl.light", "Empty"), ("simctl.route", "share"), ("simctl.lightPermissionAnswer", "yes")):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "must be one of"):
+                settings.store(name, text)
+        self.assertEqual(json.loads(settings.LOCAL.read_text()), dict(simctl=dict(light="slim")))
+        # The words are simctl's own.
+        self.assertEqual(settings.WORDS["simctl.route"], simctl.ROUTES)
+        self.assertEqual(settings.WORDS["simctl.light"], ("off", *light_device.LEVELS))
+
     @unittest.skipUnless(PREVIEW, "this copy of attrapp has no preview")
     def test_a_switch_turned_off_in_settings_reaches_the_run_unless_the_run_sets_it(self):
         settings.LOCAL.write_text(json.dumps(dict(deviceChrome=False)))
@@ -305,7 +316,8 @@ class StandInTests(Folders):
         elsewhere = simctl.stand_in(attrapp=self.root / "another copy/bin/attrapp") + "# older\n"
         script.write_text(elsewhere)                                                 # another copy's stand-in is that copy's
         self.assertIsNone(simctl.refresh(folder))
-        simctl.manage("install", folder)
+        with self.assertRaisesRegex(ValueError, "is the stand-in of .*another copy/bin/attrapp"):
+            simctl.manage("install", folder)                                         # said, where it reported this copy's
         self.assertEqual(script.read_text(), elsewhere)
         self.assertEqual(sorted(path.name for path in folder.iterdir()), ["xcrun"])
 
@@ -1324,6 +1336,28 @@ class SharedTests(Folders):
         self.assertEqual((status["sharedDevice"], status["devices"], self.host.up_now, status["route"]), (None, [], False, "shared"))
 
 
+class HomeScreenBuildTests(unittest.TestCase):
+    def test_a_build_that_lost_the_race_to_its_place_is_not_left_beside_it(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            (root / "device").mkdir(parents=True)
+            (root / "device/homescreen.m").write_text("int main(void) { return 0; }\n")
+            built = []
+
+            def build_shell(mine, entitlements):
+                mine.mkdir(parents=True)
+                (mine / "SpringBoard").write_text("ours")
+                place = mine.with_name(mine.name.rsplit(".", 1)[0])  # another call's build gets there first
+                place.mkdir()
+                (place / "SpringBoard").write_text("theirs")
+                built.append(mine)
+            tool = types.SimpleNamespace(__file__=str(root / "device/homescreen.m"), display_shapes=lambda: {},
+                                         build_shell=build_shell, SHELL_ENTITLEMENTS=(), SHELL_ENTITLEMENT_VALUES={})
+            with patch.object(shared_device, "ROOT", root):
+                program = shared_device.home_screen(tool)
+            self.assertEqual((program.read_text(), built[0].exists()), ("theirs", False))
+
+
 class HostTests(unittest.TestCase):
     """shared_device itself, with CoreSimulator and the lab's device tool stood in for. Nothing is booted."""
 
@@ -1438,7 +1472,7 @@ class HostTests(unittest.TestCase):
         first = shared_device.up()
         self.commands.clear()
         with patch.object(shared_device, "answers", side_effect=[False] + [True] * 9), patch.object(shared_device.time, "sleep"), \
-                patch.object(shared_device.time, "monotonic", side_effect=[0, 0, 40]):
+                patch.object(shared_device.time, "monotonic", side_effect=itertools.chain([0, 0], itertools.repeat(40))):
             second = shared_device.up()
         self.assertEqual([command[0] for command in self.commands], ["list", "shutdown", "boot"])
         self.assertEqual((second["udid"], second["made"]), (first["udid"], False))
@@ -1754,6 +1788,55 @@ class LightTests(Folders):
         self.assertFalse(light_device.remove(PRO))
         self.assertEqual(simctl.make_light(PRO, "off")["light"], None)
         self.assertEqual(plistlib.loads(light_device.switches(PRO).read_bytes()), {"com.apple.searchd": True})
+
+    def test_the_empty_devices_that_are_shut_down_are_given_another_home_screen_process(self):
+        # A device's job names the build it was made light with, and an update gives it the new one (TODO T77).
+        lab = types.SimpleNamespace(HOME_IDENTIFIER="dev.home", SHELL_SERVICES=("the.app.services",), ALERT_SERVICE="the.alerts", LAZY_LABEL="lab.lazy.", APP_JOBS=(),
+                                    STATUS_JOBS=(), LOG_JOBS=(), jobs=lambda udid: {"siri": "b", "dev.home": "homescreen"})
+        built = [Path("/built/homescreen-old/SpringBoard")]
+        host = types.SimpleNamespace(lab=lambda: lab, home_screen=lambda tool: built[0])
+        settings.LOCAL.write_text(json.dumps(dict(simctl=dict(lightKeyboard=False, lightNotifications=False, lightLazy=False, lightIdleExit=0))))
+        self.assertEqual(light_device.renew(), dict(home=None, renewed=[], waiting=[], failed=[], said=""))
+        self.simulator(RUNNING, "Busy phone", "iPhone-17-Pro")
+        self.simulator(PAD, "Work tablet", "iPad-Pro-13-inch-M5")
+        with patch.object(light_device, "shared_device", host):
+            for udid in (PRO, RUNNING):
+                light_device.apply(udid, "empty")
+            light_device.apply(PAD, "slim")                            # SpringBoard's own home screen: nothing to give it
+            self.assertEqual(light_device.renew(), dict(home=str(built[0]), renewed=[], waiting=[], failed=[], said=""))
+            built[0] = Path("/built/homescreen-new/SpringBoard")
+            self.simulator(RUNNING, "Busy phone", "iPhone-17-Pro", state=3)
+            done = light_device.renew()
+            self.assertEqual((done["home"], done["renewed"], done["waiting"], done["failed"]),
+                             (str(built[0]), [dict(udid=PRO, name="Work phone")], [dict(udid=RUNNING, name="Busy phone")], []))
+            self.assertEqual((light_device.made_with(PRO, lab), light_device.made_with(RUNNING, lab), light_device.state(PRO)["level"]),
+                             (str(built[0]), "/built/homescreen-old/SpringBoard", "empty"))
+            self.assertRegex(done["said"], rf"^1 light devices have this copy's home-screen process from their next boot: Work phone\. Busy phone keeps "
+                                           rf"the home-screen process it has while it is booted; once it is shut down, `attrapp light {RUNNING} empty`")
+            self.assertEqual(light_device.renew([PRO])["renewed"], [])     # one that has it is left as it is
+            self.simulator(RUNNING, "Busy phone", "iPhone-17-Pro")
+            self.assertEqual(light_device.renew([PRO])["renewed"], [])     # and one that was not asked for
+            with patch.object(light_device, "apply", side_effect=OSError("disk full")):
+                self.assertEqual(light_device.renew()["failed"], [dict(udid=RUNNING, name="Busy phone", error="disk full")])
+            self.assertEqual(light_device.renew()["renewed"], [dict(udid=RUNNING, name="Busy phone")])
+
+    def test_the_jobs_coresimulator_wrote_into_a_device_stay_on_when_it_is_made_light_again(self):
+        # Written at a device's first boot, they are not in the list it was made light with before it, and are on (TODO T77).
+        own = ("com.apple.coredevice.dtpasteboardd", "com.apple.CoreSimulator.bridge")
+        lab = types.SimpleNamespace(HOME_IDENTIFIER="dev.home", SHELL_SERVICES=("the.app.services",), ALERT_SERVICE="the.alerts", LAZY_LABEL="lab.lazy.", APP_JOBS=(),
+                                    STATUS_JOBS=(), LOG_JOBS=(),
+                                    jobs=lambda udid: {"siri": "b", "dev.home": "homescreen",
+                                                       **{label: "daemon" for label in own if (light_device.home_job(udid, lab).parent / f"{label}.plist").exists()}})
+        host = types.SimpleNamespace(lab=lambda: lab, home_screen=lambda tool: Path("/built/homescreen"))
+        settings.LOCAL.write_text(json.dumps(dict(simctl=dict(lightKeyboard=False, lightNotifications=False, lightLazy=False, lightIdleExit=0))))
+        with patch.object(light_device, "shared_device", host):
+            light_device.apply(PRO, "empty")
+            self.assertEqual(plistlib.loads(light_device.switches(PRO).read_bytes()), {"siri": True, "dev.home": False})
+            for label in own:                                          # the device's first boot
+                (light_device.home_job(PRO, lab).parent / f"{label}.plist").write_bytes(plistlib.dumps({"Label": label, "MachServices": {label: True}}))
+            light_device.apply(PRO, "empty")
+        self.assertEqual(plistlib.loads(light_device.switches(PRO).read_bytes()),
+                         {"siri": True, "dev.home": False, "com.apple.coredevice.dtpasteboardd": False, "com.apple.CoreSimulator.bridge": False})
 
 
 class JournalTests(Folders):

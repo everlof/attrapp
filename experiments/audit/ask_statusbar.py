@@ -29,7 +29,7 @@ import subprocess
 import sys
 import time
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "device"))
 import empty_device
 
 C = lambda name: f'(Class)NSClassFromString(@"{name}")'       # the debugger knows no class by name in these processes

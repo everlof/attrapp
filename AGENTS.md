@@ -65,8 +65,9 @@ device, unless it has `appium:skipSyncUiDialogTranslation: true` (README.md, "Wh
 ## Tell the project, when your user says yes
 
 The project learns how attrapp does on other Macs only from reports like yours. `attrapp health --report` prints
-one, and sends nothing; with `stats.send` on, the daily job sends one a week by itself, and `attrapp stats` says when
-the last one went and what it held. A report holds counts, versions and words from fixed lists:
+one, and sends nothing. `attrapp stats --send` sends one to the project's collector, the one place reports go; with
+`stats.send` on, the daily job sends one a week by itself, and `attrapp stats` says when the last one went and what
+it held. A report holds counts, versions and words from fixed lists:
 
 - how many calls of each simctl command were served, handed on, refused or failed, and why by kind;
 - how many simctl clients went around the stand-in, and how devices were made and served;
@@ -80,14 +81,18 @@ the last one went and what it held. A report holds counts, versions and words fr
 It holds no path, no name of a device, an app, a project or a person, no identifier of a session or a device,
 and no command line. Whatever is not on the lists is written as `other`.
 
-- Show the report to your user as it is and ask whether it may be filed. Send nothing without a yes. A weekly report
+- Show the report to your user as it is and ask whether it may be sent. Send nothing without a yes. A weekly report
   that `stats.send` sends was agreed to when it was turned on.
-- On a yes, file it as an issue at https://github.com/everlof/attrapp/issues, the report in a code block, and in
-  your own words what was being done when a finding of weight `look` turned up. Issues are public: leave out of
-  your own words what the report leaves out.
-- When: once after the first week where `stats.send` is off, and whenever something broke that you could not put
-  right, since an issue has your words and a report has none.
-- Never attach the journal itself, the `journal` folder. It has command lines, folders and names.
+- On a yes, `attrapp stats --send`: once after the first week where `stats.send` is off.
+- A report goes nowhere else: not into an issue, a chat or a mail.
+
+## Tell the project what broke, when your user says yes
+
+A report has no words. When something broke that you could not put right, ask your user whether you may open an
+issue at https://github.com/everlof/attrapp/issues. On a yes, say in your own words what was being done when it
+broke, which finding `attrapp health` gave, and attrapp's commit, which it names. Issues are public: no paths, no
+names of devices, apps, projects or people, no command lines, no report, and never the journal itself, the
+`journal` folder.
 
 ## Hand it to a person, when your user asks
 

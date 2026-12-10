@@ -6,6 +6,7 @@ import pathlib
 import re
 import shlex
 import subprocess
+import tempfile
 import unittest
 from unittest import mock
 
@@ -23,21 +24,60 @@ SCRIPT = f"/accounts/{ACCOUNT}/workers/scripts/collector"
 class Cloud:
     """Cloudflare's API, the collector and the login Keychain, as subprocess.run reaches them, with every call kept."""
 
-    def __init__(self, subdomain="example", databases=(), worker=False):
+    def __init__(self, subdomain="example", databases=(), worker=False, namespaces=(), kv=True, values=None):
         self.subdomain, self.databases, self.worker = subdomain, [dict(each) for each in databases], worker
+        self.namespaces, self.kv, self.values = [dict(each) for each in namespaces], kv, dict(values or {})
         self.calls, self.api, self.uploads, self.keychain, self.slack = [], [], [], {}, []
+        self.secrets, self.repository, self.hooks_made = {}, [], []
         self.crons = self.enabled = None
 
     def run(self, command, input=None, **_):
         self.calls.append(dict(command=list(command), input=input))
         if command[0] == "/usr/bin/security":
             return self.security(command, input)
+        if command[0] == "gh":
+            return self.gh(command, input)
         if command[1:3] == ["--config", "-"] and 'url = "https://hooks.slack.com/' in input:
             return self.hooks(input)
+        if command[1:3] == ["--config", "-"] and re.search(r'^output = "', input, re.M):
+            return self.download(input)
         if command[1:3] == ["--config", "-"]:
             return self.cloudflare(input)
-        text, status = ("attrapp's collector.", 200) if command[-1].endswith("/") else ("a report of format 1 is taken", 422)
+        text, status = (("attrapp's collector.", 200) if command[-1].endswith("/") else
+                        (("a bundle has its installation's number", 422) if self.kv else ("this collector keeps no bundles", 503))
+                        if command[-1].endswith("/bundle") else ("a report of format 1 is taken", 422))
         return subprocess.CompletedProcess(command, 0, f"{text}\n{status}", "")
+
+    def download(self, config):
+        """A KV value, as curl writes Cloudflare's answer to a file."""
+        assert f'header = "Authorization: Bearer {TOKEN}"' in config
+        url, into = (re.search(rf'^{key} = "(.*)"$', config, re.M).group(1) for key in ("url", "output"))
+        code = url.rsplit("/", 1)[1]
+        if code in self.values:
+            pathlib.Path(into).write_bytes(self.values[code])
+        else:
+            pathlib.Path(into).write_text(json.dumps(dict(success=False, errors=[dict(code=10009, message="get: 'key not found'")])))
+        return subprocess.CompletedProcess(["/usr/bin/curl"], 0, "200" if code in self.values else "404", "")
+
+    def gh(self, command, given):
+        """GitHub's webhooks of one repository, as gh reaches them: a hook's secret is never shown back."""
+        arguments = command[1:]
+        method = arguments[arguments.index("--method") + 1] if "--method" in arguments else "GET"
+        path = next(each for each in arguments if each.startswith("repos/"))
+        body = json.loads(given) if given else None
+        self.repository.append((method, path))
+        shown = lambda hook: dict(hook, config=dict(hook["config"], secret="********"))
+        done = lambda value: subprocess.CompletedProcess(command, 0, json.dumps(value) if value is not None else "", "")
+        if (method, path) == ("GET", "repos/owner/repo/hooks"):
+            return done([shown(hook) for hook in self.hooks_made])
+        if (method, path) == ("POST", "repos/owner/repo/hooks"):
+            self.hooks_made.append(dict(id=len(self.hooks_made) + 1, name=body["name"], events=body["events"], config=body["config"],
+                                        last_response=dict(code=200, status="active", message="OK")))
+            return done(shown(self.hooks_made[-1]))
+        hook = self.hooks_made[int(path.split("/")[4]) - 1]
+        if method == "PATCH":
+            hook.update(events=body["events"], config=body["config"])
+        return done(None if path.endswith("/pings") else shown(hook))
 
     def security(self, command, given):
         if command[1] == "-i":
@@ -84,6 +124,16 @@ class Cloud:
             return ok(dict(name=body["name"], uuid="made-1"))
         if path.endswith("/query"):
             return ok([dict(results=[dict(day="2026-12-09")], success=True)])
+        if path == f"/accounts/{ACCOUNT}/storage/kv/namespaces?per_page=100":
+            if not self.kv:
+                return 401, dict(success=False, errors=[dict(code=10000, message="Authentication error")], result=None)
+            return ok(self.namespaces)
+        if (method, path) == ("POST", f"/accounts/{ACCOUNT}/storage/kv/namespaces"):
+            self.namespaces.append(dict(id="space-1", title=body["title"]))
+            return ok(self.namespaces[-1])
+        if (method, path) == ("PUT", f"{SCRIPT}/secrets"):
+            self.secrets[body["name"]] = body["text"]
+            return ok(dict(name=body["name"], type=body["type"]))
         if (method, path) == ("PUT", SCRIPT):
             self.uploads.append(dict(metadata=json.loads(parts.pop("metadata")[2]), modules=parts))
             self.worker = True
@@ -99,6 +149,7 @@ class Cloud:
             if not self.worker:
                 return gone
             bindings = [dict(name=each["name"], type=each["type"]) for each in self.uploads[-1]["metadata"]["bindings"]]
+            bindings += [dict(name=name, type="secret_text") for name in self.secrets]
             return ok(dict(bindings=bindings, compatibility_date="2026-11-01", logpush=False))
         if path == f"{SCRIPT}/script-settings":
             return ok(dict(logpush=False, observability=None, tags=None, tail_consumers=None))
@@ -118,9 +169,13 @@ class DeployTests(unittest.TestCase):
         metadata = cloud.uploads[-1]["metadata"]
         self.assertEqual((metadata["main_module"], metadata["compatibility_date"]), ("worker.js", deploy.COMPATIBILITY))
         self.assertIn(dict(type="d1", name="DB", database_id="made-1"), metadata["bindings"])
-        self.assertIn(dict(type="secret_text", name="SLACK_WEBHOOK", text=WEBHOOK), metadata["bindings"])
+        self.assertIn(dict(type="kv_namespace", name="BUNDLES", namespace_id="space-1"), metadata["bindings"])
+        self.assertEqual(found["bundles"], dict(namespace="space-1", madeNow=True))
         self.assertEqual((metadata["observability"], metadata["logpush"]), (dict(enabled=False), False))
-        self.assertNotIn("keep_bindings", metadata)
+        # The secrets the Worker had are kept by an upload, and the ones known here are set apart from it.
+        self.assertEqual(metadata["keep_bindings"], ["secret_text"])
+        self.assertEqual([each for each in metadata["bindings"] if each["type"] == "secret_text"], [])
+        self.assertEqual(cloud.secrets, {"SLACK_WEBHOOK": WEBHOOK})
         self.assertEqual(sorted(cloud.uploads[-1]["modules"]), ["report.js", "words.js", "worker.js"])
         for name, (filename, kind, text) in cloud.uploads[-1]["modules"].items():
             self.assertEqual((filename, kind, text), (name, "application/javascript+module", (ROOT / "collector" / name).read_text()))
@@ -128,7 +183,16 @@ class DeployTests(unittest.TestCase):
         self.assertEqual(cloud.enabled, dict(enabled=True, previews_enabled=False))
         self.assertTrue(found["slack"])
         self.assertEqual(cloud.slack, ["{}"])                                     # asked once, with nothing to post
-        self.assertEqual(found["answers"], dict(ok=True, page=200, emptyReport="422 a report of format 1 is taken"))
+        self.assertEqual(found["answers"], dict(ok=True, page=200, emptyReport="422 a report of format 1 is taken",
+                                                unnamedBundle="422 a bundle has its installation's number"))
+
+    def test_a_collector_that_does_not_answer_after_the_upload_is_not_said_to_be_deployed(self):
+        silent = dict(ok=False, page=404, emptyReport="404 There is nothing here yet", unnamedBundle="404 There is nothing here yet")
+        with mock.patch.object(deploy, "answers", return_value=silent):
+            found = self.deploy(Cloud())
+        self.assertEqual((found["done"], len(found["faults"])), ("uploaded", 1))
+        self.assertIn("its page 404", found["faults"][0])
+        self.assertEqual(self.deploy(Cloud())["done"], "deployed")
 
     def test_the_token_and_the_webhook_are_in_no_commands_arguments(self):
         cloud = Cloud()
@@ -146,6 +210,17 @@ class DeployTests(unittest.TestCase):
         self.assertIn(dict(type="d1", name="DB", database_id="there-1"), metadata["bindings"])
         self.assertEqual(metadata["keep_bindings"], ["secret_text"])
         self.assertEqual([each for each in metadata["bindings"] if each["type"] == "secret_text"], [])
+        self.assertEqual(cloud.secrets, {})
+
+    def test_a_token_that_may_not_use_kv_puts_up_all_but_the_bundles_and_says_what_to_give_it(self):
+        cloud = Cloud(kv=False)
+        found = self.deploy(cloud)
+        self.assertEqual(found["done"], "uploaded")
+        self.assertEqual(len(found["faults"]), 1)
+        self.assertIn("Workers KV Storage: Edit", found["faults"][0])
+        self.assertEqual([each["type"] for each in cloud.uploads[-1]["metadata"]["bindings"]], ["d1"])
+        self.assertEqual(found["answers"]["unnamedBundle"], "503 this collector keeps no bundles")
+        self.assertEqual(cloud.secrets, {"SLACK_WEBHOOK": WEBHOOK})
 
     def test_a_webhook_slack_refuses_stops_the_deploy_before_anything_changes(self):
         cloud = Cloud(databases=[dict(name="attrapp-reports", uuid="there-1")])
@@ -179,6 +254,8 @@ class DeployTests(unittest.TestCase):
         self.assertEqual({method for method, _ in cloud.api}, {"GET"})
         self.assertEqual((found["token"], found["database"], found["worker"]["crons"]), ("active", "there-1", ["0 7 * * 1"]))
         self.assertIn("SLACK_WEBHOOK (secret_text)", found["worker"]["bindings"])
+        self.assertIn("BUNDLES (kv_namespace)", found["worker"]["bindings"])
+        self.assertEqual(found["bundles"], "space-1")
         self.assertEqual((found["worker"]["logs"], found["worker"]["logpush"]), (False, False))
         self.assertIsNone(found["slack"])
         self.assertTrue(found["answers"]["ok"])
@@ -187,6 +264,62 @@ class DeployTests(unittest.TestCase):
         self.assertEqual(found["slack"], dict(live=True, said="400 invalid_payload"))
         self.assertEqual({method for method, _ in cloud.api}, {"GET"})
         self.assertEqual(cloud.slack[-1], "{}")
+
+
+class BundleAndGitHubTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = pathlib.Path(folder.name)
+        patcher = mock.patch.dict(os.environ, {"GITHUB_SECRET": "", "SLACK_WEBHOOK": ""})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def run_with(self, cloud, function, *arguments):
+        with mock.patch.object(deploy.subprocess, "run", side_effect=cloud.run), mock.patch.object(deploy.time, "sleep"):
+            return function(deploy.Cloudflare(TOKEN, ACCOUNT), *arguments)
+
+    def test_a_bundle_is_fetched_by_its_code_and_nothing_is_left_where_there_is_none(self):
+        cloud = Cloud(namespaces=[dict(id="space-1", title="attrapp-bundles")], values={"K7QM-2XPB": b"PK\x03\x04 the zip"})
+        found = self.run_with(cloud, deploy.fetched, "K7QM-2XPB", str(self.folder))
+        self.assertEqual(found["file"], str(self.folder / "attrapp-bundle-K7QM-2XPB.zip"))
+        self.assertEqual(pathlib.Path(found["file"]).read_bytes(), b"PK\x03\x04 the zip")
+        with self.assertRaisesRegex(deploy.Stopped, "older than 30 days"):
+            self.run_with(cloud, deploy.fetched, "K7QM-2XPC", str(self.folder))
+        self.assertFalse((self.folder / "attrapp-bundle-K7QM-2XPC.zip").exists())
+        for code in ("../../etc/passwd", "k7qm-2xpb", "K7QM2XPB"):
+            with self.assertRaisesRegex(deploy.Stopped, "not a bundle's code"):
+                self.run_with(cloud, deploy.fetched, code, str(self.folder))
+        for call in cloud.calls:
+            self.assertFalse([part for part in call["command"] if TOKEN in part], call["command"])
+
+    def test_github_points_the_repositorys_webhook_at_the_collector_with_a_secret_kept_here(self):
+        cloud = Cloud()
+        self.run_with(cloud, deploy.deploy, WEBHOOK)
+        found = self.run_with(cloud, deploy.github, "owner/repo")
+        signing = cloud.keychain["github-secret"]
+        self.assertRegex(signing, r"^[0-9a-f]{64}$")
+        self.assertEqual(cloud.secrets["GITHUB_SECRET"], signing)
+        self.assertEqual(len(cloud.hooks_made), 1)
+        self.assertEqual((cloud.hooks_made[0]["events"], cloud.hooks_made[0]["config"]["url"], cloud.hooks_made[0]["config"]["secret"]),
+                         (["issues"], "https://collector.example.workers.dev/github", signing))
+        self.assertEqual((found["done"], found["collectorAnswered"]["code"]), ("pointed", 200))
+        self.assertNotIn(signing, json.dumps(found))
+        # Again: the same hook, brought up to date and pinged, with the same secret.
+        self.run_with(cloud, deploy.github, "owner/repo")
+        self.assertEqual((len(cloud.hooks_made), cloud.keychain["github-secret"]), (1, signing))
+        self.assertIn(("PATCH", "repos/owner/repo/hooks/1"), cloud.repository)
+        self.assertIn(("POST", "repos/owner/repo/hooks/1/pings"), cloud.repository)
+        for call in cloud.calls:
+            self.assertFalse([part for part in call["command"] if signing in part or TOKEN in part], call["command"])
+        with self.assertRaisesRegex(deploy.Stopped, "not OWNER/REPO"):
+            self.run_with(cloud, deploy.github, "owner/repo; rm")
+
+    def test_github_wants_a_collector_first(self):
+        cloud = Cloud()
+        with self.assertRaisesRegex(deploy.Stopped, "deploy first"):
+            self.run_with(cloud, deploy.github, "owner/repo")
+        self.assertEqual((cloud.repository, cloud.keychain), ([], {}))
 
 
 class KeychainTests(unittest.TestCase):

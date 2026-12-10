@@ -1,0 +1,39 @@
+# The lab's test app for an app that hides and shows its status bar while it runs. It is one colour from edge to edge,
+# so that a picture of the screen says whether a bar is drawn over it, and it hides or shows its bar when the Mac asks
+# (Documents/command.json), as an app does: prefersStatusBarHidden and setNeedsStatusBarAppearanceUpdate, with the
+# animation asked for. What UIKit then says of the bar goes to Documents/state.json.
+# `experiments/xctest_device.py build LABEL experiments/statusbar --scheme=StatusBar` builds it;
+# experiments/statusbar_device.py runs it.
+name: StatusBar
+options:
+  bundleIdPrefix: dev.scratch.simulacrum
+  deploymentTarget:
+    iOS: "17.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    CODE_SIGN_IDENTITY: "-"
+    DEVELOPMENT_TEAM: ""
+    TARGETED_DEVICE_FAMILY: "1"
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  StatusBar:
+    type: application
+    platform: iOS
+    sources: [App]
+    info:
+      path: App/Info.plist
+      properties:
+        UILaunchScreen: {}
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.scratch.simulacrum.statusbar
+        GENERATE_INFOPLIST_FILE: NO
+schemes:
+  StatusBar:
+    build:
+      targets:
+        StatusBar: all

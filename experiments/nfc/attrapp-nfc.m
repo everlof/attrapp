@@ -28,19 +28,33 @@
 // ATTRAPP_NFC names), which `attrapp nfc DEVICE present|remove|cancel|clear` writes in one move
 // (experiments/nfc_device.py). It is read again whenever it has changed, five times a second while a session runs:
 //   {"serial": N, "tags": [TAG, …], "cancel": N, "sessionSeconds": 60}
-//   TAG = {"name": "poster", "presented": N, "type": "mifare-ultralight" | "iso7816" | "mifare-desfire" | …,
+//   TAG = {"name": "poster", "presented": N, "type": "mifare-ultralight" | "iso7816" | "felica" | "iso15693" | …,
 //          "identifier": HEX, "ndef": {"message": HEX, "capacity": BYTES, "locked": false},
-//          "aids": [HEX, …], "historicalBytes": HEX, "exchanges": [{"command": HEX, "response": HEX}, …], "otherwise": HEX}
+//          "aids": [HEX, …], "historicalBytes": HEX, "exchanges": [{"command": HEX, "response": HEX}, …], "otherwise": HEX,
+//          an NTAG's or a MIFARE Ultralight's "pages": [HEX, …], and an NTAG's "configPage" and "lockGroup": N,
+//          "version" and "signature": HEX, "counter": N,
+//          a FeliCa card's "pmm": HEX and "systems": [{"code": HEX, "idm": HEX, "services": {CODE: [BLOCK, …]}}, …]
+//          (or CODE: OTHER, a code that reads and writes another's blocks, as a type 3 tag's 000B does 0009's),
+//          an ISO 15693 tag's "blocks": [HEX, …], "blockSize": 4, "lockedBlocks": [N, …], "dsfid", "afi" and
+//          "icReference": HEX, "custom": {CODE: HEX}}
 // A tag whose "presented" a session has not yet been told of is a tag that has just come near: a session that polls is
-// told of it. "cancel" grown is a tap on the sheet's Cancel. A tag without "ndef" is not NDEF formatted. What an app
-// writes to a tag, and a lock, are kept in memory.json beside it by the tag's identifier, so that the tag holds them
-// when it comes again; `clear` forgets them. What the sessions did is written to events.ndjson beside them, one JSON
+// told of it. "cancel" grown is a tap on the sheet's Cancel. A tag with pages or blocks holds its NDEF in them, as the
+// NFC Forum's type 2 and type 5 tags do (NdefInMemory() below), and a FeliCa card with the system 12FC in that
+// system's blocks, as a type 3 tag does (NdefInFeliCa()); any other without "ndef" is not NDEF formatted. A
+// command an app sends a tag is answered by the first of its exchanges that fits, else as its kind answers: an ISO 7816
+// card with `otherwise`, an NTAG or a MIFARE Ultralight, a FeliCa card and an ISO 15693 tag from what they hold
+// (UltralightAnswer(), FeliCa() and VicinityAnswer() below). What an app writes to a tag, its NDEF, pages or blocks, and
+// what it locks, are kept in memory.json beside it by the tag's identifier, so that the tag holds them when it comes
+// again; `clear` forgets them. What the sessions did is written to events.ndjson beside them, one JSON
 // object a line: begun (with the alert message and what the app's entitlements and Info.plist hold), alert, active,
 // detected, connected, read, written, locked, sent, sheet, invalidated (the code the delegate was given), ended.
 //
-// Not here: the scanning sheet (nothing is drawn; its words are in the events), ISO 15693 and FeliCa tags, VAS and
-// payment sessions, one session at a time across apps, and the phone's refusal of an app that lacks the entitlement:
-// a missing entitlement is only written down.
+// Not here: the scanning sheet (nothing is drawn; its words are in the events), VAS and payment sessions, iOS 11's
+// NFCISO15693ReaderSession (its tag comes, but CoreNFC ends each of its commands with NFCError 1 before nfcd is asked),
+// FeliCa's commands that need a key, an NTAG's mirror of its UID or counter into its NDEF, its AUTHLIM and CFGLCK,
+// MIFARE Ultralight C's authentication, and one session at a time across apps. An app whose entitlement does not name
+// the kind of session is refused it, as nfcd refuses it on a phone (Entitled() below); one built with no entitlements
+// at all is let in, and that is written down.
 #import <Foundation/Foundation.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
@@ -64,6 +78,7 @@
 - (NSNumber *)_queueSession:(id)session;
 - (NSUInteger)pollingOption;
 - (NSArray *)iso7816SelectIdentifiers;
+- (NSArray *)felicaSystemCodes;
 - (NSString *)initialScanText;
 - (NSData *)tagID;
 - (NSData *)asData;
@@ -76,6 +91,11 @@
 - (void)_setHistoricalBytes:(NSData *)bytes;
 - (void)_setAppData:(NSData *)bytes;
 - (void)_setSelectedAID:(NSData *)aid;
+- (void)_setIDm:(NSData *)idm;
+- (void)_setPMm:(NSData *)pmm;
+- (void)_setSystemCode:(NSData *)code;
+- (void)_setSystemCodes:(NSArray<NSData *> *)codes;
+- (void)_setUID:(NSData *)uid;
 @end
 
 static void Say(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
@@ -88,7 +108,7 @@ static void Say(NSString *format, ...) {
 }
 
 // nfcd's error codes that CoreNFC turns into the app's (+[NFCError errorWithNFCDError:defaultNFCErrorCode:]).
-enum { Timeout = 5, TagLost = 28, NoAnswer = 29, NotFormatted = 37, TooSmall = 43, ReadOnly = 46, Cancelled = 48 };
+enum { Timeout = 5, TagLost = 28, NoAnswer = 29, NotEntitled = 32, NotFormatted = 37, TooSmall = 43, ReadOnly = 46, Cancelled = 48 };
 
 static NSError *Nfcd(NSInteger code, NSString *what) {
     return [NSError errorWithDomain:@"nfcd" code:code userInfo:@{NSLocalizedDescriptionKey: what}];
@@ -153,20 +173,32 @@ static void SetInteger(id object, const char *name, NSInteger to) {
     if (value) *value = to;
 }
 
-// What the app itself holds: the entitlement's formats from its executable's own section (a Simulator build keeps its
-// entitlements there), and whether its Info.plist says why it reads tags.
+// What the app itself holds: the entitlement's formats from its executable's own section (a Simulator build that was
+// signed keeps its entitlements there), NSNull where the section does not name them, nil where the build has no section.
 static id Entitlement(void) {
     for (uint32_t index = 0; index < _dyld_image_count(); index++) {
         const struct mach_header_64 *header = (const struct mach_header_64 *)_dyld_get_image_header(index);
         if (header->filetype != MH_EXECUTE) continue;
         unsigned long size = 0;
         uint8_t *section = getsectiondata(header, "__TEXT", "__entitlements", &size);
-        if (!section || !size) return NSNull.null;
+        if (!section || !size) return nil;
         id list = [NSPropertyListSerialization propertyListWithData:[NSData dataWithBytes:section length:size] options:0 format:NULL error:NULL];
         id formats = [list isKindOfClass:NSDictionary.class] ? list[@"com.apple.developer.nfc.readersession.formats"] : nil;
         return formats ?: NSNull.null;
     }
-    return NSNull.null;
+    return nil;
+}
+
+// Whether a phone's nfcd would let the app have a session of this kind: an NDEF session needs NDEF among the
+// entitlement's formats, a tag session TAG. Refused, nfcd says so with its error 32, which CoreNFC makes NFCError 2,
+// "Missing required entitlement" (its 8 as well, read in a process of the runtime's; which of the two nfcd gives was not
+// seen). A build with no entitlements at all, as one built with signing off, is let in: a phone would not run it, and
+// its entitlements are not known. iOS 11's ISO 15693 session, from before the formats had TAG, is let in too.
+static NSError *Entitled(NSString *kind, NSInteger delegateType) {
+    id formats = Entitlement();
+    NSString *needed = [kind isEqual:@"ndef"] ? @"NDEF" : @"TAG";
+    if (!formats || delegateType == 1 || ([formats isKindOfClass:NSArray.class] && [formats containsObject:needed])) return nil;
+    return Nfcd(NotEntitled, [NSString stringWithFormat:@"the app's entitlement com.apple.developer.nfc.readersession.formats does not name %@", needed]);
 }
 
 // What the sessions did, one line each, written in one call so that two processes never mix their lines.
@@ -232,21 +264,35 @@ static NSMutableDictionary *Memory(void) {
     return [parsed isKindOfClass:NSDictionary.class] ? parsed : [NSMutableDictionary dictionary];
 }
 
-static void Remember(NSString *identifier, NSDictionary *held) {
+// What a tag holds now changed: its NDEF, its blocks, the blocks locked, as `changes` names them.
+static void Remember(NSString *identifier, NSDictionary *changes) {
     NSMutableDictionary *memory = Memory();
+    NSMutableDictionary *held = [memory[identifier.uppercaseString] isKindOfClass:NSDictionary.class] ? [memory[identifier.uppercaseString] mutableCopy]
+                                                                                                     : [NSMutableDictionary dictionary];
+    [held addEntriesFromDictionary:changes];
     memory[identifier.uppercaseString] = held;
-    NSData *data = [NSJSONSerialization dataWithJSONObject:memory options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys error:NULL];
+    NSData *data = [NSJSONSerialization dataWithJSONObject:memory options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys |
+                                                                          NSJSONWritingWithoutEscapingSlashes error:NULL];
     NSString *path = [Folder() stringByAppendingPathComponent:@"memory.json"];
     [data writeToFile:path atomically:YES];
 }
 
-// A tag's NDEF as it is now: what was written to it, else what the field says. Nil when it is not NDEF formatted.
+static NSDictionary *NdefInMemory(NSDictionary *tag);
+static NSString *Type3(NSDictionary *tag, NSDictionary **found);
+static NSDictionary *NdefInFeliCa(NSDictionary *tag);
+
+// A tag's NDEF as it is now: what its pages or blocks hold (a FeliCa card's, its system 12FC's), else what was written
+// to it, else what the field says. Nil when it is not NDEF formatted.
 static NSDictionary *Ndef(NSDictionary *tag) {
+    if (Type3(tag, NULL)) return NdefInFeliCa(tag);
+    if ([tag[@"pages"] isKindOfClass:NSArray.class] || [tag[@"blocks"] isKindOfClass:NSArray.class]) return NdefInMemory(tag);
     NSDictionary *given = [tag[@"ndef"] isKindOfClass:NSDictionary.class] ? tag[@"ndef"] : nil;
     if (!given) return nil;
     NSDictionary *written = Memory()[[tag[@"identifier"] uppercaseString]];
     NSMutableDictionary *now = [given mutableCopy];
-    if ([written isKindOfClass:NSDictionary.class]) [now addEntriesFromDictionary:written];
+    if ([written isKindOfClass:NSDictionary.class])
+        for (NSString *key in @[@"message", @"locked", @"capacity"])
+            if (written[key]) now[key] = written[key];
     if (![now[@"message"] isKindOfClass:NSString.class]) now[@"message"] = @"";
     if (![now[@"capacity"] isKindOfClass:NSNumber.class]) now[@"capacity"] = @(MAX(Bytes(now[@"message"]).length, 137));
     return now;
@@ -258,17 +304,76 @@ static id Message(NSData *bytes) {
     return ((id (*)(id, SEL, NSData *))objc_msgSend)(message, @selector(initWithData:), bytes);
 }
 
-// The chip, as libnfshared numbers its types (NFTagInternal's description) and the technology it answers in (1 is A).
+// The chip, as libnfshared numbers its types (NFTagInternal's description).
 static unsigned TypeOf(NSString *name) {
-    NSDictionary *types = @{@"iso7816": @3, @"mifare": @9, @"mifare-ultralight": @14, @"mifare-plus": @15, @"mifare-desfire": @16};
+    NSDictionary *types = @{@"iso7816": @3, @"felica": @7, @"iso15693": @8, @"mifare": @9, @"mifare-ultralight": @14, @"mifare-plus": @15,
+                            @"mifare-desfire": @16};
     return [types[name ?: @"mifare-ultralight"] unsignedIntValue];
 }
 
-static id MakeTag(NSDictionary *tag, NSString *aid) {
+// The technology a chip answers in, as NFTagInternal numbers them (1 is A, 4 F, 16 ISO 15693), and the bit of nfcd's
+// polling option that finds it (8 ISO 14443, 4 ISO 15693, 16 FeliCa).
+static unsigned TechnologyOf(unsigned type) {
+    return type == 7 ? 4 : type == 8 ? 16 : 1;
+}
+
+static NSUInteger PolledBy(unsigned type) {
+    return type == 7 ? 16 : type == 8 ? 4 : 8;
+}
+
+// A FeliCa card's systems, in the card's order: {"code": HEX, "services": {SERVICE: [BLOCK, …]}, "idm": HEX}.
+static NSArray<NSDictionary *> *Systems(NSDictionary *tag) {
+    NSMutableArray *systems = [NSMutableArray array];
+    for (id system in [tag[@"systems"] isKindOfClass:NSArray.class] ? tag[@"systems"] : @[])
+        if ([system isKindOfClass:NSDictionary.class] && Bytes(system[@"code"]).length == 2) [systems addObject:system];
+    return systems;
+}
+
+// The IDm a system answers with: its own if the tag gives one, else the card's identifier.
+static NSData *IDm(NSDictionary *tag, NSDictionary *system) {
+    return Bytes(system[@"idm"]).length == 8 ? Bytes(system[@"idm"]) : Bytes(tag[@"identifier"]);
+}
+
+// An ISO 15693 tag's UID as nfcd gives it and as it goes on the air, least significant byte first. The tag's file
+// writes it as people do and as the app's `identifier` shows it, E0 first; CoreNFC turns it round.
+static NSData *AirUID(NSDictionary *tag) {
+    NSData *identifier = Bytes(tag[@"identifier"]);
+    NSMutableData *air = [NSMutableData dataWithCapacity:identifier.length];
+    for (NSUInteger index = identifier.length; index > 0; index--) [air appendBytes:(const uint8_t *)identifier.bytes + index - 1 length:1];
+    return air;
+}
+
+// Whether a tag answers to the identifier CoreNFC knows it by: the card's, an ISO 15693 tag's UID on the air, or
+// one of a FeliCa card's systems' IDm.
+static BOOL Known(NSDictionary *tag, NSString *identifier) {
+    if ([[tag[@"identifier"] uppercaseString] isEqual:identifier]) return YES;
+    if (TypeOf(tag[@"type"]) == 8 && [Hex(AirUID(tag)) isEqual:identifier]) return YES;
+    for (NSDictionary *system in Systems(tag))
+        if ([Hex(IDm(tag, system)) isEqual:identifier]) return YES;
+    return NO;
+}
+
+static id MakeTag(NSDictionary *tag, NSString *aid, NSDictionary *system) {
     id made = [objc_getClass("NFTagInternal") new];
-    [made _setType:TypeOf(tag[@"type"])];
-    [made _setTechnology:1];
+    unsigned type = TypeOf(tag[@"type"]);
+    [made _setType:type];
+    [made _setTechnology:TechnologyOf(type)];
     [made _setIdentifier:Bytes(tag[@"identifier"])];
+    if (type == 7) {
+        // As nfcd gives a card it found by one of the app's system codes: that system's IDm and code, and all its codes.
+        NSDictionary *current = system ?: Systems(tag).firstObject;
+        NSMutableArray *codes = [NSMutableArray array];
+        for (NSDictionary *each in Systems(tag)) [codes addObject:Bytes(each[@"code"])];
+        [made _setIdentifier:IDm(tag, current)];
+        [made _setIDm:IDm(tag, current)];
+        [made _setPMm:Bytes(tag[@"pmm"]) ?: [NSMutableData dataWithLength:8]];
+        if (current) [made _setSystemCode:Bytes(current[@"code"])];
+        [made _setSystemCodes:codes];
+    }
+    if (type == 8) {
+        [made _setIdentifier:AirUID(tag)];
+        [made _setUID:AirUID(tag)];
+    }
     NSDictionary *ndef = Ndef(tag);
     NSDictionary *availability = @{@YES: @3, @NO: @2};
     [made _setNDEFAvailability:ndef ? [availability[@([ndef[@"locked"] boolValue])] unsignedIntValue] : 1];
@@ -278,6 +383,688 @@ static id MakeTag(NSDictionary *tag, NSString *aid) {
     if (Bytes(tag[@"applicationData"])) [made _setAppData:Bytes(tag[@"applicationData"])];
     if (aid) [made _setSelectedAID:Bytes(aid)];      // data: CoreNFC makes the hex string itself
     return made;
+}
+
+// What apps wrote to a tag's blocks, kept with the tag's identifier in memory.json: a FeliCa card's by
+// "SYSTEM/SERVICE/BLOCK", an ISO 15693 tag's by the block's number.
+static NSMutableDictionary *WrittenBlocks(NSDictionary *tag) {
+    NSDictionary *held = Memory()[[tag[@"identifier"] uppercaseString]];
+    id blocks = [held isKindOfClass:NSDictionary.class] ? held[@"blocks"] : nil;
+    return [blocks isKindOfClass:NSDictionary.class] ? [blocks mutableCopy] : [NSMutableDictionary dictionary];
+}
+
+static NSData *Sized(NSData *block, NSUInteger size) {
+    NSMutableData *sized = [NSMutableData dataWithLength:size];
+    [sized replaceBytesInRange:NSMakeRange(0, MIN(size, block.length)) withBytes:block.bytes];
+    return sized;
+}
+
+static void Append(NSMutableData *data, NSUInteger byte) {
+    uint8_t value = (uint8_t)byte;
+    [data appendBytes:&value length:1];
+}
+
+// The service of a FeliCa system whose blocks a service code reads and writes: the code's own, or the one its entry
+// names, as a type 3 tag's 000B (read only) names 0009 (read and written), the same service number. Nil for a code the
+// system has not.
+static NSString *ServiceOf(NSDictionary *services, NSUInteger code) {
+    NSString *wanted = [NSString stringWithFormat:@"%04lX", (unsigned long)code];
+    for (NSString *name in services) {
+        if (![name.uppercaseString isEqual:wanted]) continue;
+        id held = services[name];
+        if ([held isKindOfClass:NSArray.class]) return name;
+        if ([held isKindOfClass:NSString.class])
+            for (NSString *other in services)
+                if ([other.uppercaseString isEqual:[held uppercaseString]] && [services[other] isKindOfClass:NSArray.class]) return other;
+    }
+    return nil;
+}
+
+// What a FeliCa card's block written by an app is kept by in memory.json: "SYSTEM/SERVICE/BLOCK".
+static NSString *BlockKey(NSDictionary *system, NSString *service, NSUInteger number) {
+    return [NSString stringWithFormat:@"%@/%@/%lu", [system[@"code"] uppercaseString], service.uppercaseString, (unsigned long)number];
+}
+
+// FeliCa (JIS X 6319-4) as a card of the tag's systems answers the commands that need no key: Polling (a system code
+// with FF for any byte; request code 1 the system code, 2 the speeds), Request Service, Request Response, Read and
+// Write Without Encryption, Request System Code and Reset Mode. A service is read without a key when its code's
+// lowest bit is 1, and written when its attribute (the code's lowest six bits) is 09, 0D or 11. An error is told in
+// the status flags: the block list element's number (FF for none), then a code of FeliCa's list, A1 to A8 (which one a
+// card gives in each case was not compared). A command for an IDm the card does not have, or one it does not know, is
+// not answered, as by a card.
+static NSData *FeliCa(NSDictionary *tag, NSData *command) {
+    const uint8_t *bytes = command.bytes;
+    NSUInteger length = command.length;
+    NSArray<NSDictionary *> *systems = Systems(tag);
+    if (length < 1) return nil;
+    NSMutableData *answer = [NSMutableData data];
+    Append(answer, bytes[0] + 1);
+    if (bytes[0] == 0x00) {
+        if (length < 5) return nil;
+        for (NSDictionary *system in systems) {
+            NSData *code = Bytes(system[@"code"]);
+            const uint8_t *two = code.bytes;
+            if ((bytes[1] != 0xFF && bytes[1] != two[0]) || (bytes[2] != 0xFF && bytes[2] != two[1])) continue;
+            [answer appendData:IDm(tag, system)];
+            [answer appendData:Sized(Bytes(tag[@"pmm"]), 8)];
+            if (bytes[3] == 1) [answer appendData:code];
+            if (bytes[3] == 2) [answer appendBytes:"\x00\x83" length:2];      // 212 and 424 kbit/s, found by itself
+            return answer;
+        }
+        return nil;
+    }
+    if (length < 9) return nil;
+    NSData *idm = [command subdataWithRange:NSMakeRange(1, 8)];
+    NSDictionary *system = nil;
+    for (NSDictionary *each in systems)
+        if ([IDm(tag, each) isEqual:idm]) system = each;
+    if (!system) return nil;
+    [answer appendData:idm];
+    NSDictionary *services = [system[@"services"] isKindOfClass:NSDictionary.class] ? system[@"services"] : @{};
+    switch (bytes[0]) {
+    case 0x02: {                                     // Request Service: each node's key version, FFFF where there is none
+        if (length < 10 || length < 10 + 2 * (NSUInteger)bytes[9]) return nil;
+        Append(answer, bytes[9]);
+        for (NSUInteger index = 0; index < bytes[9]; index++) {
+            BOOL there = ServiceOf(services, bytes[10 + 2 * index] | bytes[11 + 2 * index] << 8) != nil;
+            [answer appendBytes:there ? "\x00\x00" : "\xFF\xFF" length:2];
+        }
+        return answer;
+    }
+    case 0x04:                                       // Request Response: mode 0
+        Append(answer, 0);
+        return answer;
+    case 0x0C:                                       // Request System Code
+        Append(answer, systems.count);
+        for (NSDictionary *each in systems) [answer appendData:Bytes(each[@"code"])];
+        return answer;
+    case 0x3E:                                       // Reset Mode
+        [answer appendBytes:"\x00\x00" length:2];
+        return answer;
+    case 0x06:
+    case 0x08: break;
+    default: return nil;
+    }
+    // Read or Write Without Encryption: services, then block list elements (two bytes, or three with a 16-bit number).
+    BOOL write = bytes[0] == 0x08;
+    NSData *(^Refused)(NSUInteger, NSUInteger) = ^NSData *(NSUInteger element, NSUInteger code) {
+        Append(answer, element);
+        Append(answer, code);
+        return answer;
+    };
+    NSUInteger count = length > 9 ? bytes[9] : 0, at = 10 + 2 * count;
+    if (count < 1 || count > 16 || length <= at) return Refused(0xFF, 0xA1);
+    NSMutableArray<NSString *> *listed = [NSMutableArray array];
+    NSMutableArray<NSNumber *> *codes = [NSMutableArray array];
+    for (NSUInteger index = 0; index < count; index++) {
+        NSUInteger code = bytes[10 + 2 * index] | bytes[11 + 2 * index] << 8;
+        NSString *name = ServiceOf(services, code);
+        if (!name) return Refused(0xFF, 0xA6);
+        [listed addObject:name];
+        [codes addObject:@(code)];
+    }
+    NSUInteger blocks = bytes[at++];
+    if (blocks < 1) return Refused(0xFF, 0xA2);
+    NSMutableArray<NSString *> *keys = [NSMutableArray array];
+    NSMutableArray<NSData *> *given = [NSMutableArray array];
+    for (NSUInteger element = 1; element <= blocks; element++) {
+        if (length < at + 2) return Refused(0xFF, 0xA2);
+        uint8_t first = bytes[at];
+        NSUInteger order = first & 0x0F, number;
+        BOOL two = first & 0x80;
+        if (!two && length < at + 3) return Refused(0xFF, 0xA2);
+        number = two ? bytes[at + 1] : (NSUInteger)(bytes[at + 1] | bytes[at + 2] << 8);
+        at += two ? 2 : 3;
+        if (order >= count) return Refused(element, 0xA3);
+        if ((first >> 4) & 0x07) return Refused(element, 0xA7);
+        NSUInteger attribute = codes[order].unsignedIntegerValue & 0x3F;
+        if (write ? !(attribute == 0x09 || attribute == 0x0D || attribute == 0x11) : !(attribute & 1)) return Refused(element, 0xA5);
+        if (number >= [services[listed[order]] count]) return Refused(element, 0xA8);
+        [keys addObject:BlockKey(system, listed[order], number)];
+        [given addObject:Bytes(services[listed[order]][number]) ?: [NSData data]];
+    }
+    NSMutableDictionary *written = WrittenBlocks(tag);
+    if (write) {
+        if (length < at + 16 * blocks) return Refused(0xFF, 0xA2);
+        for (NSUInteger index = 0; index < blocks; index++)
+            written[keys[index]] = Hex([command subdataWithRange:NSMakeRange(at + 16 * index, 16)]);
+        Remember(tag[@"identifier"], @{@"blocks": written});
+        [answer appendBytes:"\x00\x00" length:2];
+        return answer;
+    }
+    [answer appendBytes:"\x00\x00" length:2];
+    Append(answer, blocks);
+    for (NSUInteger index = 0; index < blocks; index++) [answer appendData:Sized(Bytes(written[keys[index]]) ?: given[index], 16)];
+    return answer;
+}
+
+// A FeliCa frame as nfcd hands it on: with the length byte in front, as on the air, if CoreNFC sends it so.
+static NSData *FeliCaAnswer(NSDictionary *tag, NSData *frame) {
+    const uint8_t *bytes = frame.bytes;
+    BOOL counted = frame.length > 1 && bytes[0] == frame.length;
+    NSData *answer = FeliCa(tag, counted ? [frame subdataWithRange:NSMakeRange(1, frame.length - 1)] : frame);
+    if (!answer || !counted) return answer;
+    NSMutableData *framed = [NSMutableData data];
+    Append(framed, answer.length + 1);
+    [framed appendData:answer];
+    return framed;
+}
+
+// FeliCa's NDEF, as the NFC Forum's type 3 tag keeps it: in the system 12FC, whose service 0009 is read and written
+// without a key and 000B only read, the same blocks (ServiceOf()). Block 0 is the attribute information block: the
+// version (1.0, 10), how many blocks are read and written at once, how many blocks the message may have (two bytes),
+// four bytes of nothing, whether a write is under way (0F) or not (00), whether the tag may be written (01) or not
+// (00), the message's length (three bytes), and the sum of the bytes before it (two bytes). The message follows from
+// block 1, 16 bytes a block. What an app reads or writes as NDEF and as blocks is the same memory.
+
+// The service of the card's system 12FC that holds its NDEF, the system given in FOUND; nil where it has none.
+static NSString *Type3(NSDictionary *tag, NSDictionary **found) {
+    if (TypeOf(tag[@"type"]) != 7) return nil;
+    for (NSDictionary *system in Systems(tag)) {
+        NSDictionary *services = [system[@"services"] isKindOfClass:NSDictionary.class] ? system[@"services"] : @{};
+        NSString *service = [[system[@"code"] uppercaseString] isEqual:@"12FC"] ? ServiceOf(services, 0x000B) ?: ServiceOf(services, 0x0009) : nil;
+        if (!service || ![services[service] count]) continue;
+        if (found) *found = system;
+        return service;
+    }
+    return nil;
+}
+
+// A block of it as it is now: what an app wrote over it, else the field's; 16 bytes.
+static NSData *Type3Block(NSDictionary *system, NSString *service, NSUInteger number, NSDictionary *written) {
+    NSArray *given = system[@"services"][service];
+    return Sized(Bytes(written[BlockKey(system, service, number)]) ?: (number < given.count ? Bytes(given[number]) : nil) ?: [NSData data], 16);
+}
+
+static NSUInteger Type3Sum(const uint8_t *bytes) {
+    NSUInteger sum = 0;
+    for (NSUInteger index = 0; index < 14; index++) sum += bytes[index];
+    return sum & 0xFFFF;
+}
+
+// Its NDEF: nil where the attribute information block is not one of version 1 with the right sum. The message is as
+// long as that block says, as far as its blocks go.
+static NSDictionary *NdefInFeliCa(NSDictionary *tag) {
+    NSDictionary *system = nil;
+    NSString *service = Type3(tag, &system);
+    if (!service) return nil;
+    NSDictionary *written = WrittenBlocks(tag);
+    NSData *head = Type3Block(system, service, 0, written);
+    const uint8_t *bytes = head.bytes;
+    if (bytes[0] >> 4 != 1 || Type3Sum(bytes) != (NSUInteger)(bytes[14] << 8 | bytes[15])) return nil;
+    NSUInteger room = MIN((NSUInteger)(bytes[3] << 8 | bytes[4]), [system[@"services"][service] count] - 1) * 16;
+    NSUInteger length = MIN((NSUInteger)(bytes[11] << 16 | bytes[12] << 8 | bytes[13]), room);
+    NSMutableData *message = [NSMutableData data];
+    for (NSUInteger number = 1; message.length < length; number++) [message appendData:Type3Block(system, service, number, written)];
+    return @{@"message": Hex([message subdataWithRange:NSMakeRange(0, length)]), @"locked": @(bytes[10] == 0x00), @"capacity": @(room)};
+}
+
+// The attribute information block changed by CHANGE and summed again, kept with the blocks in WRITTEN.
+static void Type3Head(NSDictionary *system, NSString *service, NSMutableDictionary *written, void (^change)(uint8_t *)) {
+    NSMutableData *head = [Type3Block(system, service, 0, written) mutableCopy];
+    uint8_t *bytes = head.mutableBytes;
+    change(bytes);
+    NSUInteger sum = Type3Sum(bytes);
+    bytes[14] = sum >> 8;
+    bytes[15] = sum & 0xFF;
+    written[BlockKey(system, service, 0)] = Hex(head);
+}
+
+// A message written as a phone writes a type 3 tag's: its blocks, the last filled with zeros, and the attribute
+// information block with its length and no write under way (a phone marks one under way while it writes the blocks,
+// which here are written at once). Nfcd's error when it cannot be: not formatted, read only, too small.
+static NSError *WriteNdefInFeliCa(NSDictionary *tag, NSData *message) {
+    NSDictionary *system = nil;
+    NSString *service = Type3(tag, &system);
+    NSDictionary *ndef = NdefInFeliCa(tag);
+    if (!ndef) return Nfcd(NotFormatted, @"the tag is not NDEF formatted");
+    if ([ndef[@"locked"] boolValue]) return Nfcd(ReadOnly, @"the tag is read only");
+    if (message.length > [ndef[@"capacity"] unsignedIntegerValue]) return Nfcd(TooSmall, @"the message is larger than the tag");
+    NSMutableDictionary *written = WrittenBlocks(tag);
+    for (NSUInteger at = 0; at < message.length; at += 16)
+        written[BlockKey(system, service, 1 + at / 16)] = Hex(Sized([message subdataWithRange:NSMakeRange(at, MIN(16, message.length - at))], 16));
+    NSUInteger length = message.length;
+    Type3Head(system, service, written, ^(uint8_t *bytes) {
+        bytes[9] = 0x00;
+        bytes[11] = length >> 16 & 0xFF;
+        bytes[12] = length >> 8 & 0xFF;
+        bytes[13] = length & 0xFF;
+    });
+    Remember(tag[@"identifier"], @{@"blocks": written});
+    return nil;
+}
+
+// Such a tag made read only: its attribute information block says 00 for writing.
+static NSError *LockNdefInFeliCa(NSDictionary *tag) {
+    NSDictionary *system = nil;
+    NSString *service = Type3(tag, &system);
+    if (!NdefInFeliCa(tag)) return Nfcd(NotFormatted, @"the tag is not NDEF formatted");
+    NSMutableDictionary *written = WrittenBlocks(tag);
+    Type3Head(system, service, written, ^(uint8_t *bytes) { bytes[10] = 0x00; });
+    Remember(tag[@"identifier"], @{@"blocks": written});
+    return nil;
+}
+
+// ISO 15693 as a tag of `blocks` (`blockSize` bytes each, 4 if not given) answers ISO 15693-3's commands for its
+// memory: read, write and lock one block or several, with 8-bit numbers or 16-bit ones (the extended commands, 30 to
+// 34 and 3C), the blocks' security status, system information, AFI and DSFID written and locked, select, reset to
+// ready. A command addressed to another UID is not answered, nor Stay Quiet; one it does not know is answered
+// `otherwise`, error 01 (not supported) if not given. Errors as the standard has them: 10 no such block, 11 locked
+// already, 12 locked.
+// An ISO 15693 tag's locked blocks: its file's and those apps locked.
+static NSMutableSet<NSNumber *> *LockedBlocks(NSDictionary *tag) {
+    NSMutableSet<NSNumber *> *locked = [NSMutableSet setWithArray:[tag[@"lockedBlocks"] isKindOfClass:NSArray.class] ? tag[@"lockedBlocks"] : @[]];
+    NSDictionary *held = Memory()[[tag[@"identifier"] uppercaseString]];
+    if ([held isKindOfClass:NSDictionary.class] && [held[@"lockedBlocks"] isKindOfClass:NSArray.class]) [locked addObjectsFromArray:held[@"lockedBlocks"]];
+    return locked;
+}
+
+static NSData *VicinityAnswer(NSDictionary *tag, NSData *command) {
+    const uint8_t *bytes = command.bytes;
+    NSUInteger length = command.length;
+    if (length < 2 || bytes[0] & 0x04) return nil;   // an inventory is nfcd's, never an app's
+    uint8_t flags = bytes[0], code = bytes[1];
+    NSUInteger at = 2;
+    NSData *air = AirUID(tag);
+    // A custom command (A0 to DF) names the chip's maker, and CoreNFC sends it without the UID, address flag or not.
+    // The tag's `custom` answers one by its code, whatever its flags and parameters.
+    if (code >= 0xA0 && code <= 0xDF) {
+        NSDictionary *custom = [tag[@"custom"] isKindOfClass:NSDictionary.class] ? tag[@"custom"] : @{};
+        for (NSString *name in custom) {
+            NSData *named = Bytes(name), *given = Bytes(custom[name]);
+            if (named.length != 1 || ((const uint8_t *)named.bytes)[0] != code || !given) continue;
+            NSMutableData *answer = [NSMutableData dataWithLength:1];
+            [answer appendData:given];
+            return answer;
+        }
+        return Bytes(tag[@"otherwise"]) ?: [NSData dataWithBytes:"\x01\x01" length:2];
+    }
+    if (flags & 0x20) {
+        if (length < at + 8 || ![[command subdataWithRange:NSMakeRange(at, 8)] isEqual:air]) return nil;
+        at += 8;
+    }
+    NSMutableData *answer = [NSMutableData data];
+    NSData *(^Error)(uint8_t) = ^NSData *(uint8_t error) {
+        Append(answer, 0x01);
+        Append(answer, error);
+        return answer;
+    };
+    NSUInteger size = [tag[@"blockSize"] unsignedIntegerValue] ?: 4;
+    NSArray *given = [tag[@"blocks"] isKindOfClass:NSArray.class] ? tag[@"blocks"] : @[];
+    NSMutableDictionary *written = WrittenBlocks(tag);
+    NSDictionary *held = Memory()[[tag[@"identifier"] uppercaseString]];
+    NSMutableSet<NSNumber *> *locked = LockedBlocks(tag);
+    NSData *(^Block)(NSUInteger) = ^NSData *(NSUInteger number) {
+        NSString *key = [NSString stringWithFormat:@"%lu", (unsigned long)number];
+        return Sized(Bytes(written[key] ?: given[number]), size);
+    };
+    id (^Kept)(NSString *) = ^id(NSString *name) {
+        id value = [held isKindOfClass:NSDictionary.class] ? held[name] : nil;
+        return value ?: tag[name];
+    };
+    BOOL wide = code >= 0x30 && code <= 0x3C;
+    NSUInteger number = 0, last = 0;
+    switch (code) {
+    case 0x20: case 0x21: case 0x22: case 0x30: case 0x31: case 0x32:
+    case 0x23: case 0x24: case 0x2C: case 0x33: case 0x34: case 0x3C: {
+        NSUInteger width = wide ? 2 : 1;
+        BOOL several = code == 0x23 || code == 0x24 || code == 0x2C || code == 0x33 || code == 0x34 || code == 0x3C;
+        if (length < at + width * (several ? 2 : 1)) return Error(0x02);
+        number = wide ? (NSUInteger)(bytes[at] | bytes[at + 1] << 8) : bytes[at];
+        at += width;
+        last = number;
+        if (several) {
+            last = number + (wide ? (NSUInteger)(bytes[at] | bytes[at + 1] << 8) : bytes[at]);
+            at += width;
+        }
+        if (last >= given.count) return Error(0x10);
+        break;
+    }
+    default: break;
+    }
+    BOOL option = flags & 0x40;
+    switch (code) {
+    case 0x02: return nil;                           // Stay Quiet is never answered
+    case 0x20: case 0x30: case 0x23: case 0x33:      // read
+        Append(answer, 0x00);
+        for (NSUInteger each = number; each <= last; each++) {
+            if (option) Append(answer, [locked containsObject:@(each)] ? 1 : 0);
+            [answer appendData:Block(each)];
+        }
+        return answer;
+    case 0x2C: case 0x3C:                            // the blocks' security status
+        Append(answer, 0x00);
+        for (NSUInteger each = number; each <= last; each++) Append(answer, [locked containsObject:@(each)] ? 1 : 0);
+        return answer;
+    case 0x21: case 0x31: case 0x24: case 0x34: {    // write
+        if (length < at + size * (last - number + 1)) return Error(0x02);
+        for (NSUInteger each = number; each <= last; each++)
+            if ([locked containsObject:@(each)]) return Error(0x12);
+        for (NSUInteger each = number; each <= last; each++)
+            written[[NSString stringWithFormat:@"%lu", (unsigned long)each]] = Hex([command subdataWithRange:NSMakeRange(at + size * (each - number), size)]);
+        Remember(tag[@"identifier"], @{@"blocks": written});
+        Append(answer, 0x00);
+        return answer;
+    }
+    case 0x22: case 0x32:                            // lock
+        if ([locked containsObject:@(number)]) return Error(0x11);
+        [locked addObject:@(number)];
+        Remember(tag[@"identifier"], @{@"lockedBlocks": [locked.allObjects sortedArrayUsingSelector:@selector(compare:)]});
+        Append(answer, 0x00);
+        return answer;
+    case 0x25: case 0x26:                            // select, reset to ready
+        Append(answer, 0x00);
+        return answer;
+    case 0x27: case 0x29: {                          // write AFI, DSFID
+        NSString *name = code == 0x27 ? @"afi" : @"dsfid";
+        if (length < at + 1) return Error(0x02);
+        if ([Kept([name stringByAppendingString:@"Locked"]) boolValue]) return Error(0x12);
+        Remember(tag[@"identifier"], @{name: Hex([command subdataWithRange:NSMakeRange(at, 1)])});
+        Append(answer, 0x00);
+        return answer;
+    }
+    case 0x28: case 0x2A: {                          // lock AFI, DSFID
+        NSString *name = code == 0x28 ? @"afiLocked" : @"dsfidLocked";
+        if ([Kept(name) boolValue]) return Error(0x11);
+        Remember(tag[@"identifier"], @{name: @YES});
+        Append(answer, 0x00);
+        return answer;
+    }
+    case 0x2B:                                       // system information: DSFID, AFI, memory size and IC reference
+        Append(answer, 0x00);
+        Append(answer, 0x0F);
+        [answer appendData:air];
+        [answer appendData:Sized(Bytes(Kept(@"dsfid")), 1)];
+        [answer appendData:Sized(Bytes(Kept(@"afi")), 1)];
+        Append(answer, given.count ? given.count - 1 : 0);
+        Append(answer, (size - 1) & 0x1F);
+        [answer appendData:Sized(Bytes(tag[@"icReference"]), 1)];
+        return answer;
+    default:
+        return Bytes(tag[@"otherwise"]) ?: Error(0x01);
+    }
+}
+
+// Tags whose NDEF is in their memory, as the NFC Forum's type 2 and type 5 tags keep it: an NTAG's or a MIFARE
+// Ultralight's pages, 4 bytes each, and an ISO 15693 tag's blocks, `blockSize` each. What an app reads or writes as NDEF
+// and what it reads or writes as pages or blocks is the same memory.
+
+// A tag's memory as one run of bytes, each page or block the field's with what apps wrote over it (memory.json's "pages"
+// or "blocks", by number). Nil for a tag that has neither.
+static NSData *Contents(NSDictionary *tag, NSString **key, NSUInteger *unit) {
+    NSString *name = [tag[@"pages"] isKindOfClass:NSArray.class] ? @"pages" : @"blocks";
+    NSArray *given = [tag[name] isKindOfClass:NSArray.class] ? tag[name] : nil;
+    if (!given.count) return nil;
+    NSUInteger size = [name isEqual:@"pages"] ? 4 : ([tag[@"blockSize"] unsignedIntegerValue] ?: 4);
+    NSDictionary *held = Memory()[[tag[@"identifier"] uppercaseString]];
+    NSDictionary *written = [held isKindOfClass:NSDictionary.class] && [held[name] isKindOfClass:NSDictionary.class] ? held[name] : @{};
+    NSMutableData *contents = [NSMutableData dataWithCapacity:given.count * size];
+    for (NSUInteger number = 0; number < given.count; number++)
+        [contents appendData:Sized(Bytes(written[[NSString stringWithFormat:@"%lu", (unsigned long)number]] ?: given[number]), size)];
+    if (key) *key = name;
+    if (unit) *unit = size;
+    return contents;
+}
+
+// Writes `bytes` into a tag's memory at `offset` and keeps the pages or blocks it changed.
+static void WriteContents(NSDictionary *tag, NSUInteger offset, NSData *bytes) {
+    NSString *key = nil;
+    NSUInteger unit = 0;
+    NSMutableData *contents = [Contents(tag, &key, &unit) mutableCopy];
+    if (!contents || !bytes.length || offset + bytes.length > contents.length) return;
+    [contents replaceBytesInRange:NSMakeRange(offset, bytes.length) withBytes:bytes.bytes];
+    NSDictionary *held = Memory()[[tag[@"identifier"] uppercaseString]];
+    NSMutableDictionary *written = [held isKindOfClass:NSDictionary.class] && [held[key] isKindOfClass:NSDictionary.class] ? [held[key] mutableCopy]
+                                                                                                                          : [NSMutableDictionary dictionary];
+    for (NSUInteger number = offset / unit; number * unit < offset + bytes.length; number++)
+        written[[NSString stringWithFormat:@"%lu", (unsigned long)number]] = Hex([contents subdataWithRange:NSMakeRange(number * unit, unit)]);
+    Remember(tag[@"identifier"], @{key: written});
+}
+
+// Where the NDEF is in such a memory. A capability container that begins with E1 (a type 5 tag's also E2) says the tag
+// is NDEF formatted and how large its data area is, in 8-byte units: a type 2 tag's is page 3, its data area from page
+// 4 on, read only when its last byte is 0F; a type 5 tag's is its first 4 bytes (8 when the size in them is 0), its data
+// area right after, read only when the lowest two bits of its second byte are 11. The data area holds TLVs: 00 nothing,
+// 01, 02 and FD skipped, 03 the NDEF message, FE the end; a length is one byte, or FF and two. Without a message's TLV,
+// an empty message where one would go, after the others.
+typedef struct { BOOL formatted, locked; NSUInteger tlv, message, length, end; } Layout;
+
+static Layout LayoutOf(NSData *contents, unsigned type) {
+    Layout layout = {NO, NO, 0, 0, 0, 0};
+    const uint8_t *bytes = contents.bytes;
+    NSUInteger cc = type == 8 ? 0 : 12, area = cc + 4;
+    if (contents.length < area || !(bytes[cc] == 0xE1 || (type == 8 && bytes[cc] == 0xE2))) return layout;
+    NSUInteger size = bytes[cc + 2] * 8;
+    if (type == 8 && !bytes[cc + 2] && contents.length >= cc + 8) {
+        area = cc + 8;
+        size = (NSUInteger)(bytes[cc + 6] << 8 | bytes[cc + 7]) * 8;
+    }
+    layout.formatted = YES;
+    layout.locked = type == 8 ? (bytes[cc + 1] & 0x03) == 0x03 : bytes[cc + 3] == 0x0F;
+    layout.end = MIN(contents.length, area + size);
+    NSUInteger at = area, place = area;
+    while (at < layout.end) {
+        uint8_t kind = bytes[at];
+        if (kind == 0x00) {
+            at++;
+            continue;
+        }
+        if (kind == 0xFE || at + 1 >= layout.end) break;
+        NSUInteger length = bytes[at + 1], head = 2;
+        if (length == 0xFF) {
+            if (at + 3 >= layout.end) break;
+            length = (NSUInteger)(bytes[at + 2] << 8 | bytes[at + 3]);
+            head = 4;
+        }
+        if (kind == 0x03) {
+            layout.tlv = at;
+            layout.message = MIN(at + head, layout.end);
+            layout.length = MIN(length, layout.end - layout.message);
+            return layout;
+        }
+        at += head + length;
+        place = at;
+    }
+    layout.tlv = layout.message = MIN(place, layout.end);
+    return layout;
+}
+
+// The largest message that fits from where its TLV is to the data area's end: with a one-byte length up to 254 bytes,
+// else with three.
+static NSUInteger Capacity(Layout layout) {
+    NSUInteger room = layout.end - layout.tlv;
+    return room < 2 ? 0 : room - 2 < 255 ? room - 2 : MAX(254, room - 4);
+}
+
+static NSDictionary *NdefInMemory(NSDictionary *tag) {
+    NSData *contents = Contents(tag, NULL, NULL);
+    Layout layout = LayoutOf(contents, TypeOf(tag[@"type"]));
+    if (!layout.formatted) return nil;
+    return @{@"message": Hex([contents subdataWithRange:NSMakeRange(layout.message, layout.length)]), @"locked": @(layout.locked),
+             @"capacity": @(Capacity(layout))};
+}
+
+// Whether a type 2 tag's page is locked: the UID's pages always; pages 3 to 15 by the static lock bytes in page 2 (the
+// first's bits 3 to 7 for pages 3 to 7, the second's for pages 8 to 15); on an NTAG, the pages from 16 on by the dynamic
+// lock bytes in the page before its configuration, a bit for each `lockGroup` pages.
+static BOOL PageLocked(NSDictionary *tag, NSData *contents, NSUInteger page) {
+    const uint8_t *bytes = contents.bytes;
+    if (page < 2) return YES;
+    if (page == 2 || contents.length < 16) return NO;
+    if (page <= 7) return bytes[10] >> page & 1;
+    if (page <= 15) return bytes[11] >> (page - 8) & 1;
+    NSUInteger config = [tag[@"configPage"] unsignedIntegerValue], group = [tag[@"lockGroup"] unsignedIntegerValue];
+    if (!config || !group || page + 1 >= config) return NO;
+    NSUInteger bit = (page - 16) / group, at = (config - 1) * 4 + bit / 8;
+    return at < contents.length && bytes[at] >> (bit % 8) & 1;
+}
+
+// An NDEF message written into such a memory as a phone writes it: its TLV where the message is, or would go, then FE
+// when there is room left. Nfcd's error when it cannot be: not formatted, read only, too small, or a page or block it
+// needs locked, or on an NTAG guarded by its password when this connection has not given it (which error a phone gives
+// for that was not compared).
+static NSError *WriteNdefInMemory(NSDictionary *tag, NSData *message, BOOL authenticated) {
+    NSData *contents = Contents(tag, NULL, NULL);
+    unsigned type = TypeOf(tag[@"type"]);
+    Layout layout = LayoutOf(contents, type);
+    if (!layout.formatted) return Nfcd(NotFormatted, @"the tag is not NDEF formatted");
+    if (layout.locked) return Nfcd(ReadOnly, @"the tag is read only");
+    if (message.length > Capacity(layout)) return Nfcd(TooSmall, @"the message is larger than the tag");
+    NSMutableData *held = [NSMutableData data];
+    Append(held, 0x03);
+    if (message.length < 255) {
+        Append(held, message.length);
+    } else {
+        Append(held, 0xFF);
+        Append(held, message.length >> 8);
+        Append(held, message.length & 0xFF);
+    }
+    [held appendData:message];
+    if (layout.tlv + held.length < layout.end) Append(held, 0xFE);
+    NSUInteger unit = type == 8 ? ([tag[@"blockSize"] unsignedIntegerValue] ?: 4) : 4;
+    NSSet *locked = type == 8 ? LockedBlocks(tag) : nil;
+    NSUInteger config = [tag[@"configPage"] unsignedIntegerValue];
+    NSUInteger auth0 = type == 14 && !authenticated && config >= 4 && (config + 1) * 4 <= contents.length ? ((const uint8_t *)contents.bytes)[config * 4 + 3]
+                                                                                                         : NSUIntegerMax;
+    for (NSUInteger number = layout.tlv / unit; number * unit < layout.tlv + held.length; number++) {
+        if (type == 8 ? [locked containsObject:@(number)] : PageLocked(tag, contents, number))
+            return Nfcd(ReadOnly, @"a page or block the message needs is locked");
+        if (number >= auth0) return Nfcd(ReadOnly, @"a page the message needs is guarded by the tag's password");
+    }
+    WriteContents(tag, layout.tlv, held);
+    return nil;
+}
+
+// Such a tag made read only as a phone makes it: a type 2 tag's capability container says 0F and its lock bits are all
+// set; a type 5 tag's says 11 for writing and its blocks are locked.
+static NSError *LockNdefInMemory(NSDictionary *tag) {
+    NSData *contents = Contents(tag, NULL, NULL);
+    unsigned type = TypeOf(tag[@"type"]);
+    if (!LayoutOf(contents, type).formatted) return Nfcd(NotFormatted, @"the tag is not NDEF formatted");
+    if (type == 8) {
+        uint8_t access = ((const uint8_t *)contents.bytes)[1] | 0x03;
+        WriteContents(tag, 1, [NSData dataWithBytes:&access length:1]);
+        NSMutableArray *all = [NSMutableArray array];
+        for (NSUInteger number = 0; number < contents.length / ([tag[@"blockSize"] unsignedIntegerValue] ?: 4); number++) [all addObject:@(number)];
+        Remember(tag[@"identifier"], @{@"lockedBlocks": all});
+        return nil;
+    }
+    WriteContents(tag, 10, [NSData dataWithBytes:"\xFF\xFF" length:2]);
+    WriteContents(tag, 15, [NSData dataWithBytes:"\x0F" length:1]);
+    NSUInteger config = [tag[@"configPage"] unsignedIntegerValue];
+    if (config) WriteContents(tag, (config - 1) * 4, [NSData dataWithBytes:"\xFF\xFF\xFF" length:3]);
+    return nil;
+}
+
+// An NTAG's NFC counter: what it has counted to here, else its file's.
+static NSUInteger Counter(NSDictionary *tag) {
+    NSDictionary *held = Memory()[[tag[@"identifier"] uppercaseString]];
+    id kept = [held isKindOfClass:NSDictionary.class] ? held[@"counter"] : nil;
+    return [(kept ?: tag[@"counter"]) unsignedIntegerValue];
+}
+
+// A page written as an NTAG or a MIFARE Ultralight writes it: refused for the UID's pages and a locked page; the static
+// lock bytes in page 2, the capability container in page 3 and an NTAG's dynamic lock bytes only gain bits.
+static BOOL WritePage(NSDictionary *tag, NSData *contents, NSUInteger page, NSData *data) {
+    if (page < 2 || PageLocked(tag, contents, page)) return NO;
+    NSUInteger config = [tag[@"configPage"] unsignedIntegerValue];
+    NSMutableData *now = [[contents subdataWithRange:NSMakeRange(page * 4, 4)] mutableCopy];
+    uint8_t *to = now.mutableBytes;
+    const uint8_t *from = data.bytes;
+    if (page == 2) {
+        to[2] |= from[2];
+        to[3] |= from[3];
+    } else if (page == 3 || (config && page + 1 == config)) {
+        for (NSUInteger index = 0; index < 4; index++) to[index] |= from[index];
+    } else {
+        [now setData:data];
+    }
+    WriteContents(tag, page * 4, now);
+    return YES;
+}
+
+// An NTAG21x or a MIFARE Ultralight as NXP's data sheets have it, from its pages: READ (30: four pages from the one
+// named, round past the last to page 0), WRITE (A2) and COMPATIBILITY_WRITE (A0, then 16 bytes of which the first 4 are
+// written), and on an NTAG, one with a `version`, FAST_READ (3A), GET_VERSION (60), READ_SIG (3C), PWD_AUTH (1B) and
+// READ_CNT (39). An NTAG's pages from AUTH0 on (the last byte of its configuration's first page) need PWD_AUTH first to
+// be written, and to be read too when ACCESS's PROT bit (80, in the next page) is set; the password's and PACK's pages
+// read as zeros; its NFC counter counts the first read of each connection when ACCESS's NFC_CNT_EN bit (10) is set.
+// An ACK is the byte 0A and a NAK its code, 00 for each refusal here: which code a tag gives in each case, and how nfcd
+// hands an app a 4-bit answer, were not compared with a phone. A command of another length, or one the tag does not
+// know, is not answered.
+static NSData *UltralightAnswer(NSDictionary *tag, NSData *command, NSMutableDictionary *state) {
+    NSData *contents = Contents(tag, NULL, NULL);
+    const uint8_t *bytes = command.bytes;
+    NSUInteger length = command.length, pages = contents.length / 4;
+    if (!length || pages < 4) return nil;
+    const uint8_t *memory = contents.bytes;
+    NSUInteger config = [tag[@"configPage"] unsignedIntegerValue];
+    BOOL ntag = Bytes(tag[@"version"]).length == 8, configured = config >= 4 && config + 3 < pages;
+    NSUInteger auth0 = configured ? memory[config * 4 + 3] : 0x100;
+    uint8_t access = configured ? memory[(config + 1) * 4] : 0;
+    BOOL authenticated = [state[@"authenticated"] boolValue];
+    NSData *ack = [NSData dataWithBytes:"\x0A" length:1], *nak = [NSData dataWithBytes:"\x00" length:1];
+    NSData *(^Read)(NSUInteger, NSUInteger, BOOL) = ^NSData *(NSUInteger first, NSUInteger count, BOOL round) {
+        NSMutableData *answer = [NSMutableData data];
+        for (NSUInteger each = 0; each < count; each++) {
+            NSUInteger page = round ? (first + each) % pages : first + each;
+            if (!authenticated && access & 0x80 && page >= auth0) return nak;
+            if (configured && (page == config + 2 || page == config + 3)) [answer increaseLengthBy:4];
+            else [answer appendData:[contents subdataWithRange:NSMakeRange(page * 4, 4)]];
+        }
+        if (configured && access & 0x10 && ![state[@"counted"] boolValue]) {
+            state[@"counted"] = @YES;
+            Remember(tag[@"identifier"], @{@"counter": @(Counter(tag) + 1)});
+        }
+        return answer;
+    };
+    NSData *(^Write)(NSUInteger, NSData *) = ^NSData *(NSUInteger page, NSData *data) {
+        if (page >= pages || (!authenticated && page >= auth0)) return nak;
+        return WritePage(tag, contents, page, data) ? ack : nak;
+    };
+    NSNumber *begun = state[@"compatibilityWrite"];
+    if (begun) {                                     // the 16 bytes of a COMPATIBILITY_WRITE
+        [state removeObjectForKey:@"compatibilityWrite"];
+        return length == 16 ? Write(begun.unsignedIntegerValue, [command subdataWithRange:NSMakeRange(0, 4)]) : nak;
+    }
+    switch (bytes[0]) {
+    case 0x30:                                       // READ
+        if (length != 2) return nil;
+        return bytes[1] < pages ? Read(bytes[1], 4, YES) : nak;
+    case 0xA2:                                       // WRITE
+        return length == 6 ? Write(bytes[1], [command subdataWithRange:NSMakeRange(2, 4)]) : nil;
+    case 0xA0:                                       // COMPATIBILITY_WRITE
+        if (length != 2) return nil;
+        if (bytes[1] >= pages) return nak;
+        state[@"compatibilityWrite"] = @(bytes[1]);
+        return ack;
+    default: break;
+    }
+    if (!ntag) return Bytes(tag[@"otherwise"]);
+    switch (bytes[0]) {
+    case 0x3A:                                       // FAST_READ
+        if (length != 3) return nil;
+        return bytes[1] <= bytes[2] && bytes[2] < pages ? Read(bytes[1], bytes[2] - bytes[1] + 1, NO) : nak;
+    case 0x60:                                       // GET_VERSION
+        return length == 1 ? Bytes(tag[@"version"]) : nil;
+    case 0x3C:                                       // READ_SIG
+        return length == 2 ? Sized(Bytes(tag[@"signature"]), 32) : nil;
+    case 0x1B: {                                     // PWD_AUTH
+        if (length != 5 || !configured) return nil;
+        BOOL right = [[command subdataWithRange:NSMakeRange(1, 4)] isEqual:[contents subdataWithRange:NSMakeRange((config + 2) * 4, 4)]];
+        state[@"authenticated"] = @(right);
+        return right ? [contents subdataWithRange:NSMakeRange((config + 3) * 4, 2)] : nak;
+    }
+    case 0x39: {                                     // READ_CNT
+        if (length != 2 || !configured) return nil;
+        if (bytes[1] != 0x02 || !(access & 0x10) || (access & 0x08 && !authenticated)) return nak;
+        NSUInteger counter = Counter(tag);
+        uint8_t value[3] = {(uint8_t)(counter & 0xFF), (uint8_t)(counter >> 8 & 0xFF), (uint8_t)(counter >> 16 & 0xFF)};
+        return [NSData dataWithBytes:value length:3];
+    }
+    default:
+        return Bytes(tag[@"otherwise"]);
+    }
 }
 
 // The session's nfcd: one for each session that has begun, answering on the session's queue as nfcd's synchronous
@@ -292,7 +1079,9 @@ static id MakeTag(NSDictionary *tag, NSString *aid) {
 @property NSMutableSet<NSNumber *> *reported;
 @property (copy) NSDictionary *connected;
 @property id connectedTag;                  // the NFTag the session holds, given back with each answer
+@property NSMutableDictionary *tagState;    // an NTAG's in this connection: authenticated, counted, a write begun
 @property (copy) NSArray<NSString *> *aids;
+@property (copy) NSArray<NSString *> *systemCodes;
 @property NSUInteger pollingOption;
 @end
 
@@ -343,6 +1132,14 @@ static NSString *Selected(AttrappReader *reader, NSDictionary *tag) {
     return nil;
 }
 
+// The system of a FeliCa card that nfcd finds it by: the first of the app's system codes that the card has.
+static NSDictionary *Polled(AttrappReader *reader, NSDictionary *tag) {
+    for (NSString *wanted in reader.systemCodes)
+        for (NSDictionary *system in Systems(tag))
+            if ([[system[@"code"] uppercaseString] isEqual:wanted]) return system;
+    return nil;
+}
+
 static void Look(AttrappReader *reader) {
     id session = reader.session;
     if (reader.ended) return;
@@ -362,19 +1159,28 @@ static void Look(AttrappReader *reader) {
         NSNumber *presented = @([tag[@"presented"] integerValue]);
         if ([reader.reported containsObject:presented]) continue;
         NSString *aid = nil;
+        NSDictionary *system = nil;
+        unsigned type = TypeOf(tag[@"type"]);
         if ([reader.kind isEqual:@"tag"]) {
-            if (!(reader.pollingOption & 0x8)) continue;   // ISO 14443 in nfcd's bits (4 is ISO 15693, 16 FeliCa)
-            if (TypeOf(tag[@"type"]) == 3 && !(aid = Selected(reader, tag))) {
+            if (!(reader.pollingOption & PolledBy(type))) continue;
+            if (type == 3 && !(aid = Selected(reader, tag))) {
                 [reader.reported addObject:presented];
                 [passedOver addObject:@{@"tag": tag[@"name"] ?: tag[@"identifier"],
                                         @"why": @"it answers none of the AIDs the session selects: its configuration's, else the app's "
                                                 @"com.apple.developer.nfc.readersession.iso7816.select-identifiers"}];
                 continue;
             }
-        } else if (TypeOf(tag[@"type"]) == 3) continue;
+            if (type == 7 && !(system = Polled(reader, tag))) {
+                [reader.reported addObject:presented];
+                [passedOver addObject:@{@"tag": tag[@"name"] ?: tag[@"identifier"],
+                                        @"why": @"it has none of the system codes the session polls with: its configuration's, else the app's "
+                                                @"com.apple.developer.nfc.readersession.felica.systemcodes"}];
+                continue;
+            }
+        } else if (type == 3) continue;
         [reader.reported addObject:presented];
         [fresh addObject:tag];
-        [made addObject:MakeTag(tag, aid)];
+        [made addObject:MakeTag(tag, aid, system)];
         [names addObject:tag[@"name"] ?: tag[@"identifier"]];
         id message = Message(Bytes(Ndef(tag)[@"message"]));
         if (message) [messages addObject:message];
@@ -462,9 +1268,10 @@ static void Look(AttrappReader *reader) {
     NSString *identifier = Hex([tag tagID]);
     dispatch_sync(Work, ^{
         for (NSDictionary *each in TagsNear())
-            if ([[each[@"identifier"] uppercaseString] isEqual:identifier] && [self.reported containsObject:@([each[@"presented"] integerValue])]) found = each;
+            if (Known(each, identifier) && [self.reported containsObject:@([each[@"presented"] integerValue])]) found = each;
         self.connected = found;
         self.connectedTag = found ? tag : nil;
+        self.tagState = [NSMutableDictionary dictionary];
     });
     WriteDown(self.number, @"connected", @{@"tag": found[@"name"] ?: identifier, @"near": @(found != nil)});
     if (found) completion(tag, nil);
@@ -506,11 +1313,17 @@ static void Look(AttrappReader *reader) {
         }
     }
     if (!response && TypeOf(tag[@"type"]) == 3) response = Bytes(tag[@"otherwise"]) ?: Bytes(@"6D00");
+    if (!response && TypeOf(tag[@"type"]) == 14) response = UltralightAnswer(tag, command, self.tagState);
+    if (!response && TypeOf(tag[@"type"]) == 7) response = FeliCaAnswer(tag, command);
+    if (!response && TypeOf(tag[@"type"]) == 8) response = VicinityAnswer(tag, command);
+    // ISO 15693's Stay Quiet is never answered, and CoreNFC tells the app it went quiet only when nfcd's error for it is
+    // one it turns into 100 (connection lost), as 28 is; the 102 of any other tag that does not answer would be an error.
+    BOOL quiet = !response && TypeOf(tag[@"type"]) == 8 && command.length > 1 && ((const uint8_t *)command.bytes)[1] == 0x02;
     WriteDown(self.number, @"sent", @{@"tag": tag[@"name"] ?: tag[@"identifier"], @"command": Hex(command),
                                       @"response": response ? Hex(response) : @"no answer"});
     // The tag goes back with the answer: CoreNFC holds what nfcd gives as its current tag, and nil is none connected.
     if (response) completion(self.connectedTag, response, nil);
-    else completion(self.connectedTag, nil, Nfcd(NoAnswer, @"the tag did not answer"));
+    else completion(self.connectedTag, nil, quiet ? Nfcd(TagLost, @"the tag is quiet") : Nfcd(NoAnswer, @"the tag did not answer"));
 }
 
 - (void)updateSharingUIScanText:(NSString *)text completion:(void (^)(NSError *))completion {
@@ -546,7 +1359,9 @@ static void Look(AttrappReader *reader) {
     NSError *error = !tag ? Nfcd(TagLost, @"the tag is not near") : !ndef ? Nfcd(NotFormatted, @"the tag is not NDEF formatted")
                    : [ndef[@"locked"] boolValue] ? Nfcd(ReadOnly, @"the tag is read only")
                    : bytes.length > [ndef[@"capacity"] unsignedIntegerValue] ? Nfcd(TooSmall, @"the message is larger than the tag") : nil;
-    if (!error) Remember(tag[@"identifier"], @{@"message": Hex(bytes), @"locked": @NO, @"capacity": ndef[@"capacity"]});
+    if (!error && Contents(tag, NULL, NULL)) error = WriteNdefInMemory(tag, bytes, [self.tagState[@"authenticated"] boolValue]);
+    else if (!error && Type3(tag, NULL)) error = WriteNdefInFeliCa(tag, bytes);
+    else if (!error) Remember(tag[@"identifier"], @{@"message": Hex(bytes), @"locked": @NO, @"capacity": ndef[@"capacity"]});
     WriteDown(self.number, @"written", @{@"tag": tag[@"name"] ?: @"none near", @"message": Hex(bytes), @"error": error ? @(error.code) : [NSNull null]});
     completion(error);
 }
@@ -555,7 +1370,9 @@ static void Look(AttrappReader *reader) {
     NSDictionary *tag = self.near;
     NSDictionary *ndef = tag ? Ndef(tag) : nil;
     NSError *error = !tag ? Nfcd(TagLost, @"the tag is not near") : !ndef ? Nfcd(NotFormatted, @"the tag is not NDEF formatted") : nil;
-    if (!error) Remember(tag[@"identifier"], @{@"message": ndef[@"message"], @"locked": @YES, @"capacity": ndef[@"capacity"]});
+    if (!error && Contents(tag, NULL, NULL)) error = LockNdefInMemory(tag);
+    else if (!error && Type3(tag, NULL)) error = LockNdefInFeliCa(tag);
+    else if (!error) Remember(tag[@"identifier"], @{@"message": ndef[@"message"], @"locked": @YES, @"capacity": ndef[@"capacity"]});
     WriteDown(self.number, @"locked", @{@"tag": tag[@"name"] ?: @"none near", @"error": error ? @(error.code) : [NSNull null]});
     completion(error);
 }
@@ -671,19 +1488,27 @@ static char KeeperKey;
         for (id each in [listed isKindOfClass:NSArray.class] ? listed : @[])
             [aids addObject:[each isKindOfClass:NSData.class] ? Hex(each) : [each description].uppercaseString];
         reader.aids = aids;
+        NSMutableArray *codes = [NSMutableArray array];
+        listed = [pollConfig respondsToSelector:@selector(felicaSystemCodes)] ? [pollConfig felicaSystemCodes] : nil;
+        if (![listed isKindOfClass:NSArray.class] || ![listed count])
+            listed = [NSBundle.mainBundle objectForInfoDictionaryKey:@"com.apple.developer.nfc.readersession.felica.systemcodes"];
+        for (id each in [listed isKindOfClass:NSArray.class] ? listed : @[])
+            [codes addObject:[each isKindOfClass:NSData.class] ? Hex(each) : [each description].uppercaseString];
+        reader.systemCodes = codes;
         [Readers addObject:reader];
     });
     objc_setAssociatedObject(self, &NumberKey, @(number), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    NSDictionary *styles = @{@1: @"VAS", @2: @"tags", @3: @"tags, from Swift", @4: @"messages", @5: @"tags", @6: @"ISO 15693"};
+    NSDictionary *styles = @{@1: @"ISO 15693, iOS 11's", @2: @"tags", @3: @"tags, from Swift", @4: @"messages", @5: @"tags", @6: @"VAS"};
     BOOL *first = Raw(self, "_invalidateAfterFirstRead");
     NSMutableDictionary *begun = [@{@"kind": reader.kind, @"delegate": styles[@(reader.delegateType)] ?: @(reader.delegateType),
                                     @"alert": [config respondsToSelector:@selector(initialScanText)] ? [config initialScanText] ?: @"" : @"",
-                                    @"entitlement": Entitlement(),
+                                    @"entitlement": Entitlement() ?: @"none in the build",
                                     @"usageDescription": [NSBundle.mainBundle objectForInfoDictionaryKey:@"NFCReaderUsageDescription"] ?: [NSNull null]} mutableCopy];
     if (first) begun[@"invalidateAfterFirstRead"] = @(*first);
     if ([reader.kind isEqual:@"tag"]) {
         begun[@"pollingOption"] = @(reader.pollingOption);
         begun[@"selectIdentifiers"] = reader.aids;
+        begun[@"systemCodes"] = reader.systemCodes;
     }
     WriteDown(number, @"begun", begun);
     SetInteger(self, "_sessionState", 1);
@@ -695,8 +1520,10 @@ static char KeeperKey;
     SetIvar(self, "_proxy", reader);
     [self _resumeDelegateQueue];
     id session = self;
+    NSError *refused = Entitled(reader.kind, reader.delegateType);
+    if (refused) WriteDown(number, @"refused", @{@"nfcdError": @(refused.code), @"why": refused.localizedDescription});
     dispatch_async(Calls, ^{
-        [session didStartSession:nil];
+        [session didStartSession:refused];
     });
 }
 

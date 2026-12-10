@@ -45,6 +45,9 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.scratch.simulacrum.flight
         GENERATE_INFOPLIST_FILE: NO
+        # NFC's formats, as an app that reads tags has them: attrapp's NFC library refuses a session that a signed
+        # build's entitlement does not name, as a phone's nfcd does.
+        CODE_SIGN_ENTITLEMENTS: App/Flight.entitlements
   FlightUITests:
     type: bundle.ui-testing
     platform: iOS

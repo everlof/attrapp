@@ -570,11 +570,15 @@ def offline_for(kind_value, url):
 # InspectorNetworkAgent, code 0, "Blocked by Web Inspector", which no phone says. A page's own fetch, picture, style sheet
 # or script is told nothing but that it failed either way ("Load failed"), as on a phone. Offline has no such place:
 # CFNetwork says -1009 only when the device has no network, and WebKit's networking process does not have the library.
+# So the host writes down each failure before it gives it (failed.json beside the hold file: the URL, the error's word
+# and where it was sent), and attrapp-inspectable.dylib in the app makes of the inspector's error URLSession's, and
+# puts the URL the app asked for back into CFNetwork's (since 10 December).
 INSPECTOR_ERRORS = dict(offline="General", timeout="Timeout", dns="General", lost="General", refused="General", tls="General")
 NOWHERE = "attrapp-nowhere.invalid"                  # a name no resolver knows (RFC 6761): CFNetwork's -1003
 # A timeout that the inspector gives, with no time of its own, takes as long as a request allows by default (URLRequest's
 # 60 s): the inspector does not say what a web view's request allows. CFNetwork's own timeout (`held`) takes the request's.
 DEFAULT_TIMEOUT = 60.0
+FAILURES_KEPT, FAILURES_MAX = 600.0, 200            # seconds and number of the failures failed.json keeps
 HOW = ("id", "kind", "after", "rate", "error", "archive", "others")
 DROPPED = ("content-encoding", "transfer-encoding", "content-length")
 
@@ -1000,7 +1004,7 @@ class Host:
         self.lock, self.refreshing = threading.RLock(), threading.Lock()
         self.entries, self.records, self.decisions, self.timeline, self.problems = [], {}, [], [], []
         self.apps, self.sessions, self.set_up, self.ready, self.intercepting = {}, {}, {}, {}, {}
-        self.pending, self.bodies, self.trips = set(), set(), []
+        self.pending, self.bodies, self.trips, self.failed = set(), set(), [], []
         self.archives, self.rules, self.stamp = Archives(), [], None
         self.done, self.began = threading.Event(), time.time()
         self.claim()
@@ -1030,6 +1034,23 @@ class Host:
     def note(self, what, details):
         with self.lock:
             self.timeline.append(dict(time=time.time(), what=what, details=details))
+
+    def note_failure(self, url, decision):
+        """A failure the host is about to give, written into failed.json for the library in the app, which tells the app
+        what a phone would: the URL, the rules' word for the error and, for a request sent on to a place that fails, the
+        place. The newest are kept, for some minutes, since CFNetwork's own timeout comes when the request's time is up."""
+        with self.lock:
+            now = time.time()
+            self.failed = [each for each in self.failed if now - each["at"] < FAILURES_KEPT][-(FAILURES_MAX - 1):]
+            self.failed.append(dict(url=url, error=decision.get("error") or "offline", sentTo=decision["url"] if decision["do"] == "rewrite" else None,
+                                    at=round(now, 3)))
+            kept = self.web / "failed.json"
+            partial = kept.with_name(f".failed-{os.getpid()}.json")
+            try:
+                partial.write_text(json.dumps(dict(failures=self.failed)) + "\n")
+                os.replace(partial, kept)
+            except OSError as error:
+                self.problem("failed.json", str(error), url)
 
     def problem(self, what, error, about=None):
         with self.lock:
@@ -1272,6 +1293,8 @@ class Host:
 
         def act():
             method, arguments = command_for(request_id, decision)
+            if decision["do"] in ("fail", "rewrite"):
+                self.note_failure(request.get("url") or "", decision)
             self.send(session, method, arguments, target, track=False)
         if decision.get("after", 0) > 0:
             timer = threading.Timer(decision["after"], act)
@@ -1346,6 +1369,7 @@ class Host:
             self.finish(record)
         for path in self.web.glob("ready-*"):
             path.unlink(missing_ok=True)
+        (self.web / "failed.json").unlink(missing_ok=True)
         if self.wrote_hold:
             (self.web / "hold").unlink(missing_ok=True)
         (self.web / "host.json").unlink(missing_ok=True)
@@ -1473,6 +1497,22 @@ def held_lines(udid, seconds):
         if matched:
             found.setdefault(event.get("processID"), []).append(dict(webView=int(matched.group(1)), seconds=float(matched.group(2)), why=matched.group(3)))
     return found
+
+
+def told_lines(udid, seconds):
+    """What the library said in the last SECONDS of each error it made as a phone's: the app's log lines, oldest first."""
+    shown = xctest.simctl("spawn", udid, "log", "show", "--last", f"{int(seconds)}s", "--style", "ndjson", "--predicate",
+                          'eventMessage BEGINSWITH "attrapp-inspectable: " AND (eventMessage CONTAINS "URLSession\'s" OR eventMessage CONTAINS " again")',
+                          limit=600)
+    lines = []
+    for line in shown.stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if event.get("eventMessage"):
+            lines.append(event["eventMessage"].removeprefix("attrapp-inspectable: "))
+    return lines
 
 
 def middle(values):
@@ -1610,6 +1650,17 @@ def run(label, fixture, build_label, port=5860):
                                    targets=[dict(what=each["what"], after=round(each["time"] - asked, 3), **each["details"])
                                             for each in host.timeline if each["time"] >= asked and each["what"] in ("target", "ready")])
         say(f"cross-site: {json.dumps(result['crossSite'])[:800]}")
+
+        # What the app's delegate was told of each document that failed, beside what a phone's URLSession says: its
+        # domain and code, a URLError for Swift, and the URL the app asked for (since 10 December).
+        result["errors"] = {step["name"]: dict(document=step["app"].get("document"), domain=step["app"].get("domain"), urlError=step["app"].get("urlError"),
+                                               words=step["app"].get("words"), failingURL=step["app"].get("failingURLObject"),
+                                               ownURL=step["app"].get("failingURLObject") == f"{base}/web/page.html?round={step['app'].get('round')}")
+                            for step in result["rounds"] if (step["app"] or {}).get("domain")}
+        result["errorsAsAPhone"] = bool(result["errors"]) and all(each["domain"] == "NSURLErrorDomain" and each["urlError"] not in (None, "no") and each["ownURL"]
+                                                                  for each in result["errors"].values())
+        result["toldAsAPhone"] = told_lines(udid, time.time() - began + 30)
+        say(f"errors as a phone's: {result['errorsAsAPhone']}; the library said {len(result['toldAsAPhone'])} times that it changed one")
 
         result["weights"]["withTheApp"] = xctest.weight(udid, before)
         recorded_round, passed_round = result["rounds"][0], result["rounds"][1]

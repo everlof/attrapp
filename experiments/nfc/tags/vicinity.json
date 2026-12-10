@@ -1,0 +1,14 @@
+{
+ "name": "vicinity",
+ "about": "An ISO 15693 tag (NFC-V) of 28 blocks of 4 bytes, as many labels are, holding a link as an NFC Forum type 5 tag holds one, with its first block (the capability container) locked and an answer to its maker's command A1. A command of its maker's that the file has no answer for is answered 01 01, not supported.",
+ "type": "iso15693",
+ "identifier": "E004015012345678",
+ "dsfid": "00",
+ "afi": "00",
+ "icReference": "01",
+ "blockSize": 4,
+ "blockCount": 28,
+ "records": [{"url": "https://example.com/vicinity"}],
+ "lockedBlocks": [0],
+ "custom": {"A1": "C0FFEE"}
+}

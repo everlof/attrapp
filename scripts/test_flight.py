@@ -160,13 +160,19 @@ class Given(unittest.TestCase):
         flight_device.given("PHONE", "state", dict(what=["lowpower", "on"], action=None, app=None), 101.5)
         flight_device.given("PHONE", "audio", dict(what=["hear", "file", str(sound), "-20"]), 103.0)
         flight_device.given("PHONE", "clock", dict(what=["shift", "+1d"], app="b"), 99.0)
+        flight_device.given("PHONE", "audio", dict(what=["interrupt", "end", "--resume"]), 104.0)
+        flight_device.given("PHONE", "audio", dict(what=["silent", "on"]), 104.5)
+        flight_device.given("PHONE", "audio", dict(what=["headphones", "on"]), 104.75)
         lines = flight_device.written("A", "F", "given.ndjson")
-        self.assertEqual([each["operation"] for each in lines], ["state", "audio", "clock"])
+        self.assertEqual([each["operation"] for each in lines], ["state", "audio", "clock", "audio", "audio", "audio"])
+        self.assertEqual(lines[4]["what"], ["silent", "on"])
+        self.assertEqual(lines[5]["what"], ["headphones", "on"])
+        self.assertEqual(lines[3]["what"], ["interrupt", "end", "--resume"])
         self.assertNotIn("action", lines[0])
         self.assertEqual(lines[1]["what"], ["hear", "file", "flight:given/1-tone.wav", "-20"])
         self.assertEqual((flight_device.folder("A") / "given/1-tone.wav").read_bytes(), b"RIFF")
         steps = flight_device.given_of(lines, 100.0)
-        self.assertEqual([each["at"] for each in steps], [1.5, 3.0, 0.0])
+        self.assertEqual([each["at"] for each in steps], [1.5, 3.0, 0.0, 4.0, 4.5, 4.75])
         self.assertEqual(steps[2], dict(at=0.0, operation="clock", what=["shift", "+1d"], app="b"))
 
     def test_a_command_is_given_again_with_the_flights_own_files(self):
@@ -464,10 +470,16 @@ class Permissions(unittest.TestCase):
             flight_device.set_permissions("U", "b", {"contacts": "grant", "calendar": "revoke", "location-always": "grant", "other": {
                 "kTCCServiceCamera": 2, "kTCCServicePhotos": 3, "kTCCServiceSpeechRecognition": 0}})
         # Bluetooth's, which the flight had not, taken away; the camera's and speech recognition's given; the limited
-        # answer of photos, which TCC's call cannot give, left as the device has it.
+        # answer of photos, which the device has already, left as it is.
         self.assertEqual(access.call_args_list, [mock.call("U", "b", "kTCCServiceBluetoothAlways", "reset"),
                                                  mock.call("U", "b", "kTCCServiceCamera", "allow"),
                                                  mock.call("U", "b", "kTCCServiceSpeechRecognition", "deny")])
+        self.assertEqual(simctl.call_args_list, [])
+        # In a device with none: the photo library limited as TCC's call gives it, and an answer of a kind it cannot be
+        # asked for, 1, left.
+        with mock.patch.object(flight_device.xctest, "simctl") as simctl, mock.patch.object(flight_device, "access") as access:
+            flight_device.set_permissions("V", "b", {"other": {"kTCCServicePhotos": 3, "kTCCServiceFocusStatus": 1}})
+        self.assertEqual(access.call_args_list, [mock.call("V", "b", "kTCCServicePhotos", "limited")])
         self.assertEqual(simctl.call_args_list, [])
 
     def test_the_access_tool_says_what_tcc_took_and_a_refusal_stops_it(self):
@@ -511,6 +523,9 @@ class Place(unittest.TestCase):
             self.assertIsNone(flight_device.placed_before("U", 1050))
         with mock.patch.object(flight_device, "journal_calls", return_value=calls[:2] + [self.call(1120, "location", "booted", "clear")]):
             self.assertIsNone(flight_device.placed_before("U", 1250))
+        # The scenarios listed after the place was given, which gives none.
+        with mock.patch.object(flight_device, "journal_calls", return_value=calls[:2] + [self.call(1120, "location", "U", "list")]):
+            self.assertEqual(flight_device.placed_before("U", 1250), (["set", "2,2"], 1100))
         self.assertIsNone(flight_device.placed_before("W", 1250))             # a device not here
 
     def test_a_place_was_given_when_its_call_ended(self):
@@ -1058,6 +1073,42 @@ class Audio(unittest.TestCase):
         self.assertEqual(flight_device.set_audio("U", None, None, None), own)
         self.assertIsNone(self.audio.held(device))
         self.audio.in_apps.assert_not_called()
+
+    def test_the_rest_of_the_devices_audio_is_set_only_where_it_differs_and_given_back(self):
+        device = self.scratch / "device"
+        written = dict(sim_volume=80, sim_ringer_state=1)
+        springboard = mock.Mock(side_effect=lambda udid, key, value, test: written.update(
+            {"sim_volume" if key == self.audio.VOLUME_STATE else "sim_ringer_state": value}) or True)
+        with mock.patch.object(self.audio, "settings", mock.Mock(side_effect=lambda udid: dict(written))), \
+                mock.patch.object(self.audio, "as_springboard", springboard):
+            self.audio.plug(device, None)
+            self.audio.interrupt(device, dict(interrupted=True, reason=0))
+            own = flight_device.audio_state("U")
+            self.assertEqual(own, dict(headphones=None, interrupted=True, volume=80, silent=False))
+            flights = dict(headphones=dict(kind="wired"), interrupted=False, volume=50, silent=False)
+            self.assertEqual(flight_device.set_audio_state("U", flights), own)
+            self.assertEqual(flight_device.audio_state("U"), flights)
+            springboard.assert_called_once()                 # the switch was as the flight's: not set again
+            self.assertEqual(springboard.call_args.args[1:3], (self.audio.VOLUME_STATE, 50))
+            self.assertIs(self.audio.interruption(device)["interrupted"], False)
+            # `end`: the device's own again.
+            self.assertEqual(flight_device.set_audio_state("U", own), flights)
+            self.assertEqual(flight_device.audio_state("U"), own)
+            # A flight of a device that CoreSimulatorBridge had written no settings for leaves its volume as it is.
+            springboard.reset_mock()
+            flight_device.set_audio_state("U", dict(headphones=None, interrupted=True))
+            springboard.assert_not_called()
+
+    def test_what_the_audio_fixtures_music_was_told_is_matched_line_by_line(self):
+        said = dict(music=dict(told=["started true", "began, reason 0, playing false", "volume read 0.25", "volume read 0.25"],
+                               toldAt=[10.0, 12.5, 14.0, 15.0]))
+        self.assertEqual(flight_device.told_lines(said), [(10.0, "started true"), (12.5, "began, reason 0"), (14.0, "volume read 0.25"),
+                                                          (15.0, "volume read 0.25")])
+        self.assertEqual(flight_device.told_lines(None), [])
+        flown = [(1.0, "started true"), (3.0, "began, reason 0"), (4.0, "volume read 0.25"), (5.0, "volume read 0.25")]
+        again = [(1.2, "started true"), (4.3, "volume read 0.25"), (2.9, "began, reason 0")]
+        self.assertEqual(flight_device.told_apart(flown, again), [("started true", 1.0, 1.2), ("began, reason 0", 3.0, 2.9),
+                                                                  ("volume read 0.25", 4.0, 4.3), ("volume read 0.25", 5.0, None)])
 
 
 class Nfc(unittest.TestCase):

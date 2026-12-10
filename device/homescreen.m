@@ -31,9 +31,9 @@
 //
 // It has to run as a launch job of the device that owns that Mach service, with RunningBoard's daemon on,
 // and with a bundle identifier, service domains, five entitlements and the models' display shapes built
-// into the binary (experiments/empty_device.py app does all of that). FrontBoard's classes are not in the SDK; they are
-// used by name. What it does not do yet is in TODO.md, T31 and T35: an app's life after its start, a keyboard,
-// landscape.
+// into the binary (device/empty_device.py app does all of that). FrontBoard's classes are not in the SDK; they are
+// used by name. What it does not do yet is in TODO.md, T31 and T35: an app's life after its start, landscape. The
+// keyboard it has where its job says so (HOMESCREEN_KEYBOARD, which simctl.lightKeyboard sets; see "The keyboard" below).
 //
 // One line of JSON per step goes to stdout.
 #import <UIKit/UIKit.h>
@@ -43,6 +43,7 @@
 #import <objc/runtime.h>
 #import <mach/mach.h>
 #import <notify.h>
+#import <stdatomic.h>
 #import <sys/resource.h>
 #import <sys/socket.h>
 #import <sys/sysctl.h>
@@ -175,6 +176,12 @@
      callForwarding:(BOOL)forwarding showsSOSWhenDisabled:(BOOL)showsSOS sosAvailable:(BOOL)sos isBootstrapCellular:(BOOL)bootstrap status:(NSInteger)status lowDataMode:(BOOL)lowData
            rawValue:(NSInteger)raw displayValue:(NSInteger)display displayRawValue:(BOOL)showsRaw;
 + (id)entryWithCapacity:(NSInteger)capacity state:(NSInteger)state saverMode:(BOOL)saver prominentlyShowsDetailString:(BOOL)prominent detailString:(NSString *)detail;
+- (id)mainBatteryEntry;
+- (NSInteger)capacity;
+- (NSInteger)state;
+- (BOOL)saverModeActive;
+- (BOOL)prominentlyShowsDetailString;
+- (NSString *)detailString;
 // Opening an application: FrontBoard's system service, its request and its process manager, and RunningBoard's name for an app.
 - (void)setDelegate:(id)delegate;
 - (NSString *)bundleIdentifier;
@@ -469,12 +476,52 @@ static UIView *MakeStatusBar(CGRect bounds) {
     return bar;
 }
 
+// The device's clock as `attrapp clock DEVICE` set it for every app (experiments/clock_device.py, TODO T51): the Mac's
+// clock moved by an offset and run at a rate from an anchor, and a time zone, in Library/attrapp/clock.json beside the
+// device's folder of libraries, read again when the tool posts dev.attrapp.clock. A phone's status bar shows the
+// phone's clock, which is what an app with the clock's library reads; a clock set for one app (--app) is that app's
+// alone, and the bar keeps the device's. With no clock set it is the Mac's.
+static double ClockOffset, ClockAnchor, ClockRate = 1;
+static NSTimeZone *ClockZone;
+static NSString *InsertFolder(void);
+
+static void ReadClock(void) {
+    NSData *data = [NSData dataWithContentsOfFile:[[InsertFolder() stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"clock.json"]];
+    NSDictionary *state = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    NSDictionary *device = [state isKindOfClass:NSDictionary.class] && [state[@"device"] isKindOfClass:NSDictionary.class] ? state[@"device"] : nil;
+    ClockOffset = [device[@"offset"] isKindOfClass:NSNumber.class] ? [device[@"offset"] doubleValue] : 0;
+    ClockAnchor = [device[@"anchor"] isKindOfClass:NSNumber.class] ? [device[@"anchor"] doubleValue] : 0;
+    ClockRate = [device[@"rate"] isKindOfClass:NSNumber.class] ? [device[@"rate"] doubleValue] : 1;
+    ClockZone = [device[@"zone"] isKindOfClass:NSString.class] ? [NSTimeZone timeZoneWithName:device[@"zone"]] : nil;
+}
+
+static NSDate *DeviceNow(void) {
+    NSTimeInterval real = NSDate.date.timeIntervalSince1970;
+    return [NSDate dateWithTimeIntervalSince1970:real + ClockOffset + (ClockRate - 1) * (real - ClockAnchor)];
+}
+
+// The moment that SystemStatus writes as the device's clock reads in the device's time zone. SystemStatus writes the
+// time and the date in the time zone it began with, whatever this process's is set to since: a default time zone, TZ
+// with the system's time zone read again and NSSystemTimeZoneDidChangeNotification all left what it wrote as it was,
+// asked in a process of the runtime's, and in the device the bar said 07:59, Stockholm's time, for New York's 01:59
+// (clock-4). So where the device has a zone of its own, the bar is given the moment whose time in this process's own
+// zone is the device's time in the device's.
+static NSDate *AsWritten(NSDate *now) {
+    if (!ClockZone) return now;
+    NSTimeZone *own = NSTimeZone.systemTimeZone;
+    NSTimeInterval there = [ClockZone secondsFromGMTForDate:now];
+    NSDate *guess = [now dateByAddingTimeInterval:there - [own secondsFromGMTForDate:now]];
+    return [now dateByAddingTimeInterval:there - [own secondsFromGMTForDate:guess]];
+}
+
 // What the bar shows. In a whole Simulator SpringBoard gathers it, and its bar over an app held exactly
 // these entries when it was asked with the debugger (techniques.md, "The status bar"): the time and the
 // date, a phone line that is switched off and a second one that is not there, Wi-Fi with three bars, and a
 // full battery that is not charging. SpringBoard makes them up as well: a Simulator has no radio and no
 // battery. They are SystemStatus's own data objects, handed to the bar by the method its own two ways in
-// end in.
+// end in. The time is the device's clock in its time zone (AsWritten). The battery's saver mode is Low Power
+// Mode as Foundation reads it in this process, from the notify state that `attrapp state DEVICE lowpower on` sets,
+// and the bar draws it yellow, as a phone's.
 //
 // Not through UIKit's status bar server, which is how SpringBoard does it. The server takes an older form of
 // the data, a C struct. SystemStatus turns its objects into that form (-[STMutableStatusBarData legacyData]),
@@ -493,7 +540,7 @@ static void GiveStatusBarData(UIView *bar, BOOL say) {
         return;
     }
     // SystemStatus writes the time and the date itself; the bar is given the text, as SpringBoard's is.
-    NSDate *now = NSDate.date;
+    NSDate *now = AsWritten(DeviceNow());
     [data setTimeEntry:[string entryWithStringValue:[[dated entryForTimeWithDateValue:now] stringValue]]];
     [data setShortTimeEntry:[string entryWithStringValue:[[dated entryForShortTimeWithDateValue:now] stringValue]]];
     [data setDateEntry:[string entryWithStringValue:[[dated entryForDateWithDateValue:now] stringValue]]];
@@ -504,22 +551,80 @@ static void GiveStatusBarData(UIView *bar, BOOL say) {
                                                sosAvailable:NO isBootstrapCellular:NO status:0 lowDataMode:NO rawValue:0 displayValue:0 displayRawValue:NO]];
     // Type 0 is ordinary Wi-Fi, status 5 connected. For the battery, state 0 is running on it.
     [data setWifiEntry:[NSClassFromString(@"STStatusBarDataWifiEntry") entryWithType:0 status:5 lowDataMode:NO rawValue:0 displayValue:3 displayRawValue:NO]];
-    [data setMainBatteryEntry:[NSClassFromString(@"STStatusBarDataBatteryEntry") entryWithCapacity:100 state:0 saverMode:NO prominentlyShowsDetailString:NO detailString:@"100%"]];
+    BOOL saver = NSProcessInfo.processInfo.lowPowerModeEnabled;
+    [data setMainBatteryEntry:[NSClassFromString(@"STStatusBarDataBatteryEntry") entryWithCapacity:100 state:0 saverMode:saver prominentlyShowsDetailString:NO detailString:@"100%"]];
     [bar _updateWithData:data force:NO];
     if (say) Say(@"status bar data", @{@"given": Short(data)});
 }
 
-// The clock: given again to every bar at every full minute of the wall clock. A strict timer, because an
-// ordinary one may be several seconds late, and a status bar that turns the minute after the Mac's menu bar
-// is seen.
+// Low Power Mode over a battery that `simctl status_bar` set. The bridge's battery has no saver mode, and SystemStatus
+// applies it to a bar's data as an update after the bar's own (-[STMutableStatusBarData _applyUpdate:keys:], which
+// every update of the data ends in; state-run-7), so in Low Power Mode the bar stayed red at 12 % (state-run-2),
+// where a phone's is yellow at any level. In this process a battery's saver mode is Low Power Mode's: whatever data is
+// updated with, its battery is given it, and every bar is given its data again when Low Power Mode changes (KeepTime).
+static void (*originalApplied)(id, SEL, id, id);
+
+static void Applied(id data, SEL selector, id update, id keys) {
+    originalApplied(data, selector, update, keys);
+    id battery = [data mainBatteryEntry];
+    BOOL saver = NSProcessInfo.processInfo.lowPowerModeEnabled;
+    if (battery && [battery saverModeActive] != saver)
+        [data setMainBatteryEntry:[[battery class] entryWithCapacity:[battery capacity] state:[battery state] saverMode:saver
+                                         prominentlyShowsDetailString:[battery prominentlyShowsDetailString] detailString:[battery detailString]]];
+}
+
+static void KeepSaverMode(void) {
+    Class data = NSClassFromString(@"STMutableStatusBarData");
+    Method method = class_getInstanceMethod(data, NSSelectorFromString(@"_applyUpdate:keys:"));
+    if (!method || strcmp(method_getTypeEncoding(method), "v32@0:8@16@24") || ![data instancesRespondToSelector:@selector(mainBatteryEntry)]
+        || ![NSClassFromString(@"STStatusBarDataBatteryEntry") instancesRespondToSelector:@selector(saverModeActive)]) {
+        Say(@"status bar data", @"SystemStatus updates a bar's data in a way this does not know: Low Power Mode over a set battery is not shown");
+        return;
+    }
+    originalApplied = (void (*)(id, SEL, id, id))method_setImplementation(method, (IMP)Applied);
+}
+
+// The clock: given again to every bar when the device's clock turns a minute, 50 ms after it, which a clock run
+// faster turns sooner and a stopped one never. A strict timer, because an ordinary one may be several seconds late,
+// and a status bar that turns the minute after the Mac's menu bar is seen.
+static dispatch_source_t MinuteTimer;
+
+static void TurnMinutes(void) {
+    if (ClockRate <= 0) {
+        dispatch_source_set_timer(MinuteTimer, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
+        return;
+    }
+    NSTimeInterval shown = DeviceNow().timeIntervalSince1970;
+    NSTimeInterval wait = (floor(shown / 60) * 60 + 60 - shown) / ClockRate + 0.05;
+    dispatch_source_set_timer(MinuteTimer, dispatch_walltime(NULL, (int64_t)(wait * NSEC_PER_SEC)), DISPATCH_TIME_FOREVER, 0);
+}
+
 static void KeepTime(void) {
-    static dispatch_source_t timer;
+    KeepSaverMode();
+    ReadClock();
     GiveStatusBarData(statusBar, YES);
-    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
-    timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, DISPATCH_TIMER_STRICT, dispatch_get_main_queue());
-    dispatch_source_set_timer(timer, dispatch_walltime(NULL, (int64_t)((floor(now / 60) * 60 + 60 - now) * NSEC_PER_SEC)), 60 * NSEC_PER_SEC, 0);
-    dispatch_source_set_event_handler(timer, ^{ for (UIView *bar in statusBars.allObjects) GiveStatusBarData(bar, NO); });
-    dispatch_resume(timer);
+    MinuteTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, DISPATCH_TIMER_STRICT, dispatch_get_main_queue());
+    dispatch_source_set_event_handler(MinuteTimer, ^{
+        for (UIView *bar in statusBars.allObjects) GiveStatusBarData(bar, NO);
+        TurnMinutes();
+    });
+    TurnMinutes();
+    dispatch_resume(MinuteTimer);
+    // And when `attrapp clock` changes the device's clock, which it posts after it has written it.
+    int token;
+    notify_register_dispatch("dev.attrapp.clock", &token, dispatch_get_main_queue(), ^(int posted) {
+        ReadClock();
+        for (UIView *bar in statusBars.allObjects) GiveStatusBarData(bar, NO);
+        TurnMinutes();
+        Class dated = NSClassFromString(@"STStatusBarDataDateTimeEntry");
+        NSDate *now = AsWritten(DeviceNow());
+        Say(@"status bar clock", @{@"time": [[dated entryForTimeWithDateValue:now] stringValue] ?: @"",
+                                   @"date": [[dated entryForDateWithDateValue:now] stringValue] ?: @"",
+                                   @"zone": (ClockZone ?: NSTimeZone.systemTimeZone).name, @"rate": @(ClockRate)});
+    });
+    // And when Low Power Mode goes on or off, which Foundation posts on a queue of its own.
+    [NSNotificationCenter.defaultCenter addObserverForName:NSProcessInfoPowerStateDidChangeNotification object:nil queue:NSOperationQueue.mainQueue
+                                                usingBlock:^(NSNotification *note) { for (UIView *bar in statusBars.allObjects) GiveStatusBarData(bar, NO); }];
 }
 
 // An app's whole picture without the screen. The compositor draws one layer of this process, with
@@ -574,19 +679,21 @@ static BOOL WriteHomePicture(IOSurfaceRef bar, size_t barTop, size_t width, size
         NSMutableData *pixels = [NSMutableData dataWithLength:width * height * 4];
         uint8_t *to = pixels.mutableBytes;
         for (size_t index = 0; index < width * height; index++, to += 4) to[0] = page[0], to[1] = page[1], to[2] = page[2], to[3] = 255;
-        if (wallpaper) {
+        // A context CoreGraphics could not make (a page with no size, or a picture with none) leaves the page's colour.
+        if (wallpaper && CGImageGetWidth(wallpaper) && CGImageGetHeight(wallpaper)) {
             CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-            CGContextRef context = CGBitmapContextCreate(pixels.mutableBytes, width, height, 8, width * 4, space, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
-            CGContextSetInterpolationQuality(context, kCGInterpolationHigh);
-            double fill = MAX((double)width / CGImageGetWidth(wallpaper), (double)height / CGImageGetHeight(wallpaper));
-            double across = CGImageGetWidth(wallpaper) * fill, down = CGImageGetHeight(wallpaper) * fill;
-            CGContextDrawImage(context, CGRectMake((width - across) / 2, (height - down) / 2, across, down), wallpaper);
-            CGContextRelease(context);
+            CGContextRef context = space ? CGBitmapContextCreate(pixels.mutableBytes, width, height, 8, width * 4, space, (CGBitmapInfo)kCGImageAlphaPremultipliedLast) : NULL;
+            if (context) {
+                CGContextSetInterpolationQuality(context, kCGInterpolationHigh);
+                double fill = MAX((double)width / CGImageGetWidth(wallpaper), (double)height / CGImageGetHeight(wallpaper));
+                double across = CGImageGetWidth(wallpaper) * fill, down = CGImageGetHeight(wallpaper) * fill;
+                CGContextDrawImage(context, CGRectMake((width - across) / 2, (height - down) / 2, across, down), wallpaper);
+                CGContextRelease(context);
+            }
             CGColorSpaceRelease(space);
         }
-        if (bar) {
+        if (bar && IOSurfaceLock(bar, kIOSurfaceLockReadOnly, NULL) == KERN_SUCCESS) {
             size_t across = MIN(IOSurfaceGetWidth(bar), width), down = IOSurfaceGetHeight(bar), stride = IOSurfaceGetBytesPerRow(bar);
-            IOSurfaceLock(bar, kIOSurfaceLockReadOnly, NULL);
             const uint8_t *from = IOSurfaceGetBaseAddress(bar);
             for (size_t y = 0; y < down && barTop + y < height; y++) {
                 const uint8_t *line = from + y * stride;
@@ -644,10 +751,12 @@ static BOOL WritePicture(IOSurfaceRef surface, NSString *path) {
 }
 
 // An app's pictures one after another, so that somebody on the Mac can watch it while another app has the
-// screen: its view is drawn into the same surface again and again, on a queue of its own.
+// screen: its view is drawn into the same surface again and again, on a queue of its own. The counts are the
+// queue's: they are read on it, once the timer is cancelled (stopStream:).
 @interface Stream : NSObject {
   @public
     IOSurfaceRef surface;
+    dispatch_queue_t queue;
     dispatch_source_t timer;
     double rate, milliseconds, worst;
     NSUInteger frames, failed;
@@ -1492,18 +1601,24 @@ static BOOL GoesByItself(id request) {
     Say(@"banners told", NSStringFromSelector(invocation.selector));
 }
 
-// What else the dispatcher, BannerKit or the short look asks is said once, so that it shows in the log.
+// What else the dispatcher, BannerKit or the short look asks is said once, so that it shows in the log. They ask on
+// queues of their own, XPC's among them, so the names said so far are kept under a lock.
 - (BOOL)respondsToSelector:(SEL)selector {
     BOOL answer = [super respondsToSelector:selector];
     static NSMutableSet *said;
-    if (!said) said = [NSMutableSet set];
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ said = [NSMutableSet set]; });
     NSString *name = NSStringFromSelector(selector);
-    if (!answer && ![said containsObject:name] && ([name hasPrefix:@"notification"] || [name hasPrefix:@"destination"] || [name hasPrefix:@"update"] ||
-                                                  [name hasPrefix:@"presentable"] || [name hasPrefix:@"banner"] || [name hasPrefix:@"pan"] ||
-                                                  [name hasPrefix:@"presenter"] || [name hasPrefix:@"content"] || [name hasPrefix:@"should"] ||
-                                                  [name hasPrefix:@"preferred"] || [name hasPrefix:@"minimum"])) {
-        [said addObject:name];
-        Say(@"banners asked", name);
+    if (!answer && ([name hasPrefix:@"notification"] || [name hasPrefix:@"destination"] || [name hasPrefix:@"update"] ||
+                    [name hasPrefix:@"presentable"] || [name hasPrefix:@"banner"] || [name hasPrefix:@"pan"] ||
+                    [name hasPrefix:@"presenter"] || [name hasPrefix:@"content"] || [name hasPrefix:@"should"] ||
+                    [name hasPrefix:@"preferred"] || [name hasPrefix:@"minimum"])) {
+        BOOL first;
+        @synchronized (said) {
+            first = ![said containsObject:name];
+            if (first) [said addObject:name];
+        }
+        if (first) Say(@"banners asked", name);
     }
     return answer;
 }
@@ -1515,8 +1630,10 @@ static BOOL GoesByItself(id request) {
 // list and showed no app's extension, where a Simulator's sharingd, up since the boot, showed them (extprobe-empty-2,
 // TODO T44). A Simulator's sharingd weighs 110 MB, so it is not started at boot here. It is woken when an app that has
 // a share extension of its own is installed or starts, and from then on it is not ended for being idle. The connection
-// functions are marked unavailable in the iPhone's SDK and are there at run time.
-static BOOL sharingWanted;
+// functions are marked unavailable in the iPhone's SDK and are there at run time. Apps are installed and started on
+// LaunchServices' and FrontBoard's queues, and idle daemons are ended on a timer's (EndIdleDaemons), so whether
+// sharingd is wanted is said and read atomically, and the connection is made once.
+static atomic_bool sharingWanted;
 
 static BOOL HasShareExtension(NSString *app) {
     NSString *plugins = [app stringByAppendingPathComponent:@"PlugIns"];
@@ -1539,16 +1656,15 @@ static void WakeSharingFor(NSString *app, NSString *because) {
         handle = (void (*)(xpc_connection_t, xpc_handler_t))dlsym(RTLD_DEFAULT, "xpc_connection_set_event_handler");
         resume = (void (*)(xpc_connection_t))dlsym(RTLD_DEFAULT, "xpc_connection_resume");
         send = (void (*)(xpc_connection_t, xpc_object_t))dlsym(RTLD_DEFAULT, "xpc_connection_send_message");
-    });
-    if (!create || !handle || !resume || !send) return;
-    sharingWanted = YES;
-    // A message to the service the share sheet asks for has launchd start sharingd; sharingd does not answer it. One
-    // connection for the process's life, which launchd starts sharingd again for if it has ended.
-    if (!connection) {
+        if (!create || !handle || !resume || !send) return;
+        // A message to the service the share sheet asks for has launchd start sharingd; sharingd does not answer it. One
+        // connection for the process's life, which launchd starts sharingd again for if it has ended.
         connection = create("com.apple.sharing.sharesheet", dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), 0);
         handle(connection, ^(xpc_object_t event) {});
         resume(connection);
-    }
+    });
+    if (!connection) return;
+    atomic_store(&sharingWanted, true);
     send(connection, xpc_dictionary_create(NULL, NULL, 0));
     Say(@"sharing woken", @{@"app": app.lastPathComponent, @"because": because});
 }
@@ -1770,7 +1886,7 @@ static void EndIdleDaemons(void) {
             uint32_t flags = 0;
             // The device's daemons are launchd's children; tracked (1), allowing idle exit (2) and not dirty (4).
             if (all[index].kp_eproc.e_ppid != launchd || pid == me || dirtiness(pid, &flags) != 0 || (flags & 0x7) != 0x3) continue;
-            if (sharingWanted && strcmp(all[index].kp_proc.p_comm, "sharingd") == 0) continue;     // WakeSharingFor
+            if (atomic_load(&sharingWanted) && strcmp(all[index].kp_proc.p_comm, "sharingd") == 0) continue;     // WakeSharingFor
             NSNumber *key = @(pid);
             [clean addObject:key];
             NSDate *since = cleanSince[key];
@@ -1947,24 +2063,37 @@ static double AlertWait(void) {
     return given && atof(given) >= 0 ? atof(given) : 10;
 }
 
-// The reply CoreFoundation waits for: the response as the message's id, with no property list after it.
-static void AnswerAlert(mach_port_t reply, mach_msg_id_t response) {
+// The reply CoreFoundation waits for: the response as the message's id, with no property list after it. The reply
+// port is a send-once right (CoreFoundation sends MACH_MSG_TYPE_MAKE_SEND_ONCE). A send that the kernel refuses for a
+// gone asker, or that times out, leaves the right with this process, and it is destroyed then, as MIG's servers
+// destroy a reply that cannot be delivered (mach_msg_server); otherwise each one would stay as a dead name.
+static kern_return_t AnswerAlert(mach_port_t reply, mach_msg_id_t response) {
     mach_msg_base_t answer;
     memset(&answer, 0, sizeof answer);
     answer.header.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0);
     answer.header.msgh_size = sizeof answer;
     answer.header.msgh_remote_port = reply;
     answer.header.msgh_id = response;
-    mach_msg(&answer.header, MACH_SEND_MSG | MACH_SEND_TIMEOUT, sizeof answer, 0, MACH_PORT_NULL, 1000, MACH_PORT_NULL);
+    kern_return_t sent = mach_msg(&answer.header, MACH_SEND_MSG | MACH_SEND_TIMEOUT, sizeof answer, 0, MACH_PORT_NULL, 1000, MACH_PORT_NULL);
+    if (sent == MACH_SEND_INVALID_DEST || sent == MACH_SEND_TIMED_OUT) mach_msg_destroy(&answer.header);
+    return sent;
 }
 
 static void ReceiveAlert(mach_port_t port) {
     mach_msg_size_t size = 64 * 1024;
     mach_msg_header_t *message = malloc(size);
+    if (!message) return;                            // the alert stays queued, and the source fires again for it
     kern_return_t got = mach_msg(message, MACH_RCV_MSG | MACH_RCV_LARGE | MACH_RCV_TIMEOUT, 0, size, port, 0, MACH_PORT_NULL);
     if (got == MACH_RCV_TOO_LARGE) {
-        size = message->msgh_size + MAX_TRAILER_SIZE;
-        message = realloc(message, size);
+        mach_msg_size_t needed = message->msgh_size + MAX_TRAILER_SIZE;
+        mach_msg_header_t *larger = realloc(message, needed);
+        if (larger) {
+            message = larger;
+            size = needed;
+        }
+        // With no room for it, the alert is received without MACH_RCV_LARGE into the buffer it did not fit, which has the
+        // kernel take it off the queue and destroy it with its reply right; otherwise the source would fire for it again
+        // and again.
         got = mach_msg(message, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, size, port, 0, MACH_PORT_NULL);
     }
     if (got != KERN_SUCCESS) {
@@ -1986,6 +2115,7 @@ static void ReceiveAlert(mach_port_t port) {
     Say(@"alert", said);
     NSNumber *token = [alert isKindOfClass:NSDictionary.class] && [alert[@"Token"] isKindOfClass:NSNumber.class] ? alert[@"Token"] : @0;
     mach_port_t reply = message->msgh_remote_port;
+    BOOL kept = NO;                                  // whether the reply right is kept for the answer
     if (reply == MACH_PORT_NULL) {
         // No reply port: the asker cancelling or changing an alert it sent (CFUserNotificationCancel, …Update).
         if (message->msgh_id & (1 << 3) && waitingAlerts[token]) {
@@ -1994,10 +2124,19 @@ static void ReceiveAlert(mach_port_t port) {
             [(HomeScreen *)UIApplication.sharedApplication.delegate withdrawAlert:token];
             Say(@"alert withdrawn", @{@"token": token});
         }
+    } else if (![alert isKindOfClass:NSDictionary.class] || waitingAlerts[token]) {
+        // Nothing to show, or the token of an alert that waits already, whose reply right this one's would take the place
+        // of: the alert is not shown and its reply right is destroyed below, which the asker's port hears of from the
+        // kernel, instead of a right that nothing would ever answer or free.
+        Say(@"alert refused", @{@"token": token, @"why": [alert isKindOfClass:NSDictionary.class] ? @"an alert with that token waits" : @"no alert in it"});
     } else {
         waitingAlerts[token] = @(reply);
-        if ([alert isKindOfClass:NSDictionary.class]) [(HomeScreen *)UIApplication.sharedApplication.delegate showAlert:alert token:token];
+        kept = YES;
+        [(HomeScreen *)UIApplication.sharedApplication.delegate showAlert:alert token:token];
     }
+    // The rights the message brought and nothing keeps: its reply right where it was not kept, and any a message that is
+    // not CoreFoundation's carried. The port it came in on is not among them.
+    if (!kept) mach_msg_destroy(message);
     free(message);
 }
 
@@ -2095,8 +2234,9 @@ static void ServeAlerts(void) {
     NSNumber *reply = waitingAlerts[token];
     if (!reply) return;
     [waitingAlerts removeObjectForKey:token];
-    AnswerAlert(reply.unsignedIntValue, place);
+    kern_return_t sent = AnswerAlert(reply.unsignedIntValue, place);
     Say(@"alert answered", @{@"token": token, @"button": @(place), @"by": who});
+    if (sent != MACH_MSG_SUCCESS) Say(@"alert answer not delivered", @{@"token": token, @"error": @(sent)});
 }
 
 - (void)withdrawAlert:(NSNumber *)token {
@@ -2377,17 +2517,21 @@ static void ServeAlerts(void) {
     Say(@"open requests", @{@"service": Short(service)});
 }
 
-// What FrontBoard asks its delegate for is not in any header: each question is said once, with the answer.
+// What FrontBoard asks its delegate for is not in any header: each question is said once, with the answer. It may ask
+// on any queue, so the questions said so far are kept under a lock.
 - (BOOL)respondsToSelector:(SEL)selector {
     BOOL answer = [super respondsToSelector:selector];
     if (!strncmp(sel_getName(selector), "systemService", 13)) {
         static NSMutableSet *asked;
-        if (!asked) asked = [NSMutableSet set];
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{ asked = [NSMutableSet set]; });
         NSString *name = NSStringFromSelector(selector);
-        if (![asked containsObject:name]) {
-            [asked addObject:name];
-            Say(@"system service asks", @{@"selector": name, @"answered": @(answer)});
+        BOOL first;
+        @synchronized (asked) {
+            first = ![asked containsObject:name];
+            if (first) [asked addObject:name];
         }
+        if (first) Say(@"system service asks", @{@"selector": name, @"answered": @(answer)});
     }
     return answer;
 }
@@ -2571,11 +2715,15 @@ static void SayProcessRuns(int pid, BOOL runs) {
     UIAccessibilityPostNotification(1021, @{@"pid": @(pid), @"suspended-status": runs ? @"resumed" : @"suspended", @"display-type": @0});
 }
 
-// FBProcessManagerObserver. FrontBoard adds a process when it has connected to the workspace service.
+// FBProcessManagerObserver. FrontBoard adds a process when it has connected to the workspace service, and tells its
+// observers on a queue of its own. What the process itself can say is asked here; where it goes is decided on the main
+// queue, whose are the apps asked for (_remoteAlertWanted, _background, _opened, _expected), in the order FrontBoard
+// added the processes. Nothing here is answered to FrontBoard.
 - (void)processManager:(id)manager didAddProcess:(NSObject *)process {
     Say(@"process added", Short(process));
     if ([process isCurrentProcess]) return;
-    WakeSharingFor([ProgramOf([process pid]) stringByDeletingLastPathComponent], @"started");
+    NSString *program = ProgramOf([process pid]);
+    WakeSharingFor([program stringByDeletingLastPathComponent], @"started");
     // Now, and again when it has had time to start: the notification only goes out once accessibility is loaded here.
     for (NSNumber *after in @[@0, @1, @3])
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(after.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -2589,34 +2737,37 @@ static void SayProcessRuns(int pid, BOOL runs) {
         Say(@"process kept off the screen", Short(process));
         return;
     }
-    if (bundle && _remoteAlertWanted[bundle]) {
-        NSString *handleID = _remoteAlertWanted[bundle];
-        [_remoteAlertWanted removeObjectForKey:bundle];
-        dispatch_async(dispatch_get_main_queue(), ^{ [self hostRemoteAlert:process handleID:handleID]; });
-        return;
-    }
-    if (bundle && [_background containsObject:bundle]) {
-        Say(@"process kept off the screen", Short(process));
-        dispatch_async(dispatch_get_main_queue(), ^{ [self hostInBackground:process]; });
-        return;
-    }
-    // Only an app comes onto the screen, as on a phone. FrontBoard adds every process that connects to it: daemons that
-    // use its services (liveactivitiesd, chronod), the extensions chronod starts to learn their widgets, and the
-    // system's renderers, hidden apps that FrontBoard starts for a scene another process made (WidgetRenderer_Activities
-    // for a Live Activity's host). Each of them was given a scene as large as the screen: the newest covered the app and
-    // sent it to the background, and the extensions, being on the screen, stayed (studio-demo-8: 30 of them, 3.5 GB in
-    // the device, the News widget's extension in front and Leverans suspended). A hidden app that was asked for comes.
-    BOOL asked = bundle && [_opened containsObject:bundle];
-    // An app the shared route starts is a process FrontBoard knows by no bundle (`simctl spawn`), and the Mac names its
-    // program before it starts it (the request "appearance" with a "program"): kept off with the rest, every served
-    // app was, and no launch of the shared route came onto the screen (home-picture-1).
-    BOOL announced = _expected[ProgramOf([process pid]) ?: @""] != nil;
-    if (!announced && (![process isKindOfClass:NSClassFromString(@"FBApplicationProcess")] || (HiddenApp(bundle) && !asked))) {
-        Say(@"process kept off the screen", @{@"process": Short(process), @"why": @"no app, or a hidden one nobody asked for"});
-        return;
-    }
-    if (bundle) [_opened removeObject:bundle];
-    dispatch_async(dispatch_get_main_queue(), ^{ [self host:process]; });
+    BOOL app = [process isKindOfClass:NSClassFromString(@"FBApplicationProcess")], hidden = app && HiddenApp(bundle);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (bundle && self->_remoteAlertWanted[bundle]) {
+            NSString *handleID = self->_remoteAlertWanted[bundle];
+            [self->_remoteAlertWanted removeObjectForKey:bundle];
+            [self hostRemoteAlert:process handleID:handleID];
+            return;
+        }
+        if (bundle && [self->_background containsObject:bundle]) {
+            Say(@"process kept off the screen", Short(process));
+            [self hostInBackground:process];
+            return;
+        }
+        // Only an app comes onto the screen, as on a phone. FrontBoard adds every process that connects to it: daemons that
+        // use its services (liveactivitiesd, chronod), the extensions chronod starts to learn their widgets, and the
+        // system's renderers, hidden apps that FrontBoard starts for a scene another process made (WidgetRenderer_Activities
+        // for a Live Activity's host). Each of them was given a scene as large as the screen: the newest covered the app and
+        // sent it to the background, and the extensions, being on the screen, stayed (studio-demo-8: 30 of them, 3.5 GB in
+        // the device, the News widget's extension in front and Leverans suspended). A hidden app that was asked for comes.
+        BOOL asked = bundle && [self->_opened containsObject:bundle];
+        // An app the shared route starts is a process FrontBoard knows by no bundle (`simctl spawn`), and the Mac names its
+        // program before it starts it (the request "appearance" with a "program"): kept off with the rest, every served
+        // app was, and no launch of the shared route came onto the screen (home-picture-1).
+        BOOL announced = self->_expected[program ?: @""] != nil;
+        if (!announced && (!app || (hidden && !asked))) {
+            Say(@"process kept off the screen", @{@"process": Short(process), @"why": @"no app, or a hidden one nobody asked for"});
+            return;
+        }
+        if (bundle) [self->_opened removeObject:bundle];
+        [self host:process];
+    });
 }
 
 // The actions a request to open an app that runs carries, delivered to its scene as SpringBoard delivers them. Apple's
@@ -2691,7 +2842,7 @@ static void SayProcessRuns(int pid, BOOL runs) {
     });
     dispatch_async(dispatch_get_main_queue(), ^{ SayProcessRuns(key.intValue, NO); });
     dispatch_async(dispatch_get_main_queue(), ^{
-        [self streamOf:key at:0];
+        [self streamOf:key at:0];                    // first: once it returns, no picture of the app is being drawn
         [self->_surfaces removeObjectForKey:key];
         [self->_holders[key] removeFromSuperview];       // the one that was under it shows now
         [self->_holders removeObjectForKey:key];
@@ -2908,8 +3059,10 @@ static void SayProcessRuns(int pid, BOOL runs) {
         if (!_homeBarSurface)
             _homeBarSurface = (__bridge_transfer id)MakeSurface((size_t)lround(shown.bounds.size.width * scale), (size_t)lround(shown.bounds.size.height * scale));
         bar = (__bridge IOSurfaceRef)_homeBarSurface;
+        // A bar with no size, or no memory for its surface, gives none: an answer that says so, not a process that ends.
+        if (!bar) return @{@"error": @"no surface could be made for the home screen's bar"};
         // Cleared first: what the compositor leaves clear of the bar's own layers would otherwise keep the last picture's time.
-        IOSurfaceLock(bar, 0, NULL);
+        if (IOSurfaceLock(bar, 0, NULL) != KERN_SUCCESS) return @{@"error": @"the home screen's bar's surface could not be locked"};
         memset(IOSurfaceGetBaseAddress(bar), 0, IOSurfaceGetBytesPerRow(bar) * IOSurfaceGetHeight(bar));
         IOSurfaceUnlock(bar, 0, NULL);
         if (!DrawLayerInto(bar, [[shown.layer context] contextId], (uint64_t)(uintptr_t)shown.layer, scale,
@@ -2978,21 +3131,33 @@ static void SayProcessRuns(int pid, BOOL runs) {
     return [self stream:key of:layer into:(__bridge IOSurfaceRef)_layerSurfaces[key] scale:scale rate:rate];
 }
 
-// The stream of that name stopped, and how it went; nil when none ran.
+// The stream of that name stopped, and how it went; nil when none ran. A cancelled timer starts no more pictures, but
+// one that is being drawn goes on: the counts are read on the stream's queue behind it, and when this returns nothing of
+// the stream is drawing any more, so that what is taken away after it (processManager:didRemoveProcess:) is not drawn.
 - (NSDictionary *)stopStream:(id)key {
     Stream *running = _streams[key];
     if (!running) return nil;
     dispatch_source_cancel(running->timer);
     [_streams removeObjectForKey:key];
+    __block NSUInteger frames = 0, failed = 0;
+    __block double milliseconds = 0, worst = 0;
+    dispatch_sync(running->queue, ^{
+        frames = running->frames, failed = running->failed, milliseconds = running->milliseconds, worst = running->worst;
+    });
     double seconds = CFAbsoluteTimeGetCurrent() - running->began;
-    return @{@"stopped": @YES, @"frames": @(running->frames), @"failed": @(running->failed), @"seconds": @(round(seconds * 10) / 10),
-             @"aSecond": @(seconds > 0 ? round(running->frames / seconds * 10) / 10 : 0),
-             @"millisecondsEach": @(running->frames ? round(running->milliseconds / running->frames * 100) / 100 : 0),
-             @"worstMilliseconds": @(round(running->worst * 10) / 10), @"megabytes": @(Megabytes())};
+    return @{@"stopped": @YES, @"frames": @(frames), @"failed": @(failed), @"seconds": @(round(seconds * 10) / 10),
+             @"aSecond": @(seconds > 0 ? round(frames / seconds * 10) / 10 : 0),
+             @"millisecondsEach": @(frames ? round(milliseconds / frames * 100) / 100 : 0),
+             @"worstMilliseconds": @(round(worst * 10) / 10), @"megabytes": @(Megabytes())};
 }
 
-- (NSDictionary *)stream:(id)key of:(CALayer *)layer into:(IOSurfaceRef)surface scale:(double)scale rate:(double)rate {
+// The pictures a second a stream is drawn at, at the most: twice a 60 Hz screen's, as a ProMotion screen refreshes. And
+// at the least one every ten seconds, so that the timer's interval is never one of days, or past what it can hold.
+static const double MostPicturesASecond = 120, FewestPicturesASecond = 0.1;
+
+- (NSDictionary *)stream:(id)key of:(CALayer *)layer into:(IOSurfaceRef)surface scale:(double)scale rate:(double)asked {
     UIScreen *screen = UIScreen.mainScreen;
+    double rate = fmin(fmax(asked, FewestPicturesASecond), MostPicturesASecond);     // fmax takes the number over a NaN
     Stream *stream = [Stream new];
     stream->surface = (IOSurfaceRef)CFRetain(surface);
     stream->rate = rate;
@@ -3003,6 +3168,7 @@ static void SayProcessRuns(int pid, BOOL runs) {
     uint64_t name = (uint64_t)(uintptr_t)layer;
     NSString *display = [screen respondsToSelector:@selector(_name)] ? [screen _name] : nil;
     dispatch_queue_t queue = dispatch_queue_create("stream", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+    stream->queue = queue;
     stream->timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, DISPATCH_TIMER_STRICT, queue);
     dispatch_source_set_timer(stream->timer, DISPATCH_TIME_NOW, (uint64_t)(NSEC_PER_SEC / rate), 0);
     dispatch_source_set_event_handler(stream->timer, ^{
@@ -3015,12 +3181,20 @@ static void SayProcessRuns(int pid, BOOL runs) {
     });
     dispatch_resume(stream->timer);
     _streams[key] = stream;
-    return @{@"surface": @(IOSurfaceGetID(stream->surface)), @"width": @(IOSurfaceGetWidth(stream->surface)), @"height": @(IOSurfaceGetHeight(stream->surface)),
-             @"bytesPerRow": @(IOSurfaceGetBytesPerRow(stream->surface)), @"pixels": @"BGRA", @"rate": @(rate)};
+    NSMutableDictionary *answer = [@{@"surface": @(IOSurfaceGetID(stream->surface)), @"width": @(IOSurfaceGetWidth(stream->surface)),
+                                     @"height": @(IOSurfaceGetHeight(stream->surface)), @"bytesPerRow": @(IOSurfaceGetBytesPerRow(stream->surface)),
+                                     @"pixels": @"BGRA", @"rate": @(rate)} mutableCopy];
+    if (rate != asked && isfinite(asked)) answer[@"rateAsked"] = @(asked);         // JSON has no NaN
+    return answer;
 }
 
 // An app's bar as that app wants it. SpringBoard reads the same three things from the scene
-// (SBDeviceApplicationSceneStatusBarStateProvider).
+// (SBDeviceApplicationSceneStatusBarStateProvider), and gives hidden and alpha to two views: hidden to the bar, which
+// hides by taking its own alpha to 0 (-[UIStatusBar_Base _setHidden:animationParameters:]), and the scene's alpha to
+// the bar inside it (-[SBMainDisplaySceneLayoutStatusBarView _applyStatusBarAlpha:toSceneWithIdentifier:], on
+// -[STUIStatusBar_Wrapper statusBar]). An app that hides its bar still says alpha 1, as UIKit says 0 only while it
+// overrides the bar itself (-[UIStatusBarManager _updateAlpha]); given to the bar too, that 1 brought a hidden bar
+// straight back, and an app that hid its bar kept it (statusbar-empty-1).
 - (void)applyStatusBarWishesOf:(NSNumber *)key {
     UIView *bar = _bars[key];
     NSObject *wishes = [_scenes[key] clientSettings];
@@ -3029,7 +3203,9 @@ static void SayProcessRuns(int pid, BOOL runs) {
     NSInteger style = [wishes statusBarModernStyle];
     double alpha = [wishes statusBarAlpha];
     bar.hidden = hidden;
-    bar.alpha = alpha;
+    UIView *inner = [bar respondsToSelector:@selector(statusBar)] ? [bar statusBar] : nil;
+    if ([inner isKindOfClass:UIView.class]) inner.alpha = alpha;
+    else if (!hidden) bar.alpha = alpha;             // with nothing inside, the alpha of a hidden bar would show it
     if ([bar respondsToSelector:@selector(requestResolvedStyle:)]) [bar requestResolvedStyle:style];
     Say(@"status bar wishes", @{@"of": key, @"hidden": @(hidden), @"modernStyle": @(style), @"alpha": @(alpha), @"style": @([wishes statusBarStyle]),
                                 @"defaultStyle": @([wishes defaultStatusBarStyle]), @"partStyles": Short([wishes statusBarPartStyles])});

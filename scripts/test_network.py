@@ -185,6 +185,29 @@ class Device(unittest.TestCase):
         self.assertEqual((alone["_attrapp"]["kind"], alone["_served"]), ("messages", "nobody"))     # nothing came back on it
         self.assertEqual(network_device.summary(har)[0]["messages"], 2)
 
+    def test_the_tasks_cfnetwork_began_are_read_and_those_the_archive_has_no_entry_for_named(self):
+        def said(task, words, at, category="Default", process="Fetch", pid=7):
+            return dict(eventMessage=f"Task <{task}>.<1> {words}", category=category, processImagePath=f"/somewhere/{process}.app/{process}",
+                        processID=pid, timestamp=f"2026-12-09 22:57:{at}+0100")
+        kept, failed, running = "FDA8398F-328A-4D76-9CD4-4C214D1A1B96", "0a2b3c4d-1111-2222-3333-444455556666", "99999999-AAAA-BBBB-CCCC-DDDDEEEEFFFF"
+        resuming = "resuming, timeouts(60.0, 604800.0) qos(0x19) voucher(<OS_voucher: 0x1>) activity(A)"
+        self.log = [said(kept, resuming, "29.900000"),
+                    said(kept, "summary for task success {transaction_duration_ms=12, response_status=200, connection=1}", "30.000000", "Summary"),
+                    said(failed, resuming, "31.000000"),
+                    said(failed, "summary for task failure {transaction_duration_ms=3, response_status=-1}", "31.100000", "Summary"),
+                    said(running, resuming, "32.000000"),
+                    said("12345678-AAAA-BBBB-CCCC-DDDDEEEEFFFF", resuming, "33.000000", process="Other", pid=8),
+                    said("87654321-AAAA-BBBB-CCCC-DDDDEEEEFFFF", resuming, "01.000000"),         # before the flight
+                    dict(eventMessage="Task <not one>.<1> resuming", processImagePath="/somewhere/Fetch.app/Fetch")]
+        since = datetime.datetime.fromisoformat("2026-12-09T22:57:10+01:00").timestamp()
+        begun = network_device.tasks("UDID", app="dev.example.fetch", since=since)
+        self.assertEqual([(each["task"], each.get("ended"), each.get("status")) for each in begun],
+                         [(kept, "success", 200), (failed.upper(), "failure", -1), (running, None, None)])
+        self.assertEqual(begun[0]["process"], dict(name="Fetch", pid=7))
+        unkept = network_device.not_archived(dict(log=dict(entries=[dict(_taskUUID=kept), dict(request={})])), begun)
+        self.assertEqual([each["task"] for each in unkept], [failed.upper(), running])
+        self.assertEqual(datetime.datetime.fromisoformat(unkept[1]["began"]).timestamp(), since + 22)
+
     def test_who_answered(self):
         self.assertEqual(network_device.served(dict(_fetchType="attrapp")), "rule")
         self.assertEqual(network_device.served(dict(_fetchType="Network Load", serverIPAddress="17.0.0.1")), "server")

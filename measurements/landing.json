@@ -1,8 +1,8 @@
 {
- "collected": "2026-12-09",
+ "collected": "2026-12-10",
  "chosen": {
   "costs": "costs-default-1",
-  "shared": "audit-fixes-shared-1"
+  "shared": "statusbar-shared-1"
  },
  "runs": {
   "stock": [
@@ -10223,95 +10223,95 @@
     ]
    },
    {
-    "id": "audit-fixes-shared-1",
-    "date": "2026-12-09",
+    "id": "statusbar-shared-1",
+    "date": "2026-12-10",
     "app": "ThreadingMobile's demo, in each of two devices",
     "state": "Through xcrun simctl: two agents' devices served from one shared device",
     "device": [
      [
       "backboardd",
-      40.5,
+      38.2,
       "ios",
       "daemon"
      ],
      [
       "nanoregistryd",
-      35.3,
+      34.7,
       "ios",
       "daemon"
      ],
      [
       "CoreSimulatorBridge",
-      35.2,
+      34.6,
       "ios",
       "daemon"
      ],
      [
       "ThreadingMobile",
-      30.8,
-      "app"
-     ],
-     [
-      "ThreadingMobile",
-      28.5,
+      27.8,
       "app"
      ],
      [
       "securityd",
-      26.9,
+      25.8,
       "ios",
       "daemon"
      ],
      [
       "systemstatusd",
-      24.4,
+      24.0,
+      "ios",
+      "daemon"
+     ],
+     [
+      "ThreadingMobile",
+      19.3,
+      "app"
+     ],
+     [
+      "runningboardd",
+      16.7,
       "ios",
       "daemon"
      ],
      [
       "SpringBoard (attrapp's home screen)",
-      18.6,
+      16.4,
       "lab"
      ],
      [
-      "runningboardd",
-      17.9,
-      "ios",
-      "daemon"
-     ],
-     [
       "com.apple.datamigrator",
-      15.3,
+      14.3,
       "ios",
       "daemon"
      ],
      [
       "MTLCompilerService",
-      11.6,
+      10.6,
       "ios",
       "daemon"
      ],
      [
       "logd",
-      8.4,
+      7.7,
       "ios",
       "daemon"
      ],
      [
       "logd_helper",
-      7.1,
-      "ios",
-      "daemon"
-     ],
-     [
-      "cfprefsd",
-      7.0,
+      6.8,
       "ios",
       "daemon"
      ],
      [
       "diagnosticd",
-      6.8,
+      6.5,
+      "ios",
+      "daemon"
+     ],
+     [
+      "cfprefsd",
+      6.4,
       "ios",
       "daemon"
      ]
@@ -10319,27 +10319,27 @@
     "mac": [
      [
       "SimRenderServer",
-      91.8,
+      94.8,
       "mac"
      ],
      [
       "SimMetalHost",
-      46.4,
+      32.0,
       "mac"
      ],
      [
       "SimMetalHost",
-      7.6,
+      7.2,
       "mac"
      ],
      [
       "SimMetalHost",
-      7.5,
+      7.2,
       "mac"
      ],
      [
       "launchd_sim",
-      6.3,
+      4.2,
       "mac"
      ]
     ]

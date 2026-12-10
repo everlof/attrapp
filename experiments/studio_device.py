@@ -59,7 +59,7 @@ import time
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-sys.path.insert(0, str(HERE / "audit"))
+sys.path[:0] = [str(HERE / "audit"), str(HERE.parent / "device")]       # the device tool, for studio_page
 import ask_uikit                                    # the runtime, and how a tool runs against it outside a device
 import xctest_device as xctest                      # the lab's devices and how they are booted, weighed and shut down
 

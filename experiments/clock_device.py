@@ -22,9 +22,10 @@
                                             build of experiments/clock/app by `xctest_device.py build`), see what the device
                                             itself does with the time as built, then open the app with build LIBRARY's
                                             library and change the clock a step at a time, and show which replacement moves
-                                            which clock. What the app said after each step, a picture of the screen, the
-                                            app's log and the device's weight go to evidence/LABEL; the device is shut down
-                                            again. URL is fetched over https with the clock a year ahead
+                                            which clock. What the app said after each step, a picture of the screen, what
+                                            the status bar shows (the device's clock, given by its home-screen process),
+                                            the app's log and the device's weight go to evidence/LABEL; the device is shut
+                                            down again. URL is fetched over https with the clock a year ahead
     clock_device.py tests LABEL LIBRARY FIXTURE
                                             the app's UI tests through `xcodebuild test-without-building` in the same
                                             device: one app's time zone from its environment, without the library, and the
@@ -444,13 +445,31 @@ def checked(now, expected, before=None):
     return True
 
 
+def bar_clocks(out):
+    """What the device's home-screen process gave its status bar each time the clock changed (homescreen.m)."""
+    return [detail for _, detail in xctest.tool.said(out / "home.ndjson", "status bar clock")]
+
+
+def bar_shows(bar, app):
+    """Whether the status bar's time, h:mm or hh:mm as the device's language writes it, is the minute of the app's
+    clock (its date, YYYY-MM-DD HH:MM:SS) or the one before, which it was a moment earlier."""
+    shown = re.fullmatch(r"(\d{1,2}):(\d{2})", str((bar or {}).get("time", "")).strip())
+    read = re.match(r"\d{4}-\d{2}-\d{2} (\d{2}):(\d{2})", str((app or {}).get("date", "")))
+    if not shown or not read:
+        return False
+    return (int(read[1]) % 12 * 60 + int(read[2]) - int(shown[1]) % 12 * 60 - int(shown[2])) % 720 in (0, 1)
+
+
 def step(out, udid, bundle, index, planned, record, dylib, limit=40):
     started, words, expected = time.time(), planned.get("words", []), planned["expect"]
     before = (said(udid, bundle) or {}).get("counts", {})
     entry = dict(step=index, words=words, expected=expected, countsBefore=before)
     record.append(entry)
+    bars = len(bar_clocks(out))
     if words:
         entry["set"] = change(udid, words, library=dylib)
+        # The status bar is given the device's clock as the change is posted, a moment before the app reads it.
+        entry["bar"] = bar_clocks(out)[-1] if until(lambda: len(bar_clocks(out)) > bars, 15) else None
     if planned.get("fetch"):
         notifyutil(udid, "-p", FETCH_AGAIN)
     entry["seen"] = until(lambda: checked(said(udid, bundle), expected, before), limit)
@@ -460,8 +479,11 @@ def step(out, udid, bundle, index, planned, record, dylib, limit=40):
     xctest.simctl("io", udid, "screenshot", str(picture), limit=60)
     entry["picture"] = picture.name
     app = entry["app"] or {}
+    if words and "rate" not in words:                # a clock run faster is minutes on by the time the app is read
+        entry["barShows"] = bar_shows(entry["bar"], app)
     say(f"{index} {' '.join(words) or '(waiting)'}: {'seen' if entry['seen'] else 'NOT seen'} in {entry['seconds']} s; "
-        f"{app.get('date')} {app.get('day')}; {app.get('zone')}; {app.get('told')}; {app.get('fetch')}")
+        f"{app.get('date')} {app.get('day')}; {app.get('zone')}; {app.get('told')}; {app.get('fetch')}"
+        + (f"; the status bar {(entry['bar'] or {}).get('time')!r}" if words else ""))
     if planned.get("then"):
         time.sleep(planned["then"])                  # the clock left to run
     return entry
@@ -586,7 +608,10 @@ def run(label, build_label, fixture, fetch=FETCH):
         wall = sorted(name for name in WALL if name != "TimelineView")
         result["matrixAsExpected"] = (rows["none"]["moved"] == [] and rows[",".join(REPLACEMENTS)]["moved"] == wall
                                       and set(MONOTONIC) <= set(rows[",".join(REPLACEMENTS)]["notMoved"]))
-        result["passed"] = all(entry["seen"] for entry in result["withTheLibrary"]) and bool(result["withTheLibrary"]) and result["matrixAsExpected"]
+        # The status bar shows the device's clock, in its time zone, after each change of it.
+        result["barFollows"] = [entry.get("barShows") for entry in result["withTheLibrary"] if "barShows" in entry]
+        result["passed"] = all(entry["seen"] for entry in result["withTheLibrary"]) and bool(result["withTheLibrary"]) and result["matrixAsExpected"] \
+            and bool(result["barFollows"]) and all(result["barFollows"])
     except (AssertionError, subprocess.SubprocessError, OSError, RuntimeError, ValueError, KeyError, TypeError) as error:
         result["stopped"] = f"{type(error).__name__}: {error}"
         say("stopped:", result["stopped"])

@@ -26,7 +26,7 @@ targets:
         UILaunchScreen: {}
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
-        NSMotionUsageDescription: Moves shows the steps, the floors and the activity that the phone counts.
+        NSMotionUsageDescription: Moves shows the steps, the floors and the activity that the phone counts, and how the head turns with AirPods.
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.scratch.simulacrum.moves

@@ -14,8 +14,9 @@
                                             boot the lab's almost-empty device, install FIXTURE's app (a build of
                                             experiments/state/app by `xctest_device.py build`), open it as it is and with
                                             the library, and change the state a step at a time. What the app says after
-                                            each step, a picture of the screen, the app's log and the device's weight go
-                                            to evidence/LABEL; the device is shut down again
+                                            each step, a picture of the screen with the status bar battery's colour
+                                            (yellow in Low Power Mode), the app's log and the device's weight go to
+                                            evidence/LABEL; the device is shut down again
     state_device.py opened LABEL FIXTURE [DEVICE]
                                             boot the lab's almost-empty device (or the lab device named), set a battery,
                                             and open FIXTURE's app as any app is opened, with nothing handed to it: the
@@ -272,6 +273,25 @@ def says(udid, bundle, expected):
     return bool(now) and all(now.get(key, "").startswith(value) for key, value in expected.items())
 
 
+def battery_colour(picture):
+    """What colour the status bar's battery has in a picture of the screen, the bar's last thing at the right: yellow
+    for Low Power Mode, red for a low battery, green for charging, or plain."""
+    from PIL import Image
+    image = Image.open(picture).convert("RGB")
+    counts = dict(yellow=0, red=0, green=0)
+    for x in range(image.width * 4 // 5, image.width):
+        for y in range(int(image.height * 0.06)):
+            r, g, b = image.getpixel((x, y))
+            if r > 200 and g > 150 and b < 100:
+                counts["yellow"] += 1
+            elif r > 200 and g < 100 and b < 100:
+                counts["red"] += 1
+            elif g > 150 and r < 120 and b < 150:
+                counts["green"] += 1
+    colour = max(counts, key=counts.get)
+    return colour if counts[colour] > 50 else "plain"
+
+
 def step(out, udid, bundle, index, words, expected, record):
     started = time.time()
     record.append(entry := dict(words=words, expected=expected, applied=[dict(what=s[0], value=s[1], **apply(udid, s)) for s in parse(words)]))
@@ -281,7 +301,8 @@ def step(out, udid, bundle, index, words, expected, record):
     picture = out / f"step-{index}.png"
     xctest.simctl("io", udid, "screenshot", str(picture), limit=60)
     entry["picture"] = picture.name
-    say(f"{' '.join(words)}: {'seen' if entry['seen'] else 'NOT seen'} in {entry['seconds']} s; {entry['app']}")
+    entry["battery"] = battery_colour(picture) if picture.exists() else None
+    say(f"{' '.join(words)}: {'seen' if entry['seen'] else 'NOT seen'} in {entry['seconds']} s, the battery {entry['battery']}; {entry['app']}")
 
 
 def run(label, build_label, fixture):
@@ -304,6 +325,8 @@ def run(label, build_label, fixture):
         result["deviceBefore"] = current(udid)
         installed = xctest.simctl("install", udid, str(app), limit=300)
         assert installed.returncode == 0, f"install exited {installed.returncode}: {installed.stderr.strip()[:300]}"
+        # An app installed again keeps its Documents: what the last run's app wrote would be read as this one's.
+        (pathlib.Path(xctest.simctl("get_app_container", udid, bundle, "data", limit=60).stdout.strip()) / "Documents/gauges.json").unlink(missing_ok=True)
         # As it is: the Simulator's own UIKit and Foundation, with Low Power Mode turned on and off in the device.
         launched = xctest.simctl("launch", udid, bundle, limit=120)
         assert launched.returncode == 0, f"launch exited {launched.returncode}: {launched.stderr.strip()[:300]}"
@@ -327,7 +350,11 @@ def run(label, build_label, fixture):
         said = xctest.simctl("spawn", udid, "log", "show", "--last", f"{int((time.time() - began) / 60) + 2}m", "--style", "compact",
                              "--predicate", f'process == "{executable}"', limit=600)
         (out / "app-log.txt").write_text(said.stdout[-20_000_000:])
-        result["passed"] = all(entry["seen"] for entry in result["asItIs"] + result["withTheLibrary"])
+        # Low Power Mode turns the status bar's battery yellow, as on a phone (homescreen.m), with a battery of its own
+        # or one that `simctl status_bar` set: green while charging, red at 12 %, yellow in Low Power Mode at any level.
+        result["batteries"] = [entry["battery"] for entry in result["asItIs"] + result["withTheLibrary"]]
+        result["lowPowerYellow"] = result["batteries"] == ["yellow", "plain", "green", "red", "yellow", "yellow", "yellow", "yellow", "green"]
+        result["passed"] = all(entry["seen"] for entry in result["asItIs"] + result["withTheLibrary"]) and result["lowPowerYellow"]
     except (AssertionError, subprocess.SubprocessError, OSError, RuntimeError) as error:
         result["stopped"] = f"{type(error).__name__}: {error}"
         say("stopped:", result["stopped"])

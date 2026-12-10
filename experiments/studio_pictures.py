@@ -22,7 +22,7 @@ import time
 import urllib.request
 
 HERE = pathlib.Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent / "scripts"))
+sys.path[:0] = [str(HERE.parent / "scripts"), str(HERE.parent / "device")]
 import empty_device                                 # a device's surface opened on the Mac, and its processes weighed
 import shared_device                                # how the home-screen process is asked
 import studio_page                                  # the booted device a name stands for

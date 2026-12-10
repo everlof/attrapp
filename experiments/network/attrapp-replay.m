@@ -11,16 +11,25 @@
 // replay's (its originalRequest says 127.0.0.1). Several sockets to one URL are played in the order recorded, and the
 // last one again after that, as requests are.
 //
+// The server's messages come when they came (since 10 December): each as long after the app's message before it as in
+// the recording, and those before the app's first as long after the socket opened, which the archive's entry of the
+// upgrade says (its start and when its answer came, attrapp-answers.m's Opened()); one more than five minutes after
+// that, or before it, is taken for a clock that moved between the two (T51) and comes at once, the later ones keeping
+// their gaps. They come in the recorded order,
+// whatever the app does meanwhile. The server's close, when the recording holds it (attrapp-sockets.m), comes as a close
+// frame with its code and reason, after which the server sends nothing.
+//
 // A task comes from one of three methods of NSURLSession itself, which every session of CFNetwork's loader takes (read
 // on 9 December 2026): webSocketTaskWithURL:, webSocketTaskWithURL:protocols: and webSocketTaskWithRequest:. A
 // session of Network.framework's loader has its own, and is not played.
 //
-// Not played: the timing (the server's messages come at once), a ping from the server, the server's close, and a
-// message that the recording cut at its limit, which comes as cut. The server answers the app's pings itself.
+// Not played: a ping from the server, which the recording does not hold, and a message that the recording cut at its
+// limit, which comes as cut. The server answers the app's pings itself.
 #import <Foundation/Foundation.h>
 #import <Network/Network.h>
 #import <objc/runtime.h>
 #include <os/lock.h>
+#include <time.h>
 
 extern NSArray *AttrappNetworkRecordedSocket(NSURLRequest *request, NSDictionary **played);
 extern void AttrappNetworkWritePlayedSocket(NSURLRequest *request, NSDictionary *rule, NSURLSessionTask *task);
@@ -50,10 +59,13 @@ NSURL *AttrappNetworkSocketURL(id task) {
     return task ? objc_getAssociatedObject(task, Original) : nil;
 }
 
-// One socket's recording, and how far the app has come in it.
+// One socket's recording, how far the app has come in it, and what the server is yet to send. Used on Queue() alone.
 @interface AttrappReplay : NSObject
 @property (nonatomic) NSArray<NSDictionary *> *messages;
 @property (nonatomic) NSUInteger next;
+@property (nonatomic) NSMutableArray<NSArray *> *due;      // [message, when on the uptime clock], in the order to send
+@property (nonatomic) BOOL waiting;                        // for the first of them to be due
+@property (nonatomic) BOOL closed;                         // the server's close has gone
 @end
 
 @implementation AttrappReplay
@@ -63,35 +75,93 @@ static BOOL IsMessage(NSDictionary *line, NSString *type) {
     return [line[@"type"] isEqual:type] && (opcode == 1 || opcode == 2);
 }
 
+static BOOL IsServers(NSDictionary *line) {
+    return IsMessage(line, @"receive") || ([line isKindOfClass:NSDictionary.class] && [line[@"type"] isEqual:@"receive"] && [line[@"opcode"] integerValue] == 8);
+}
+
+static double TimeOf(NSDictionary *line) {
+    return [line isKindOfClass:NSDictionary.class] && [line[@"time"] isKindOfClass:NSNumber.class] ? [line[@"time"] doubleValue] : 0;
+}
+
 // What the server sent from here on, up to the app's next message.
 - (NSArray<NSDictionary *> *)serverSays {
     NSMutableArray *said = [NSMutableArray array];
     for (; self.next < self.messages.count && !IsMessage(self.messages[self.next], @"send"); self.next++)
-        if (IsMessage(self.messages[self.next], @"receive")) [said addObject:self.messages[self.next]];
+        if (IsServers(self.messages[self.next])) [said addObject:self.messages[self.next]];
     return said;
 }
 
 // The app sent a message: the recorded one in its place is passed, whatever it held, and what the server sent after it
-// follows.
-- (NSArray<NSDictionary *> *)appSaid {
-    while (self.next < self.messages.count && !IsMessage(self.messages[self.next++], @"send")) {
+// follows. `sent` is when the recorded one was sent.
+- (NSArray<NSDictionary *> *)appSaid:(double *)sent {
+    *sent = 0;
+    while (self.next < self.messages.count) {
+        NSDictionary *line = self.messages[self.next++];
+        if (IsMessage(line, @"send")) {
+            *sent = TimeOf(line);
+            break;
+        }
     }
     return [self serverSays];
 }
 
+// When the recorded socket opened: the line that the archive put first (attrapp-answers.m), or 0.
+- (double)opened {
+    NSDictionary *first = self.messages.firstObject;
+    return [first[@"type"] isEqual:@"open"] ? TimeOf(first) : 0;
+}
+
 @end
 
-static void Send(nw_connection_t connection, NSArray<NSDictionary *> *messages) {
-    for (NSDictionary *message in messages) {
-        BOOL binary = [message[@"opcode"] integerValue] == 2;
-        NSString *text = [message[@"data"] isKindOfClass:NSString.class] ? message[@"data"] : @"";
-        NSData *data = (binary ? [[NSData alloc] initWithBase64EncodedString:text options:0] : [text dataUsingEncoding:NSUTF8StringEncoding]) ?: [NSData data];
-        nw_protocol_metadata_t metadata = nw_ws_create_metadata(binary ? nw_ws_opcode_binary : nw_ws_opcode_text);
-        nw_content_context_t context = nw_content_context_create("attrapp.network.replay");
-        nw_content_context_set_metadata_for_protocol(context, metadata);
-        dispatch_data_t content = dispatch_data_create(data.bytes, data.length, Queue(), DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-        nw_connection_send(connection, content, context, true, ^(nw_error_t error) {});
+static double Uptime(void) {
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;    // not the wall clock, which T51's library may move
+}
+
+static void Send(nw_connection_t connection, NSDictionary *message, AttrappReplay *replay) {
+    NSInteger opcode = [message[@"opcode"] integerValue];
+    NSString *text = [message[@"data"] isKindOfClass:NSString.class] ? message[@"data"] : @"";
+    NSData *data = (opcode == 2 ? [[NSData alloc] initWithBase64EncodedString:text options:0] : [text dataUsingEncoding:NSUTF8StringEncoding]) ?: [NSData data];
+    nw_protocol_metadata_t metadata = nw_ws_create_metadata(opcode == 8 ? nw_ws_opcode_close : opcode == 2 ? nw_ws_opcode_binary : nw_ws_opcode_text);
+    if (opcode == 8) {
+        NSInteger code = [message[@"_closeCode"] isKindOfClass:NSNumber.class] ? [message[@"_closeCode"] integerValue] : 0;
+        nw_ws_metadata_set_close_code(metadata, code > 0 ? (nw_ws_close_code_t)code : nw_ws_close_code_normal_closure);
+        replay.closed = YES;
+        // The app answers with a close of its own, which ends the connection (Listen); if it does not, this does.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), Queue(), ^{ nw_connection_cancel(connection); });
     }
+    nw_content_context_t context = nw_content_context_create("attrapp.network.replay");
+    nw_content_context_set_metadata_for_protocol(context, metadata);
+    dispatch_data_t content = dispatch_data_create(data.bytes, data.length, Queue(), DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    nw_connection_send(connection, content, context, true, ^(nw_error_t error) {});
+}
+
+// The server's messages that are due, in order, and a wait for the next one.
+static void Pump(nw_connection_t connection, AttrappReplay *replay) {
+    while (replay.due.count && !replay.waiting) {
+        NSArray *first = replay.due.firstObject;
+        double wait = [first[1] doubleValue] - Uptime();
+        if (wait > 0.001) {
+            replay.waiting = YES;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(wait * NSEC_PER_SEC)), Queue(), ^{
+                replay.waiting = NO;
+                Pump(connection, replay);
+            });
+            return;
+        }
+        [replay.due removeObjectAtIndex:0];
+        if (!replay.closed) Send(connection, first[0], replay);
+    }
+}
+
+// Messages the server sent after a moment of the recording, `then`, due as long after now. With no moment, or one that
+// a moved clock makes more than five minutes from the first of them or after it, they are timed from the first.
+static void Schedule(nw_connection_t connection, AttrappReplay *replay, NSArray<NSDictionary *> *messages, double then) {
+    if (!messages.count) return;
+    double first = TimeOf(messages.firstObject);
+    if (then <= 0 || first < then || first - then > 300) then = first;
+    double now = Uptime();
+    for (NSDictionary *message in messages) [replay.due addObject:@[message, @(now + MAX(0, TimeOf(message) - then))]];
+    Pump(connection, replay);
 }
 
 static void Listen(nw_connection_t connection, AttrappReplay *replay) {
@@ -103,7 +173,11 @@ static void Listen(nw_connection_t connection, AttrappReplay *replay) {
             nw_connection_cancel(connection);
             return;
         }
-        if (opcode == nw_ws_opcode_text || opcode == nw_ws_opcode_binary) Send(connection, [replay appSaid]);
+        if (opcode == nw_ws_opcode_text || opcode == nw_ws_opcode_binary) {
+            double sent;
+            NSArray *said = [replay appSaid:&sent];
+            Schedule(connection, replay, said, sent);
+        }
         Listen(connection, replay);
     });
 }
@@ -135,7 +209,7 @@ static uint16_t Serve(AttrappReplay *replay) {
                 return;
             }
             if (state != nw_connection_state_ready) return;
-            Send(connection, [replay serverSays]);
+            Schedule(connection, replay, [replay serverSays], [replay opened]);
             Listen(connection, replay);
         });
         nw_connection_start(connection);
@@ -159,6 +233,7 @@ static NSURLSessionWebSocketTask *Played(NSURLRequest *request, NSURLSessionWebS
     if (!messages) return nil;
     AttrappReplay *replay = [AttrappReplay new];
     replay.messages = messages;
+    replay.due = [NSMutableArray array];
     uint16_t port = Serve(replay);
     if (!port) {
         NSLog(@"attrapp-network: the recorded web socket to %@ could not be played: no server on the loopback", request.URL.absoluteString);

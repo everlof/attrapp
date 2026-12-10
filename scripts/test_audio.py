@@ -9,6 +9,7 @@ import array
 import json
 import math
 import pathlib
+import plistlib
 import random
 import struct
 import subprocess
@@ -63,6 +64,40 @@ class Words(unittest.TestCase):
         self.assertEqual(audio_device.parse(["played"]), ("played", False))
         self.assertEqual(audio_device.parse(["played", "--last"]), ("played", True))
         self.assertEqual(audio_device.parse([]), ("show", None))
+
+    def test_an_interruption_and_its_end(self):
+        self.assertEqual(audio_device.parse(["interrupt"]), ("interrupt", dict(interrupted=True, reason=0)))
+        self.assertEqual(audio_device.parse(["interrupt", "--reason", "mic-muted"]), ("interrupt", dict(interrupted=True, reason=2)))
+        self.assertEqual(audio_device.parse(["interrupt", "--reason", "route-disconnected"]), ("interrupt", dict(interrupted=True, reason=4)))
+        self.assertEqual(audio_device.parse(["interrupt", "--reason", "7"]), ("interrupt", dict(interrupted=True, reason=7)))
+        self.assertEqual(audio_device.parse(["interrupt", "end"]), ("interrupt", dict(interrupted=False, resume=False)))
+        self.assertEqual(audio_device.parse(["interrupt", "end", "--resume"]), ("interrupt", dict(interrupted=False, resume=True)))
+        for words in (["interrupt", "now"], ["interrupt", "--reason"], ["interrupt", "--reason", "call"], ["interrupt", "end", "--now"],
+                      ["interrupt", "--reason", "default", "end"]):
+            with self.assertRaises(ValueError, msg=words):
+                audio_device.parse(words)
+
+    def test_the_volume_and_the_silent_switch(self):
+        self.assertEqual(audio_device.parse(["volume", "30"]), ("volume", 30))
+        self.assertEqual(audio_device.parse(["volume", "0"]), ("volume", 0))
+        self.assertEqual(audio_device.parse(["volume", "100"]), ("volume", 100))
+        self.assertEqual(audio_device.parse(["silent", "on"]), ("silent", True))
+        self.assertEqual(audio_device.parse(["silent", "off"]), ("silent", False))
+        for words in (["volume"], ["volume", "101"], ["volume", "0.5"], ["volume", "-1"], ["volume", "30", "40"], ["silent"], ["silent", "yes"]):
+            with self.assertRaises(ValueError, msg=words):
+                audio_device.parse(words)
+
+    def test_headphones_in_and_out(self):
+        self.assertEqual(audio_device.parse(["headphones", "wired"]), ("headphones", dict(kind="wired")))
+        self.assertEqual(audio_device.parse(["headphones", "on"]), ("headphones", dict(kind="wired")))
+        self.assertEqual(audio_device.parse(["headphones", "bluetooth"]), ("headphones", dict(kind="bluetooth", name="AirPods")))
+        self.assertEqual(audio_device.parse(["headphones", "bluetooth", "--name", "Kitchen Speaker"]),
+                         ("headphones", dict(kind="bluetooth", name="Kitchen Speaker")))
+        self.assertEqual(audio_device.parse(["headphones", "off"]), ("headphones", None))
+        for words in (["headphones"], ["headphones", "on", "off"], ["headphones", "bluetooth", "--name"], ["headphones", "bluetooth", "--name", " "],
+                      ["headphones", "bluetooth", "AirPods"], ["headphones", "wired", "--name", "A"], ["headphones", "usb"]):
+            with self.assertRaises(ValueError, msg=words):
+                audio_device.parse(words)
 
     def test_refuses_what_it_does_not_know(self):
         for words in (["hear"], ["hear", "tone"], ["hear", "tone", "x"], ["hear", "tone", "0"], ["hear", "tone", "24000"],
@@ -164,6 +199,13 @@ class Described(unittest.TestCase):
         self.assertLess(said["tonal"], 0.5)
         self.assertAlmostEqual(said["mainPitch"], 150, delta=3)
 
+    def test_the_level_of_one_frequency_in_a_mix(self):
+        mixed = [a + b for a, b in zip(tone(523.25, 0.5, peak=0.25), tone(784, 0.5, peak=0.25))]
+        for frequency in (523.25, 784):
+            self.assertAlmostEqual(audio_device.level_at(mixed, 48000, frequency), -15.1, delta=1.5)
+        self.assertLess(audio_device.level_at(mixed, 48000, 1500), -60)
+        self.assertEqual(audio_device.level_at([0.5], 48000, 440), -200.0)
+
     def test_float_samples_and_a_header_that_lags_behind_the_file(self):
         said = audio_device.describe(wav(self.folder / "growing.wav", tone(440, 1.0), floats=True, header_frames=100))
         self.assertEqual(said["seconds"], 1.0)
@@ -239,6 +281,92 @@ class Device(unittest.TestCase):
         self.assertEqual(result["libraryInApps"], True)
         self.assertNotIn("library", result)
 
+    def test_an_interruption_is_written_whole_and_puts_the_library_into_apps(self):
+        result = audio_device.change("UDID", ["interrupt", "--reason", "mic-muted"])
+        said = json.loads((self.home() / "session.json").read_text())
+        self.assertEqual({key: said[key] for key in ("interrupted", "reason")}, dict(interrupted=True, reason=2))
+        self.assertTrue(result["audio"].startswith("interrupted since "), result["audio"])
+        self.assertTrue(result["audio"].endswith(", mic-muted"), result["audio"])
+        self.assertEqual(self.links, [("UDID", None)])
+        self.assertFalse((self.home() / "session.json.new").exists())
+        result = audio_device.change("UDID", ["interrupt", "end", "--resume"])
+        said = json.loads((self.home() / "session.json").read_text())
+        self.assertEqual({key: said[key] for key in ("interrupted", "resume")}, dict(interrupted=False, resume=True))
+        self.assertEqual(result["audio"], "not interrupted, the last interruption ended saying to resume")
+        self.assertEqual(audio_device.change("UDID", [])["audio"], "not interrupted, the last interruption ended saying to resume")
+        self.assertEqual(self.calls, [])
+
+    def test_headphones_are_written_whole_and_put_the_library_into_apps(self):
+        self.assertEqual(audio_device.change("UDID", [])["headphones"], "out")
+        result = audio_device.change("UDID", ["headphones", "on"])
+        said = json.loads((self.home() / "route.json").read_text())
+        self.assertEqual({key: said[key] for key in ("headphones", "kind")}, dict(headphones=True, kind="wired"))
+        self.assertFalse((self.home() / "route.json.new").exists())
+        self.assertEqual(result["headphones"], "wired")
+        self.assertEqual(self.links, [("UDID", None)])
+        self.assertEqual(audio_device.change("UDID", [])["headphones"], "wired")
+        self.assertEqual(audio_device.change("UDID", ["headphones", "bluetooth", "--name", "Ears"])["headphones"], "Bluetooth, Ears")
+        said = json.loads((self.home() / "route.json").read_text())
+        self.assertEqual({key: said[key] for key in ("headphones", "kind", "name")}, dict(headphones=True, kind="bluetooth", name="Ears"))
+        self.assertEqual(audio_device.change("UDID", ["headphones", "off"])["headphones"], "out")
+        self.assertEqual(json.loads((self.home() / "route.json").read_text())["headphones"], False)
+        self.assertEqual(self.calls, [])
+
+    def test_headphones_written_before_their_kind_was_are_wired(self):
+        self.home().mkdir(parents=True)
+        (self.home() / "route.json").write_text('{"headphones": true}')
+        self.assertEqual(audio_device.plugged(self.home()), dict(kind="wired"))
+        (self.home() / "route.json").write_text('{"headphones": true, "kind": "bluetooth"}')
+        self.assertEqual(audio_device.plugged(self.home()), dict(kind="bluetooth", name="AirPods"))
+        (self.home() / "route.json").write_text('[true]')
+        self.assertIsNone(audio_device.plugged(self.home()))
+
+    def bridge(self, *arguments, limit=300):
+        """simctl as a running device whose CoreSimulatorBridge writes the notify states it is given into its audio
+        settings, as it does with SpringBoard's."""
+        self.calls.append(arguments)
+        if arguments[:3] == ("spawn", "UDID", "notifyutil"):
+            key, value = arguments[4], int(arguments[5])
+            path = pathlib.Path(self.scratch.name) / "UDID" / audio_device.SETTINGS
+            now = plistlib.loads(path.read_bytes()) if path.exists() else dict(sim_volume=60, sim_ringer_state=1)
+            now["sim_volume" if key == audio_device.VOLUME_STATE else "sim_ringer_state"] = value
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(plistlib.dumps(now))
+        return subprocess.CompletedProcess([], 0, "", "")
+
+    def test_the_volume_and_the_silent_switch_are_posted_as_springboard_posts_them(self):
+        with mock.patch.object(audio_device.xctest, "SIMULATORS", pathlib.Path(self.scratch.name)), \
+                mock.patch.object(audio_device.xctest, "simctl", mock.Mock(side_effect=self.bridge)):
+            result = audio_device.change("UDID", ["volume", "30"])
+            self.assertEqual(self.calls[-1], ("spawn", "UDID", "notifyutil", "-s", "com.apple.springboard.volumestate", "30",
+                                              "-p", "com.apple.springboard.volumestate"))
+            self.assertTrue(result["written"])
+            self.assertEqual((result["volume"], result["silent"]), (30, "off"))
+            result = audio_device.change("UDID", ["silent", "on"])
+            self.assertEqual(self.calls[-1][4:6], ("com.apple.springboard.ringerstate", "0"))
+            self.assertEqual((result["volume"], result["silent"]), (30, "on"))
+            self.assertEqual(audio_device.change("UDID", ["silent", "off"])["silent"], "off")
+            self.assertEqual(audio_device.change("UDID", [])["volume"], 30)
+        self.assertEqual(len(self.links), 3)
+
+    def test_a_device_that_does_not_run_has_no_volume_to_set(self):
+        with mock.patch.object(audio_device, "find", lambda device: ("UDID", "Shutdown")):
+            with self.assertRaises(ValueError):
+                audio_device.change("UDID", ["volume", "30"])
+            with self.assertRaises(ValueError):
+                audio_device.change("UDID", ["silent", "on"])
+        self.assertEqual((self.calls, self.links), ([], []))
+
+    def test_a_setting_the_device_did_not_write_is_said_to_be_unwritten(self):
+        with mock.patch.object(audio_device.xctest, "SIMULATORS", pathlib.Path(self.scratch.name)), \
+                mock.patch.object(audio_device, "until", lambda test, limit, step=0.5: test()):
+            result = audio_device.change("UDID", ["volume", "30"])
+        self.assertFalse(result["written"])
+        self.assertNotIn("volume", result)
+
+    def test_with_nothing_set_the_audio_is_not_interrupted(self):
+        self.assertEqual(audio_device.change("UDID", [])["audio"], "not interrupted")
+
     def test_played_describes_each_recording_or_the_last(self):
         self.home().mkdir(parents=True)
         first = wav(self.home() / "played-Ears-20261209-050000-1-1.wav", tone(440, 0.5))
@@ -260,7 +388,8 @@ class Command(unittest.TestCase):
         sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
         import simulacrum
         for given in (["hear", "noise", "-20"], ["hear", "file", "song.m4a", "-6", "--once"], ["hear", "say", "Hello there", "--voice", "Daniel"],
-                      ["played", "--last"]):
+                      ["played", "--last"], ["interrupt", "--reason", "mic-muted"], ["interrupt", "end", "--resume"], ["volume", "30"],
+                      ["silent", "on"], ["headphones", "off"], ["headphones", "bluetooth", "--name", "Ears"]):
             self.assertEqual(simulacrum.arguments(["audio", "SIMULACRUM AUDIO", *given]).what, given)
         self.assertEqual(simulacrum.arguments(["audio", "SIMULACRUM AUDIO"]).what, [])
 

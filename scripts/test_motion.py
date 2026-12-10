@@ -38,9 +38,15 @@ class Words(unittest.TestCase):
     def test_play_takes_a_file_and_may_loop(self):
         self.assertEqual(motion_device.parse(["play", "walk.json", "--loop", "still"]), [("play", ("walk.json", True)), ("gait", ("still", 0, 0.0))])
 
+    def test_the_headphones_words(self):
+        self.assertEqual(motion_device.parse(["headphones", "headphones", "right", "headphones", "off", "head", "20", "head", "-10", "5", "30",
+                                              "nod", "head-shake", "still"]),
+                         [("headphones", "left"), ("headphones", "right"), ("headphones", "off"), ("head", (20.0, 0.0, 0.0)), ("head", (-10.0, 5.0, 30.0)),
+                          ("gesture", "nod"), ("gesture", "shake"), ("gait", ("still", 0, 0.0))])
+
     def test_refuses_what_it_does_not_know(self):
         for words in (["tilt"], ["tilt", "95"], ["tilt", "x"], ["turn"], ["steps", "-1"], ["steps", "2.5"], ["floors", "-1"], ["drive", "--pace", "50"],
-                      ["walk", "--pace", "0"], ["play"], ["jump"], ["height", "nan"]):
+                      ["walk", "--pace", "0"], ["play"], ["jump"], ["height", "nan"], ["head"], ["head", "100"], ["head", "0", "0", "200"]):
             with self.assertRaises(ValueError, msg=words):
                 motion_device.parse(words)
 
@@ -94,6 +100,20 @@ class Motion(unittest.TestCase):
         self.assertIsNone(self.apply(None, ["shake"], 1000))
         motion = self.apply(self.apply(None, ["flat"], 1000), ["shake"], 1001)
         self.assertEqual(motion["shake"], dict(at=1001, seconds=motion_device.SHAKE_SECONDS))
+
+    def test_headphones_are_put_on_and_taken_off_with_the_heads_pose_kept(self):
+        motion = self.apply(None, ["head", "10", "0", "-20"], 1000)
+        self.assertEqual(motion["headphones"], dict(connected=False, location="left", pose=dict(pitch=10.0, roll=0.0, yaw=-20.0)))
+        motion = self.apply(motion, ["headphones", "right"], 1001)
+        self.assertEqual((motion["headphones"]["connected"], motion["headphones"]["location"], motion["headphones"]["since"]), (True, "right", 1001))
+        motion = self.apply(motion, ["nod"], 1002)
+        self.assertEqual(motion["headphones"]["gesture"], dict(kind="nod", at=1002, seconds=motion_device.GESTURE_SECONDS))
+        motion = self.apply(motion, ["headphones", "off"], 1003)
+        self.assertEqual((motion["headphones"]["connected"], motion["headphones"]["location"], motion["headphones"]["pose"]["yaw"]), (False, "right", -20.0))
+        self.assertEqual(motion_device.describe(motion, 1004)["headphones"], dict(on=False, sensors="right", head=dict(pitch=10.0, roll=0.0, yaw=-20.0)))
+        later = motion_device.shifted(motion, 100)
+        self.assertEqual((later["headphones"]["since"], later["headphones"]["gesture"]["at"]), (1103, 1102))     # taken off at 1003
+        self.assertNotIn("headphones", motion_device.describe(self.apply(None, ["flat"], 1000), 1000))
 
     def test_none_takes_the_motion_away(self):
         self.assertIsNone(self.apply(None, ["walk", "none"], 1000))

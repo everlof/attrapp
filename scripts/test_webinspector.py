@@ -530,6 +530,9 @@ class Host(unittest.TestCase):
             self.assertEqual((answered["_served"], answered["response"]["content"]["text"]), ("rule", '{"said": "from the Mac"}'))
             self.assertEqual(served["style.css?round=3"]["_served"], "server")
             self.assertEqual(served["pixel.png?round=3"]["_error"]["domain"], "InspectorNetworkAgent")
+            failed = json.loads((self.home / "web" / "failed.json").read_text())["failures"]
+            self.assertEqual([(each["url"], each["error"], each["sentTo"]) for each in failed],
+                             [("http://127.0.0.1:5860/web/pixel.png?round=3", "offline", None)])
             self.assertEqual(len((self.home / "web.ndjson").read_text().splitlines()), 3)
             answered_command = next(params for method, params in self.relay.commands if method == "Network.interceptRequestWithResponse")
             self.assertEqual(base64.b64decode(answered_command["content"]), b'{"said": "from a rule"}')
@@ -538,6 +541,31 @@ class Host(unittest.TestCase):
             host.close()
         self.assertFalse((self.home / "web" / "ready-42").exists())
         self.assertFalse((self.home / "web" / "host.json").exists())
+        self.assertFalse((self.home / "web" / "failed.json").exists())
+
+    def test_the_failures_given_are_written_down_newest_last_and_not_for_long(self):
+        host = wi.Host("UDID", errors="inspector", path=str(self.folder / "r.sock"), keep_log=False)
+        try:
+            host.failed = [dict(url="http://old.example/", error="offline", sentTo=None, at=time.time() - wi.FAILURES_KEPT - 1)]
+            host.note_failure("http://example.com/a", dict(do="rewrite", url="http://127.0.0.1:9/a", error="refused"))
+            for number in range(wi.FAILURES_MAX + 5):
+                host.note_failure(f"http://example.com/{number}", dict(do="fail", error="timeout", errorType="Timeout"))
+            failed = json.loads((self.home / "web" / "failed.json").read_text())["failures"]
+            self.assertEqual(len(failed), wi.FAILURES_MAX)
+            self.assertEqual((failed[-1]["url"], failed[-1]["error"], failed[-1]["sentTo"]), (f"http://example.com/{wi.FAILURES_MAX + 4}", "timeout", None))
+            self.assertNotIn("http://old.example/", [each["url"] for each in failed])
+            self.assertEqual(list(self.home.glob("web/.failed-*")), [])
+        finally:
+            host.close()
+
+    def test_a_request_sent_elsewhere_is_written_down_with_the_place(self):
+        host = wi.Host("UDID", errors="inspector", path=str(self.folder / "r.sock"), keep_log=False)
+        try:
+            host.note_failure("http://example.com/a?b=1", dict(do="rewrite", url="http://127.0.0.1:9/a?b=1", error="refused", after=0.0))
+            failed = json.loads((self.home / "web" / "failed.json").read_text())["failures"]
+            self.assertEqual([(each["url"], each["error"], each["sentTo"]) for each in failed], [("http://example.com/a?b=1", "refused", "http://127.0.0.1:9/a?b=1")])
+        finally:
+            host.close()
 
     def test_rules_that_change_change_what_stops(self):
         host = wi.Host("UDID", errors="inspector", path=str(self.folder / "r.sock"), keep_log=False)

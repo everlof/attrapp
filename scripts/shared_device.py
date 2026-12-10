@@ -2,14 +2,14 @@
 
 A device that an agent boots stays shut down in CoreSimulator. Its apps run in a device of the lab's own,
 "SIMULACRUM SHARED": booted with Apple's compositor, a few small daemons and the lab's home-screen process
-(experiments/audit/homescreen.m), and nothing else of iOS. That device is what costs, about 0.3 GB before
+(device/homescreen.m), and nothing else of iOS. That device is what costs, about 0.3 GB before
 any app runs, and every device served from it shares it: each app is started from a folder of its own with
 a home of its own, so two devices can hold the same app, and a picture of an app is taken whether it is
 in front on the one real screen or not. TODO.md T31 and T32 have how that was found.
 
 This file is the host only: bringing it up and down, starting and ending a program in it, and asking its
 home-screen process. Which simctl command does what with it is in simctl.py. How such a device is booted
-is experiments/empty_device.py's knowledge, and that file is loaded from here when the host has to come up.
+is device/empty_device.py's knowledge, and that file is loaded from here when the host has to come up.
 """
 from contextlib import contextmanager
 import ctypes
@@ -19,6 +19,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import shutil
 import signal
 import socket
 import subprocess
@@ -55,8 +56,8 @@ class Down(Exception):
 
 
 def lab():
-    """experiments/empty_device.py: the jobs such a device is booted with and how its home-screen process is built."""
-    folder = str(ROOT / "experiments")
+    """device/empty_device.py: the jobs such a device is booted with and how its home-screen process is built."""
+    folder = str(ROOT / "device")
     if folder not in sys.path:
         sys.path.insert(0, folder)
     import empty_device
@@ -154,7 +155,7 @@ def find(model=MODEL):
 def home_screen(tool):
     """The home-screen process, built once for each state of its source: a build is never written over."""
     shapes = json.dumps(tool.display_shapes(), sort_keys=True).encode()
-    mark = hashlib.sha256((ROOT / "experiments/audit/homescreen.m").read_bytes() + Path(tool.__file__).read_bytes() + shapes).hexdigest()[:12]
+    mark = hashlib.sha256((ROOT / "device/homescreen.m").read_bytes() + Path(tool.__file__).read_bytes() + shapes).hexdigest()[:12]
     folder = ROOT / "build" / f"homescreen-shared-{mark}"
     if not (folder / "SpringBoard").exists():
         # Built beside its place and moved there whole, so that a build that was cut short is never taken for one.
@@ -163,8 +164,9 @@ def home_screen(tool):
         try:
             mine.rename(folder)
         except OSError:
-            if not (folder / "SpringBoard").exists():    # else another call built it meanwhile, and ours stays beside it unused
+            if not (folder / "SpringBoard").exists():
                 raise
+            shutil.rmtree(mine, ignore_errors=True)    # another call built it meanwhile: ours, which nothing has run, goes
     return folder / "SpringBoard"
 
 
@@ -194,7 +196,7 @@ def up(status_bar=True, log=True, heavy=HEAVY, model=MODEL):
             return host
         time.sleep(1)
     # Not up; or up with no home-screen process that answers, and then nothing in it can be shown: boot it anew.
-    tool, started = lab(), time.time()
+    tool, started = lab(), time.monotonic()     # a clock that the Mac's sleep and NTP do not move
     folder(model).mkdir(parents=True, exist_ok=True)
     (folder(model) / "host.json").unlink(missing_ok=True)
     udid, state = find(model)
@@ -230,8 +232,8 @@ def up(status_bar=True, log=True, heavy=HEAVY, model=MODEL):
     if "com.apple.CoreSimulator.bridge" not in tool.jobs(udid):
         # CoreSimulator writes its own jobs into a device when it first boots: once with everything off.
         boot(set())
-        until = time.time() + 120
-        while time.time() < until and "com.apple.CoreSimulator.bridge" not in tool.jobs(udid):
+        until = time.monotonic() + 120
+        while time.monotonic() < until and "com.apple.CoreSimulator.bridge" not in tool.jobs(udid):
             time.sleep(1)
         simctl("shutdown", udid)
     known, run = boot(keep)
@@ -242,8 +244,8 @@ def up(status_bar=True, log=True, heavy=HEAVY, model=MODEL):
         raise Down(f"simctl boot of {HOSTS[model]} exited {run.returncode}: {run.stderr.strip()[:300]}")
     host = dict(udid=udid, name=HOSTS[model], model=model, since=time.time(), socket=str(requests), program=str(program), job=str(job),
                 statusBar=bool(status_bar), log=bool(log), heavy=heavy, made=made)
-    until = time.time() + 300                    # a new device migrates its data at its first boot
-    while time.time() < until and not (tool.said(said, "root window") and answers(host)):
+    until = time.monotonic() + 300                    # a new device migrates its data at its first boot
+    while time.monotonic() < until and not (tool.said(said, "root window") and answers(host)):
         if len(tool.said(said, "start")) > 2:    # launchd starts a job again when it has stopped
             lines = [line for line in errors.read_text(errors="replace").splitlines() if not line.startswith("objc[")]
             simctl("shutdown", udid)
@@ -251,16 +253,16 @@ def up(status_bar=True, log=True, heavy=HEAVY, model=MODEL):
         time.sleep(0.5)
     if not answers(host):
         simctl("shutdown", udid)
-        raise Down(f"the home-screen process of {HOSTS[model]} did not come up in {time.time() - started:.0f} s; it got as far as: " +
+        raise Down(f"the home-screen process of {HOSTS[model]} did not come up in {time.monotonic() - started:.0f} s; it got as far as: " +
                    ", ".join(step for step, _ in tool.said(said))[-300:])
     # `standing` goes by CoreSimulator's own record of the device, so that has to say booted before anybody asks.
-    until = time.time() + 60
-    while time.time() < until and not booted(udid):
+    until = time.monotonic() + 60
+    while time.monotonic() < until and not booted(udid):
         time.sleep(0.2)
     if not booted(udid):
         simctl("shutdown", udid)
         raise Down(f"{HOSTS[model]} runs, and CoreSimulator's record of it ({SIMULATORS / udid / 'device.plist'}) does not say booted")
-    host["seconds"] = round(time.time() - started, 1)
+    host["seconds"] = round(time.monotonic() - started, 1)
     temporary = folder(model) / "host.json.tmp"
     temporary.write_text(json.dumps(host, indent=2) + "\n")
     temporary.replace(folder(model) / "host.json")

@@ -6,6 +6,7 @@ import os
 import pathlib
 import plistlib
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -25,6 +26,9 @@ CLIENT_ADDED = f"Dec  9 15:23:43 Mac com.apple.CoreSimulator.simctl[777] <Debug>
 BOOT = f"Dec  9 15:24:00 Mac com.apple.dt.xcodebuild[900] <Debug>: Boot requested: Hints ({UDID}, iOS 27.2, Shutdown) Options: {{"
 SERVICE_BOOT = f"Dec  9 15:24:00 Mac CoreSimulatorService[10668] <Debug>: Boot requested: Hints ({UDID}, iOS 27.2, Shutdown) Options: {{"
 DELETED = f"Dec  9 16:00:00 Mac CoreSimulatorService[10668] <Debug>: Delete device request: {UDID}"
+PEER = f"Dec  9 23:15:13 Mac CoreSimulatorService[10668] <Debug>: Received request for device {UDID} from peer {{peer}}: {{action}}"
+SHUTDOWN = f"Dec  9 23:15:13 Mac com.apple.CoreSimulator.simctl[501] <Debug>: Shutdown requested: Hints ({UDID}, iOS 27.2, Booted)"
+SERVICE_SHUTDOWN = f"Dec  9 23:15:13 Mac CoreSimulatorService[10668] <Debug>: Shutdown requested: Hints ({UDID}, iOS 27.2, Booted)"
 APP = dict(pid=400, name="Threading", program="/Applications/Threading.app/Contents/MacOS/Threading")
 SIMCTL = dict(pid=501, name="simctl", program="/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/Resources/bin/simctl")
 
@@ -109,6 +113,23 @@ class Following(unittest.TestCase):
         [record] = self.written
         self.assertEqual((record["event"], record["by"], record["pid"], record["why"], record["level"]),
                          ("boot", "com.apple.dt.xcodebuild", 900, "xcodebuild", "whole"))
+
+    def test_a_shutdown_only_the_service_names_the_asker_of_is_written_down_when_its_wait_is_over(self):
+        # DeviceHub quitting: CoreDevice's service asks for every booted device, and writes no line of its own.
+        self.feed(PEER.format(peer="CoreDeviceService[8308]", action="device_shutdown"), SERVICE_SHUTDOWN)
+        self.assertEqual(self.written, [])
+        self.recorder.settle(time.time() + recorder.PEER_WAIT)
+        [record] = self.written
+        self.assertEqual((record["event"], record["name"], record["by"], record["pid"], record["why"], record["through"]),
+                         ("shutdown", "Hints", "CoreDeviceService", 8308, "coreDevice", False))
+
+    def test_a_shutdown_whose_asker_wrote_its_own_line_is_written_down_once(self):
+        for lines in ((PEER.format(peer="simctl[501]", action="device_shutdown"), SHUTDOWN),
+                      (SHUTDOWN, PEER.format(peer="simctl[501]", action="device_shutdown"))):
+            self.written.clear()
+            self.feed(*lines)
+            self.recorder.settle(time.time() + recorder.PEER_WAIT)
+            self.assertEqual([(record["event"], record["by"]) for record in self.written], [("shutdown", "com.apple.CoreSimulator.simctl")])
 
     def test_a_delete_keeps_the_name_of_a_device_it_saw(self):
         self.feed(SENT, ASKED, ADDED, DELETED)
@@ -350,6 +371,45 @@ class Job(unittest.TestCase):
                     self.assertEqual(recorder.sync()["job"], False)
                 self.assertFalse(recorder.plist_path().exists())
 
+
+class Ending(unittest.TestCase):
+    """launchd ends the recorder with SIGTERM: where it was is kept when every line it read was followed, else the last
+    beat's place stands, so that a line is read twice rather than lost."""
+
+    def ended(self, raising_on):
+        kept, lines = [], [b"one", b"two"]
+
+        class Tail:
+            def __init__(self, *_):
+                pass
+
+            def lines(self):
+                if raising_on == "read":
+                    raise SystemExit(0)
+                return lines
+
+            def position(self):
+                return (7, 42)
+
+            def wait(self, _):
+                raise SystemExit(0)
+
+        line = mock.Mock(side_effect=SystemExit(0)) if raising_on == "line" else mock.Mock()
+        with mock.patch.object(recorder, "Tail", Tail), mock.patch.object(recorder, "keep", side_effect=kept.append), \
+                mock.patch.object(recorder, "state", return_value={}), mock.patch.object(recorder, "sources", return_value=[]), \
+                mock.patch.object(recorder, "KEYS", [b"o"]), mock.patch.object(recorder.Recorder, "line", line), \
+                mock.patch.object(recorder.signal, "signal") as handler, mock.patch.dict("sys.modules", {"shared_device": None}):
+            with self.assertRaises(SystemExit):
+                recorder.run()
+        handler.assert_called_once()
+        return kept
+
+    def test_where_it_was_is_kept_when_every_line_read_was_followed(self):
+        kept = self.ended("wait")
+        self.assertEqual((kept[-1]["inode"], kept[-1]["offset"], kept[-1]["lines"]), (7, 42, 2))
+
+    def test_the_last_beats_place_stands_when_it_was_ended_in_the_middle_of_its_lines(self):
+        self.assertEqual(self.ended("line"), [])                  # nothing past what the last beat kept
 
 if __name__ == "__main__":
     unittest.main()

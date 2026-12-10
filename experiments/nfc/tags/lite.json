@@ -1,0 +1,9 @@
+{
+ "name": "lite",
+ "about": "A FeliCa sticker (NFC-F) holding a link and a text as an NFC Forum type 3 tag holds them, as FeliCa Lite-S stickers made for NDEF do: the system 12FC, whose service 0009 is read and written without a key and 000B only read, the same 14 blocks; block 0 is the attribute information block (version 1.0, four blocks read at once and one written, 13 blocks for the message, its length and a sum), the message from block 1 on. Its bytes are made up.",
+ "type": "felica",
+ "identifier": "012E4C0A1B2C3D4E",
+ "pmm": "00F1000000014300",
+ "records": [{"url": "https://example.com/lite"}, {"text": "Type 3"}],
+ "blockCount": 14
+}

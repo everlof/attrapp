@@ -4,7 +4,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { digest, line, wrong } from "./report.js";
+import { createHmac } from "node:crypto";
+import { bundled, opened, post, week, wrong } from "./report.js";
 import worker from "./worker.js";
 
 // A report as `attrapp health --report` makes one; a file given as ATTRAPP_REPORT is used instead, to try a real one.
@@ -40,14 +41,43 @@ test("what is not a report of attrapp's is refused", () => {
   }
 });
 
-test("Slack's line and the week's message hold the report's words and numbers", () => {
-  assert.equal(line(made()), "*attrapp* f0adad9 of 2026-12-09, updates itself · MacBookPro18,2 64 GB macOS 26.7.2 Xcode 27.2 · "
-    + "412 simctl calls in 7 days, 38 devices made light, 1 faults of attrapp's own · agents claude-code 2.1 · installation 001122");
+test("Slack's messages set out the report's words and numbers", () => {
+  const field = (text) => ({ type: "mrkdwn", text });
+  const message = post(made(), 3);
+  assert.equal(message.text, "MacBook Pro (16-inch, 2021): 38 devices made light, 412 simctl calls");
+  assert.deepEqual(message.blocks, [
+    { type: "section", text: field(":bar_chart: *MacBook Pro (16-inch, 2021)*") },
+    { type: "context", elements: [field("64 GB · 10 cores · macOS 26.7.2 · Xcode 27.2 · iOS 27.2")] },
+    { type: "section", fields: [field("*Made light*\n38 devices\nempty 38"), field("*simctl calls*\n412 in 7 days\nattrapp adds 2 ms")] },
+    { type: "section", fields: [field("*Agents*\nClaude Code 2.1 · 400 calls"), field("*attrapp*\n`f0adad9` · Dec 9\nup to date · updates itself")] },
+    { type: "section", fields: [field("*Devices*\n3 seen\nlight 3"), field("*attrapp commands*\nhealth 2")] },
+    { type: "context", elements: [field(":warning: 1 fault of attrapp's own · installation `001122`")] },
+  ]);
+  assert.equal(post(made()).blocks[0].text.text, ":wave: *New Mac* · MacBook Pro (16-inch, 2021)");   // its first day
+  assert.equal(post({ ...made(), mac: { ...made().mac, model: "Mac99,1" } }, 1).blocks[0].text.text, ":bar_chart: *Mac99,1*");
   const other = { ...made(), installation: "ffeeddccbbaa9988", update: { auto: false }, callers: { codex: { calls: 3, versions: [] } } };
-  assert.equal(digest([made(), made(), other]), "*attrapp* this week: 2 Macs sent a report · 824 simctl calls, 76 devices made light, "
-    + "2 faults of attrapp's own · versions f0adad9 ×2 · Xcode 27.2 ×2 · agents claude-code ×1, codex ×1 · 1 of them update by themselves");
-  assert.equal(digest([]), "*attrapp* this week: no Mac sent a report.");
+  const told = week([made(), made(), other], new Set(["00112233aabbccdd"]));
+  assert.equal(told.text, "attrapp this week: 2 Macs, 1 new, 76 devices made light");
+  assert.deepEqual(told.blocks, [
+    { type: "section", text: field(":calendar: *attrapp this week* · 2 Macs, 1 new") },
+    { type: "section", fields: [field("*Made light*\n76 devices"), field("*simctl calls*\n824")] },
+    { type: "section", fields: [field("*Agents*\nClaude Code · Codex"), field("*Versions*\n`f0adad9` ×2")] },
+    { type: "section", fields: [field("*Macs*\nMacBook Pro (16-inch, 2021) ×2"), field("*Updates itself*\n1 of 2 Macs")] },
+    { type: "context", elements: [field(":warning: 2 faults of attrapp's own, on 2 Macs · Xcode 27.2 ×2")] },
+  ]);
+  assert.equal(week([]).text, "attrapp this week: no Mac sent a report.");
 });
+
+// What Slack refuses a message for: a field or a context with no text, more than ten fields, a field over 2000 characters.
+const slackTakes = (message) => {
+  assert.ok(message.text);
+  for (const block of message.blocks) {
+    for (const part of [block.text, ...(block.fields ?? []), ...(block.elements ?? [])].filter(Boolean)) {
+      assert.ok(part.text.trim() && part.text.length <= 2000, JSON.stringify(part));
+    }
+    assert.ok((block.fields ?? []).length <= 10);
+  }
+};
 
 // D1 as SQLite in memory, made with schema.sql: the worker's own statements run against it.
 const database = () => {
@@ -56,6 +86,7 @@ const database = () => {
   return {
     db,
     get kept() { return db.prepare("SELECT * FROM reports").all(); },
+    get bundles() { return db.prepare("SELECT * FROM bundles").all(); },
     DB: { prepare: (sql) => ({ bind: (...values) => ({
       run: async () => ({ meta: { changes: Number(db.prepare(sql).run(...values).changes) } }),
       first: async () => db.prepare(sql).get(...values),
@@ -69,7 +100,7 @@ const slack = async (steps) => {
   const posted = [];
   const fetched = globalThis.fetch;
   globalThis.fetch = async (address, options) => {
-    posted.push([address, JSON.parse(options.body).text]);
+    posted.push([address, JSON.parse(options.body)]);
     return new Response("ok");
   };
   try {
@@ -94,7 +125,7 @@ test("the worker keeps a report it takes, and nothing of where it came from", as
   const posted = [];
   const fetched = globalThis.fetch;
   globalThis.fetch = async (address, options) => {                                         // Slack, played here
-    posted.push([address, JSON.parse(options.body).text]);
+    posted.push([address, JSON.parse(options.body)]);
     return new Response("ok");
   };
   const sent = await worker.fetch(new Request("https://collector.example/report", {
@@ -106,7 +137,7 @@ test("the worker keeps a report it takes, and nothing of where it came from", as
   assert.equal(env.kept.length, 1);
   assert.deepEqual([env.kept[0].installation, env.kept[0].version], ["00112233aabbccdd", "f0adad9"]);
   assert.doesNotMatch(JSON.stringify(env.kept), /203\.0\.113\.9|user-agent/);
-  assert.deepEqual(posted, [["https://hooks.example/x", line(made())]]);
+  assert.deepEqual(posted, [["https://hooks.example/x", post(made())]]);
 });
 
 test("the worker keeps nothing it refuses", async () => {
@@ -151,8 +182,8 @@ test("partial format 1 reports and unavailable measurements remain accepted and 
     settings: null, coreSimulator: null, calls: { handedOnSeconds: null }, update: { auto: false, behind: null, updated: 0 } };
   for (const report of [minimum, unavailable]) {
     assert.equal(wrong(report), null);
-    assert.doesNotThrow(() => line(report));
-    assert.doesNotThrow(() => digest([report]));
+    slackTakes(post(report));
+    slackTakes(week([report]));
   }
 });
 
@@ -192,5 +223,124 @@ test("the week's message holds the seven days up to now's, not the day of the la
     await worker.scheduled({}, { ...env, SLACK_WEBHOOK: "https://hooks.example/x" }, { waitUntil: (promise) => told.push(promise) });
     await Promise.all(told);
   });
-  assert.deepEqual(posted, [["https://hooks.example/x", digest([made(), made()])]]);
+  assert.deepEqual(posted, [["https://hooks.example/x", week([made(), made()], new Set(["0000000000000001"]))]]);
+});
+
+// KV played here: what was put under each key, and how long it is to be kept.
+const kv = () => {
+  const values = new Map();
+  return { values, put: async (key, value, options) => { values.set(key, { value: new Uint8Array(value), options }); } };
+};
+
+// A bundle as `attrapp health --bundle --send` sends one, with what a bundle holds and a report never does.
+const ZIP = new TextEncoder().encode("PK\u0003\u0004 /Users/somebody/secret-project, a device named Somebody's iPhone");
+const bundling = (query, body = ZIP) => new Request(`https://collector.example/bundle?${query}`, { method: "POST", body });
+
+test("a bundle is kept apart under a code for thirty days, and Slack hears that it came, not what it holds", async () => {
+  const played = database();
+  const env = { ...played, BUNDLES: kv(), SLACK_WEBHOOK: "https://hooks.example/x" };
+  const told = [];
+  let response;
+  const posted = await slack(async () => {
+    response = await worker.fetch(bundling("installation=00112233aabbccdd&commit=f0adad9&model=MacBookPro18%2C2"), env,
+      { waitUntil: (promise) => told.push(promise) });
+    await Promise.all(told);
+  });
+  assert.equal(response.status, 201);
+  const { code, days, bytes } = await response.json();
+  assert.match(code, /^[2-9A-HJ-NP-Z]{4}-[2-9A-HJ-NP-Z]{4}$/);
+  assert.deepEqual([days, bytes], [30, ZIP.byteLength]);
+  assert.deepEqual([...env.BUNDLES.values.get(code).value], [...ZIP]);
+  assert.deepEqual(env.BUNDLES.values.get(code).options, { expirationTtl: 30 * 86400 });
+  assert.deepEqual(played.bundles.map((row) => [row.code, row.installation, row.version, row.model, row.bytes]),
+    [[code, "00112233aabbccdd", "f0adad9", "MacBookPro18,2", ZIP.byteLength]]);
+  assert.deepEqual(posted, [["https://hooks.example/x", bundled({ code, bytes: ZIP.byteLength, installation: "00112233aabbccdd",
+    version: "f0adad9", model: "MacBookPro18,2", days: 30 })]]);
+  assert.doesNotMatch(JSON.stringify(posted), /secret-project|Somebody/);
+});
+
+test("what is not a bundle, or one too many, is refused, and nothing is kept or said", async () => {
+  const played = database();
+  const env = { ...played, BUNDLES: kv(), SLACK_WEBHOOK: "https://hooks.example/x" };
+  const refused = async (request, status, environment = env) => {
+    const response = await worker.fetch(request, environment, { waitUntil() { assert.fail("a refused bundle must not post to Slack"); } });
+    assert.equal(response.status, status, await response.text());
+  };
+  const large = new Uint8Array(24 * 2 ** 20 + 1);
+  large.set([0x50, 0x4b, 3, 4]);
+  await refused(bundling("installation=00112233aabbccdd", new TextEncoder().encode("not a zip")), 415);
+  await refused(bundling("installation=00112233aabbccdd", large), 413);
+  await refused(bundling("installation=0A1B2C3D"), 422);
+  await refused(bundling("installation=00112233aabbccdd&commit=main"), 422);
+  await refused(bundling("installation=00112233aabbccdd&model=Somebody%27s%20Mac"), 422);
+  await refused(new Request("https://collector.example/bundle"), 405);
+  await refused(bundling("installation=00112233aabbccdd"), 503, database());
+  const day = new Date().toISOString().slice(0, 10);
+  const add = env.db.prepare("INSERT INTO bundles (code, day, installation, bytes) VALUES (?, ?, '00112233aabbccdd', ?)");
+  for (let i = 0; i < 20; i++) add.run(`AAAA-${String(i).padStart(4, "0")}`, day, 1);
+  await refused(bundling("installation=00112233aabbccdd"), 429);
+  env.db.exec("DELETE FROM bundles");
+  add.run("BBBB-2222", day, 900 * 2 ** 20);
+  await refused(bundling("installation=00112233aabbccdd"), 507);
+  assert.equal(env.BUNDLES.values.size, 0);
+  assert.equal(played.bundles.length, 1);
+});
+
+test("a bundle's message names it and where it came from", () => {
+  const message = bundled({ code: "K7QM-2XPB", bytes: 3.2 * 2 ** 20, installation: "2569cc0cf54110bc", version: "96d15ad",
+    model: "MacBookPro18,2", days: 30 });
+  assert.equal(message.text, "A private bundle came: K7QM-2XPB, 3.2 MB");
+  assert.deepEqual(message.blocks, [
+    { type: "section", text: { type: "mrkdwn", text: ":lock: *Private bundle* · `K7QM-2XPB` · 3.2 MB" } },
+    { type: "context", elements: [{ type: "mrkdwn", text: "MacBook Pro (16-inch, 2021) · installation `2569cc` · attrapp `96d15ad` · "
+      + "kept 30 days\n`python3 collector/deploy.py --bundle K7QM-2XPB` fetches it" }] },
+  ]);
+  slackTakes(message);
+});
+
+// GitHub's events as its webhook sends them, signed with the secret it was given.
+const SECRET = "0123456789abcdef".repeat(4);
+const event = (name, payload, secret = SECRET) => {
+  const body = JSON.stringify(payload);
+  return new Request("https://collector.example/github", { method: "POST", body,
+    headers: { "x-github-event": name, "x-hub-signature-256": `sha256=${createHmac("sha256", secret).update(body).digest("hex")}` } });
+};
+const ISSUE = { action: "opened", repository: { full_name: "everlof/attrapp" }, issue: { number: 7, title: "Light device <!channel> & boot",
+  html_url: "https://github.com/everlof/attrapp/issues/7", user: { login: "somebody" }, body: "It broke when\n\nthe device booted." } };
+
+test("GitHub's signed word of an opened issue is told to Slack, and nothing unsigned is", async () => {
+  const played = database();
+  const env = { ...played, GITHUB_SECRET: SECRET, SLACK_WEBHOOK: "https://hooks.example/x" };
+  const told = [];
+  const statuses = [];
+  const posted = await slack(async () => {
+    for (const request of [event("ping", { zen: "Keep it logically awesome." }), event("issues", ISSUE), event("issues", { ...ISSUE, action: "closed" }),
+      event("issues", ISSUE, "f".repeat(64)),
+      new Request("https://collector.example/github", { method: "POST", body: JSON.stringify(ISSUE), headers: { "x-github-event": "issues" } })]) {
+      statuses.push((await worker.fetch(request, env, { waitUntil: (promise) => told.push(promise) })).status);
+    }
+    await Promise.all(told);
+  });
+  assert.deepEqual(statuses, [200, 202, 202, 401, 401]);
+  assert.deepEqual(posted, [["https://hooks.example/x", opened(ISSUE)]]);
+  assert.equal((await worker.fetch(event("issues", ISSUE), database(), { waitUntil() {} })).status, 503);
+  assert.equal(played.kept.length + played.bundles.length, 0);
+});
+
+test("an opened issue's message links only GitHub's addresses, and escapes Slack's markup", () => {
+  const message = opened(ISSUE);
+  assert.equal(message.text, "New issue #7 in everlof/attrapp: Light device &lt;!channel&gt; &amp; boot");
+  assert.deepEqual(message.blocks, [
+    { type: "section", text: { type: "mrkdwn", text: ":ticket: *New issue* in everlof/attrapp · "
+      + "<https://github.com/everlof/attrapp/issues/7|#7 Light device &lt;!channel&gt; &amp; boot>" } },
+    { type: "section", text: { type: "mrkdwn", text: "It broke when the device booted." } },
+    { type: "context", elements: [{ type: "mrkdwn", text: "opened by <https://github.com/somebody|somebody>" }] },
+  ]);
+  const odd = opened({ issue: { number: 8, title: "x", html_url: "https://elsewhere.example/|<!here>", user: { login: "a b" }, body: "" } });
+  assert.deepEqual(odd.blocks, [
+    { type: "section", text: { type: "mrkdwn", text: ":ticket: *New issue* in the repository · #8 x" } },
+    { type: "context", elements: [{ type: "mrkdwn", text: "opened on GitHub" }] },
+  ]);
+  slackTakes(message);
+  slackTakes(odd);
 });

@@ -9,7 +9,7 @@ Two levels. `slim` is a real Simulator, SpringBoard and all, with the 168 jobs o
 profile switches off (profiles/light-slim.json): 2 to 3 GB where a stock device was 10, and the lab's test
 fixture passes in it, typing too. `empty` has almost every job off: what is left on is the handful an app
 needs, the status bar's, the log's and the 25 a test needs (location among them), with the lab's home-screen process in
-SpringBoard's place (experiments/audit/homescreen.m): 0.5 to 0.8 GB in a test, and no screens of the
+SpringBoard's place (device/homescreen.m): 0.5 to 0.8 GB in a test, and no screens of the
 system's own. With `simctl.lightKeyboard`, which is on unless it is turned off, it has the keyboard too:
 keys typed in a test reach the app, for about 0.1 GB from boot on and 0.2 GB more while an app types. With
 `simctl.lightNotifications`, on in the same way, it has notifications: the two servers SpringBoard runs for
@@ -32,7 +32,8 @@ is asked to be empty is made slim.
 
 This file writes and removes the device's files and keeps a record of what it wrote, in the stand-in's
 folder for the device. It boots nothing. When `simctl create` does this, and for which devices, is in
-simctl.py; `attrapp light DEVICE LEVEL` does it for one device.
+simctl.py; `attrapp light DEVICE LEVEL` does it for one device, and `attrapp update` for every empty device
+whose home-screen process is another than the new code's (`renew`).
 """
 import base64
 import contextlib
@@ -41,6 +42,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import subprocess
 import time
 
 import settings
@@ -222,8 +224,16 @@ def _apply(udid, level, asked, keyboard, notifications, lazy, idle_exit, answer,
             _write(job.parent / f"{label}.plist", plistlib.dumps(copy, fmt=plistlib.FMT_XML))
             keep.add(label)
         # A device that has not booted yet has only the runtime's jobs; the ones CoreSimulator writes into it at its
-        # first boot are not in the list then and are on, which is what a test needs of them.
-        off = {label: label not in keep for label in tool.jobs(udid)}
+        # first boot are not in the list then and are on, which is what a test needs of them. A device made light again
+        # after it has booted, by `renew` or `attrapp light`, has them in its own folder, and they stay on there as well:
+        # CoreDevice's daemons for Xcode's pasteboard, app icons and simulated location, which start only when asked.
+        own = set()
+        for path in job.parent.glob("*.plist"):
+            try:
+                own.add(plistlib.loads(path.read_bytes()).get("Label"))
+            except (OSError, ValueError):
+                continue
+        off = {label: label not in keep and label not in own for label in tool.jobs(udid)}
         told = str(settings.value("simctl.lightNotificationAnswer"))
         said = (f"almost nothing of iOS runs in it: {sum(off.values())} jobs are off and the lab's home-screen process is in SpringBoard's place. "
                 + ("Keys typed in a test reach the app; none of the system's own screens are there" if keyboard
@@ -264,6 +274,50 @@ def _keep(udid, record):
     """The record of what was written, last of all, whole or not at all."""
     (DEVICES / udid).mkdir(parents=True, exist_ok=True)
     _write(DEVICES / udid / "light.json", (json.dumps(record, indent=2) + "\n").encode())
+
+
+def made_with(udid, tool):
+    """The home-screen process the device's job names, as a path; None where it has no job."""
+    try:
+        return plistlib.loads(home_job(udid, tool).read_bytes()).get("Program")
+    except (OSError, ValueError):
+        return None
+
+
+def renew(udids=None):
+    """Every empty device whose job names another home-screen process than this code's made light again with this code's,
+    as `attrapp light DEVICE empty` makes it: what `attrapp update` does once the new code is in place (update.settled).
+
+    A device's job names the build that was current when it was made light, and the device runs that one at every boot,
+    whoever boots it, so a fix to the home-screen process reached new devices only (TODO T77). A device that is booted
+    is left as it runs, as its list may only be written while it is shut down: it is `waiting`. With `udids`, those
+    devices only. Returns the build (`home`, None where no device is empty), the devices `renewed`, `waiting` and
+    `failed`, and a sentence for whoever updated."""
+    empty = [(udid, name, record) for udid, name, record in listed() if record.get("level") == "empty" and (udids is None or udid in udids)]
+    done = dict(home=None, renewed=[], waiting=[], failed=[])
+    if not empty:
+        return dict(done, said="")
+    tool = shared_device.lab()
+    done["home"] = str(shared_device.home_screen(tool))   # built here once, before any device is written
+    for udid, name, record in empty:
+        if made_with(udid, tool) == done["home"]:
+            continue
+        if (simulator(udid) or {}).get("state") != 1:
+            done["waiting"].append(dict(udid=udid, name=name))
+            continue
+        try:
+            apply(udid, record.get("asked") or record["level"])
+            done["renewed"].append(dict(udid=udid, name=name))
+        except (OSError, ValueError, RuntimeError, KeyError, subprocess.SubprocessError) as error:
+            done["failed"].append(dict(udid=udid, name=name, error=str(error)[:300]))
+    said = []
+    if done["renewed"]:
+        said.append(f"{len(done['renewed'])} light devices have this copy's home-screen process from their next boot: "
+                    + ", ".join(device["name"] for device in done["renewed"]) + ".")
+    for device in done["waiting"] + done["failed"]:
+        said.append(f"{device['name']} keeps the home-screen process it has" + (" while it is booted" if device in done["waiting"] else "")
+                    + f"; once it is shut down, `attrapp light {device['udid']} empty` gives it this copy's.")
+    return dict(done, said=" ".join(said))
 
 
 def remove(udid):

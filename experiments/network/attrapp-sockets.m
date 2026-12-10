@@ -19,9 +19,12 @@
 // opcode (1 text, 2 binary, 8 close, 9 ping, 10 pong) and data, a binary message's in base64, cut at har-body-size-limit
 // as CFNetwork cuts a body. The app is given what it would have been given, when it would have. A process outside a
 // device reads no device's preferences: ATTRAPP_NETWORK_RECORDING=1 in its environment says that CFNetwork records.
+// The server's close is written down when a receive of the app's fails because of it, with the code and the reason the
+// task then has (`_closeCode`), unless the app had closed first; a server that closes while the app waits for no
+// message is not.
 //
-// Not here: the frames the task answers by itself (a ping from the server, the server's close), a plain cancel, a web
-// socket that is not URLSession's (Network.framework's WebSocket protocol, or an app's own over sockets), and rules,
+// Not here: a ping from the server, which the task answers by itself, a plain cancel, a web socket that is not
+// URLSession's (Network.framework's WebSocket protocol, or an app's own over sockets), and rules,
 // which are attrapp-answers.m's: they reach a web socket of CFNetwork's loader, which asks the URL protocols for its
 // opening request, and not one of Network.framework's, which does not; the network's kind reaches both (attrapp-path.m).
 #import <Foundation/Foundation.h>
@@ -145,12 +148,28 @@ static void Sent(NSURLSessionTask *self, SEL _cmd, NSURLSessionWebSocketMessage 
     });
 }
 
+static const void *AppClosed = &AppClosed, *ServerClosed = &ServerClosed;   // on a task: who closed it, written down
+
+// The server's close, once, when it ended a receive of the app's: the code and the reason the task has from it.
+static void WriteServersClose(NSURLSessionTask *task, NSUInteger limit) {
+    NSInteger code = [task isKindOfClass:NSURLSessionWebSocketTask.class] ? ((NSURLSessionWebSocketTask *)task).closeCode : 0;
+    if (code == NSURLSessionWebSocketCloseCodeInvalid) return;
+    @synchronized (task) {
+        if (objc_getAssociatedObject(task, AppClosed) || objc_getAssociatedObject(task, ServerClosed)) return;
+        objc_setAssociatedObject(task, ServerClosed, @YES, OBJC_ASSOCIATION_RETAIN);
+    }
+    NSData *reason = ((NSURLSessionWebSocketTask *)task).closeReason;
+    NSString *text = reason.length ? [[NSString alloc] initWithData:reason encoding:NSUTF8StringEncoding] : @"";
+    WriteDown(task, @"receive", 8, text, text ? nil : reason, [NSDate date], limit, @{@"_closeCode": @(code)});
+}
+
 static void Received(NSURLSessionTask *self, SEL _cmd, void (^completion)(NSURLSessionWebSocketMessage *, NSError *)) {
     void (*receive)(id, SEL, id) = (void (*)(id, SEL, id))Receive[LoaderOf(self)];
     NSUInteger limit;
     if (!completion || !Recording(&limit)) return receive(self, _cmd, completion);
     receive(self, _cmd, ^(NSURLSessionWebSocketMessage *message, NSError *error) {
         if (message && !error) WriteMessage(self, @"receive", message, [NSDate date], limit);
+        else if (error) WriteServersClose(self, limit);
         completion(message, error);
     });
 }
@@ -170,6 +189,9 @@ static void Pinged(NSURLSessionTask *self, SEL _cmd, void (^pong)(NSError *)) {
 }
 
 static void Closed(NSURLSessionTask *self, SEL _cmd, NSInteger code, NSData *reason) {
+    @synchronized (self) {
+        objc_setAssociatedObject(self, AppClosed, @YES, OBJC_ASSOCIATION_RETAIN);
+    }
     NSUInteger limit;
     // A web socket that never opened has nothing to close.
     BOOL opened = [self.response isKindOfClass:NSHTTPURLResponse.class] && ((NSHTTPURLResponse *)self.response).statusCode == 101;

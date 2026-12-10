@@ -32,6 +32,7 @@ import pathlib
 import plistlib
 import re
 import select
+import signal
 import struct
 import sys
 import time
@@ -63,7 +64,15 @@ ADDED = re.compile(STAMP + r"CoreSimulatorService\[\d+\] <\w+>: Adding device (.
                    r"to _devicesByUDID for set (.*)$")
 REQUESTED = re.compile(STAMP + r"(\S+)\[(\d+)\] <\w+>: (Boot|Shutdown) requested: (.*) \(([0-9A-F]{8}-(?:[0-9A-F]{4}-){3}[0-9A-F]{12}),")
 DELETED = re.compile(STAMP + r"CoreSimulatorService\[\d+\] <\w+>: Delete device request: ([0-9A-F]{8}-(?:[0-9A-F]{4}-){3}[0-9A-F]{12})")
-KEYS = (b"Sending request to create device", b"Create device request", b"to _devicesByUDID", b" requested: ", b"Delete device request")
+# The service's own line for a boot or shutdown it was asked for, which names the asking process. simctl and xcodebuild
+# write a line of their own as well; Xcode 27's CoreDevice service, which asks for DeviceHub, writes none: when DeviceHub
+# quits it has every booted Simulator shut down, and only this line says who asked (rocketsim-1, TODO T73).
+PEER = re.compile(STAMP + r"CoreSimulatorService\[\d+\] <\w+>: Received request for device ([0-9A-F]{8}-(?:[0-9A-F]{4}-){3}[0-9A-F]{12}) "
+                  r"from peer (\S+?)\[(\d+)\]: device_(boot|shutdown)$")
+KEYS = (b"Sending request to create device", b"Create device request", b"to _devicesByUDID", b" requested: ", b"Delete device request",
+        b": device_boot", b": device_shutdown")
+# How long the service's line waits for the asking process's own, which may come just before or after it.
+PEER_WAIT = 10
 # Why a call went around the stand-in, in words of a fixed list that health and a report may use.
 WHY = {
     "lab": "the lab's own tools, which run /usr/bin/xcrun by its path on purpose",
@@ -72,6 +81,7 @@ WHY = {
     "app": "an app runs /usr/bin/xcrun by its path",
     "path": "its PATH has /usr/bin before the stand-in",
     "byPath": "/usr/bin/xcrun or simctl was run by its path, with the stand-in first on PATH",
+    "coreDevice": "Xcode's CoreDevice service asked, as it does for DeviceHub, which shuts down every booted Simulator when it quits",
     "gone": "its process had ended before it could be asked",
     "unknown": "nothing it came through says",
 }
@@ -188,6 +198,8 @@ def why(came, program, root=ROOT):
     """Why a request went around the stand-in, as one of WHY's words, and the app's name where an app asked."""
     if "xcodebuild" in program:
         return "xcodebuild", None
+    if program == "CoreDeviceService":
+        return "coreDevice", None
     if not came:
         return "gone", None
     if came.get("folder") and (came["folder"] + "/").startswith(str(root) + "/") \
@@ -260,11 +272,13 @@ class Recorder:
         self.write, self.ask, self.calls, self.light = write or (lambda record: journal.write(record, NAME)), ask, calls, light
         self.sent, self.requested = [], []           # keep every request, including overlapping names
         self.names = {}                              # devices seen made or asked for, by UDID: their names, for a later delete
+        self.peers, self.own = [], []                # the service's lines of boots and shutdowns, and the askers' own lines
 
     def line(self, text, late=False):
         now = time.time()
         for table in (self.sent, self.requested):
             table[:] = [entry for entry in table if now - entry["at"] <= PENDING]
+        self.settle(now)
         if found := SENT.match(text):
             stamp, program, pid, device_set, name, model, runtime = found.groups()
             pid = int(pid)
@@ -290,12 +304,29 @@ class Recorder:
                 self.made(name, udid, device_set, late)
         elif found := REQUESTED.match(text):
             stamp, program, pid, kind, name, udid = found.groups()
+            self.names[udid] = name
             if program != "CoreSimulatorService":
-                self.names[udid] = name
+                key = (int(pid), udid, kind.lower())
+                self.peers[:] = [entry for entry in self.peers if entry["key"] != key]
+                self.own.append(dict(at=now, key=key))
                 self.request(kind.lower(), stamp, program, int(pid), name, udid, late)
+        elif found := PEER.match(text):
+            stamp, udid, program, pid, kind = found.groups()
+            key = (int(pid), udid, kind)
+            if not any(entry["key"] == key for entry in self.own):
+                self.peers.append(dict(at=now, key=key, stamp=stamp, program=program, late=late))
         elif found := DELETED.match(text):
             stamp, udid = found.groups()
             self.write(dict(time=journal.now(), logged=stamp, event="delete", device=udid, name=self.names.pop(udid, None) or named(udid)))
+
+    def settle(self, now=None):
+        """Write down each boot or shutdown the service was asked for whose asking process wrote no line of its own."""
+        now = time.time() if now is None else now
+        self.own[:] = [entry for entry in self.own if now - entry["at"] <= PENDING]
+        for entry in [entry for entry in self.peers if now - entry["at"] >= PEER_WAIT]:
+            self.peers.remove(entry)
+            pid, udid, kind = entry["key"]
+            self.request(kind, entry["stamp"], entry["program"], pid, self.names.get(udid) or named(udid), udid, entry["late"])
 
     def made(self, name, udid, device_set, late):
         sent = next((entry for entry in self.sent if entry["name"] == name and entry["set"] == device_set), None)
@@ -483,28 +514,36 @@ def run(until=None):
     except OSError:
         pass
     tail = Tail(LOG, last.get("inode"), last.get("offset"))
-    while until is None or time.time() < until:
-        for raw in earlier + tail.lines():
-            if not any(key in raw for key in KEYS):
-                continue
-            text = raw.decode(errors="replace")
-            stamp = re.match(STAMP, text)
-            written = moment(stamp.group(1)) if stamp else None
-            try:
-                recorder.line(text, late=written is not None and time.time() - written > LATE)
-            except Exception as error:               # a line it could not follow is written down, and the next one is read
-                journal.write(dict(time=journal.now(), event="error", error=f"{type(error).__name__}: {error}"[:300], line=text[:500]), NAME)
-            count += 1
-        earlier = []
-        if time.time() - beat >= BEAT:
-            beat = time.time()
+    if until is None:                                # the launch agent's: launchd ends it with SIGTERM, and where it was is kept
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    done = True                                      # every line read has been followed: where the tail is may be kept
+    try:
+        while until is None or time.time() < until:
+            done = False
+            for raw in earlier + tail.lines():
+                if not any(key in raw for key in KEYS):
+                    continue
+                text = raw.decode(errors="replace")
+                stamp = re.match(STAMP, text)
+                written = moment(stamp.group(1)) if stamp else None
+                try:
+                    recorder.line(text, late=written is not None and time.time() - written > LATE)
+                except Exception as error:               # a line it could not follow is written down, and the next one is read
+                    journal.write(dict(time=journal.now(), event="error", error=f"{type(error).__name__}: {error}"[:300], line=text[:500]), NAME)
+                count += 1
+            earlier, done = [], True
+            recorder.settle()
+            if time.time() - beat >= BEAT:
+                beat = time.time()
+                inode, offset = tail.position()
+                keep(dict(pid=os.getpid(), since=began, alive=beat, inode=inode, offset=offset, lines=count))
+                if sources() != files:
+                    return dict(ended="a file of attrapp's that it runs changed")
+            tail.wait(5)
+    finally:
+        if done:                                     # else the last beat's place: lines read twice rather than lost
             inode, offset = tail.position()
-            keep(dict(pid=os.getpid(), since=began, alive=beat, inode=inode, offset=offset, lines=count))
-            if sources() != files:
-                return dict(ended="a file of attrapp's that it runs changed")
-        tail.wait(5)
-    inode, offset = tail.position()
-    keep(dict(pid=os.getpid(), since=began, alive=time.time(), inode=inode, offset=offset, lines=count))
+            keep(dict(pid=os.getpid(), since=began, alive=time.time(), inode=inode, offset=offset, lines=count))
     return dict(ended="until")
 
 

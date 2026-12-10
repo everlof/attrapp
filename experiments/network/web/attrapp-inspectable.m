@@ -32,6 +32,19 @@
 // WebKit's own default does (allowed when NSURLConnection or a scheme handler can load it, else cancelled), save that
 // it tries no app link: the delegate's class answers the decision from then on, and a web view that had no delegate
 // has the library's. A delegate that answers by forwarding to another object is left alone, and is not held.
+//
+// The failures. A load that the host fails through the inspector (Network.interceptRequestWithError) reaches the app as
+// WebKit's error for it: domain InspectorNetworkAgent, code 0, "Blocked by Web Inspector", which no phone says. One
+// that the host sends on to a place on the Mac's loopback that fails in the same way reaches it with CFNetwork's own
+// error, whose failing URL names that place. The host writes down each failure before it gives it, in the file
+// failed.json beside the hold file: the URL, the rules' word for the error, and the place it was sent to. The error
+// crosses into the app's process from WebKit's web content process, and WebKit makes it there with -[NSError
+// initWithDomain:code:userInfo:], once as it arrives and again for the navigation delegate with its recovery
+// attempter (NavigationState's createErrorWithRecoveryAttempter in WebKit's published source). The library replaces
+// that initializer while JavaScriptCore is in the app: of WebKit's error for a load the host failed it makes
+// URLSession's (NSURLErrorDomain, the code the rule's word stands for, CFNetwork's own words, and the failing URL as
+// an NSURL only, as WebKit hands CFNetwork's errors over), and in CFNetwork's error for a load sent elsewhere it puts
+// back the URL the app asked for. Every other error is made as it was. Each change is said in the app's log.
 #import <Foundation/Foundation.h>
 #import <WebKit/WebKit.h>                               // for the types only: the library does not link WebKit
 #import <objc/message.h>
@@ -39,6 +52,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <signal.h>
+#include <sys/stat.h>
 
 static void Say(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
 static void Say(NSString *format, ...) {
@@ -307,6 +321,112 @@ static id InitWithCoder(WKWebView *webView, SEL selector, NSCoder *coder) {
     return webView;
 }
 
+// The failures the host has given, newest last, read again when the file changes; nil while there is no file.
+static NSArray<NSDictionary *> *Failures(void) {
+    static NSArray<NSDictionary *> *failures;
+    static struct timespec seen;
+    static NSObject *lock;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lock = [NSObject new]; });
+    NSString *path = [Folder() stringByAppendingPathComponent:@"failed.json"];
+    struct stat status;
+    if (!path || stat(path.fileSystemRepresentation, &status) != 0) return nil;
+    @synchronized (lock) {
+        if (!failures || status.st_mtimespec.tv_sec != seen.tv_sec || status.st_mtimespec.tv_nsec != seen.tv_nsec) {
+            NSData *data = [NSData dataWithContentsOfFile:path];
+            id read = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
+            id list = [read isKindOfClass:NSDictionary.class] ? read[@"failures"] : nil;
+            failures = [list isKindOfClass:NSArray.class] ? list : @[];
+            seen = status.st_mtimespec;
+        }
+        return failures;
+    }
+}
+
+// A URL as the host and CFNetwork each may write it: with a path of at least "/", without a fragment.
+static NSString *Plain(id url) {
+    NSString *text = [url isKindOfClass:NSURL.class] ? [url absoluteString] : [url isKindOfClass:NSString.class] ? url : nil;
+    NSURLComponents *parts = text ? [NSURLComponents componentsWithString:text] : nil;
+    if (!parts) return text;
+    if (parts.host.length && !parts.path.length) parts.path = @"/";
+    parts.fragment = nil;
+    return parts.string ?: text;
+}
+
+// The newest failure whose `field` (url or sentTo) is the URL an error names.
+static NSDictionary *FailureWhere(NSString *field, NSDictionary *about) {
+    NSString *wanted = Plain(about[NSURLErrorFailingURLStringErrorKey] ?: about[NSURLErrorFailingURLErrorKey]);
+    if (!wanted) return nil;
+    for (NSDictionary *each in Failures().reverseObjectEnumerator) {
+        if (![each isKindOfClass:NSDictionary.class] || ![each[field] isKindOfClass:NSString.class]) continue;
+        if ([Plain(each[field]) isEqualToString:wanted]) return each;
+    }
+    return nil;
+}
+
+// What URLSession says for each of the rules' errors: the code, and CFNetwork's own words for it, from the table it
+// takes the descriptions of its errors from (as attrapp-answers.m does).
+static NSInteger CodeFor(id word) {
+    NSDictionary<NSString *, NSNumber *> *codes = @{@"offline": @(NSURLErrorNotConnectedToInternet), @"timeout": @(NSURLErrorTimedOut),
+                                                    @"dns": @(NSURLErrorCannotFindHost), @"lost": @(NSURLErrorNetworkConnectionLost),
+                                                    @"refused": @(NSURLErrorCannotConnectToHost), @"tls": @(NSURLErrorSecureConnectionFailed)};
+    NSNumber *code = [word isKindOfClass:NSString.class] ? codes[word] : nil;
+    return code ? code.integerValue : NSURLErrorNotConnectedToInternet;
+}
+
+static NSString *WordsFor(NSInteger code) {
+    NSString *key = [NSString stringWithFormat:@"Err%ld", (long)code];
+    NSString *words = [[NSBundle bundleWithIdentifier:@"com.apple.CFNetwork"] localizedStringForKey:key value:@"" table:nil];
+    return words.length && ![words isEqual:key] ? words : nil;
+}
+
+// The failing URL of an error put back to the one the app asked for, in its underlying error too.
+static NSDictionary *WithURL(NSDictionary *about, NSString *url, NSString *sentTo);
+static NSError *ErrorWithURL(NSError *error, NSString *url, NSString *sentTo) {
+    if (![error isKindOfClass:NSError.class] || ![Plain(error.userInfo[NSURLErrorFailingURLStringErrorKey] ?: error.userInfo[NSURLErrorFailingURLErrorKey])
+                                                    isEqualToString:Plain(sentTo)])
+        return error;
+    return [NSError errorWithDomain:error.domain code:error.code userInfo:WithURL(error.userInfo, url, sentTo)];
+}
+
+static NSDictionary *WithURL(NSDictionary *about, NSString *url, NSString *sentTo) {
+    NSMutableDictionary *changed = [about mutableCopy];
+    NSURL *asked = [NSURL URLWithString:url];
+    if (about[NSURLErrorFailingURLStringErrorKey]) changed[NSURLErrorFailingURLStringErrorKey] = url;
+    if (about[NSURLErrorFailingURLErrorKey] && asked) changed[NSURLErrorFailingURLErrorKey] = asked;
+    if (about[NSUnderlyingErrorKey]) changed[NSUnderlyingErrorKey] = ErrorWithURL(about[NSUnderlyingErrorKey], url, sentTo);
+    return changed;
+}
+
+static IMP OriginalErrorInit;
+static __thread BOOL Translating;
+
+static id ErrorInit(NSError *error, SEL selector, NSErrorDomain domain, NSInteger code, NSDictionary *about) {
+    id (*original)(id, SEL, NSErrorDomain, NSInteger, NSDictionary *) = (id (*)(id, SEL, NSErrorDomain, NSInteger, NSDictionary *))OriginalErrorInit;
+    BOOL inspectors = code == 0 && [domain isEqualToString:@"InspectorNetworkAgent"];
+    BOOL networks = code < 0 && ([domain isEqualToString:NSURLErrorDomain] || [domain isEqualToString:@"kCFErrorDomainCFNetwork"]);
+    if (Translating || !(inspectors || networks) || ![about isKindOfClass:NSDictionary.class]) return original(error, selector, domain, code, about);
+    Translating = YES;
+    NSDictionary *failure = FailureWhere(inspectors ? @"url" : @"sentTo", about);
+    if (failure && inspectors) {
+        NSInteger told = CodeFor(failure[@"error"]);
+        NSMutableDictionary *changed = [about mutableCopy];
+        changed[NSLocalizedDescriptionKey] = WordsFor(told);
+        if (!changed[NSURLErrorFailingURLErrorKey] && [NSURL URLWithString:failure[@"url"]]) changed[NSURLErrorFailingURLErrorKey] = [NSURL URLWithString:failure[@"url"]];
+        [changed removeObjectForKey:NSURLErrorFailingURLStringErrorKey];
+        Say(@"WebKit's error for %@, which the host failed (%@), is URLSession's %ld", failure[@"url"], failure[@"error"], (long)told);
+        domain = NSURLErrorDomain;
+        code = told;
+        about = changed;
+    } else if (failure && [failure[@"url"] isKindOfClass:NSString.class]) {
+        about = WithURL(about, failure[@"url"], failure[@"sentTo"]);
+        Say(@"%@ %ld for %@, which the host sent to %@ (%@), names %@ again", domain, (long)code, failure[@"url"], failure[@"sentTo"], failure[@"error"],
+            failure[@"url"]);
+    }
+    Translating = NO;
+    return original(error, selector, domain, code, about);
+}
+
 static IMP Replace(Class owner, SEL selector, IMP with) {
     Method method = class_getInstanceMethod(owner, selector);
     return method ? method_setImplementation(method, with) : NULL;
@@ -323,6 +443,7 @@ __attribute__((constructor)) static void Start(void) {
         return;
     }
     setDefault(true);
+    OriginalErrorInit = Replace(NSError.class, @selector(initWithDomain:code:userInfo:), (IMP)ErrorInit);
     Limit = HoldSeconds();
     Class webView = objc_getClass("WKWebView");
     if (Limit > 0 && webView) {

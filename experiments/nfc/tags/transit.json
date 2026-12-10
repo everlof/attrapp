@@ -1,0 +1,14 @@
+{
+ "name": "transit",
+ "about": "A FeliCa card (NFC-F) of two systems, as transit cards are. System 0003 holds a history that is read without a key (service 090F, cyclic, read only), a service that is read and written without one (1009) and one that needs a key (1008); system FE00, the common area, has an IDm of its own and one service. Its bytes are made up.",
+ "type": "felica",
+ "identifier": "0114B3A1C2D3E4F5",
+ "pmm": "100B4B428485D0FF",
+ "systems": [
+  {"code": "0003", "services": {
+   "090F": ["16010002270B0B1A33A7700000002000", "16010002270A0B1A2C3F50000000F900", "1601000226FA0B1A1F2A300000015000"],
+   "1009": ["00000000000000000000000000000000", "00000000000000000000000000000000"],
+   "1008": ["4B455920524551554952454400000000"]}},
+  {"code": "FE00", "idm": "1114B3A1C2D3E4F5", "services": {"1A8B": ["00000000000000000000000000000000"]}}
+ ]
+}

@@ -166,7 +166,8 @@ def read_frame(read):
 
 
 class Echo(socketserver.BaseRequestHandler):
-    """Answers the handshake and echoes each text or binary frame; answers a ping and a close."""
+    """Answers the handshake and echoes each text or binary frame; answers a ping and a close. At /talk it talks by
+    itself instead (talk())."""
     record = None
 
     def handle(self):
@@ -184,6 +185,8 @@ class Echo(socketserver.BaseRequestHandler):
             return
         self.request.sendall(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                               f"Sec-WebSocket-Accept: {accept_key(headers['sec-websocket-key'])}\r\n\r\n").encode())
+        if lines[0].split()[1:2] == ["/talk"]:
+            return self.talk(reader)
         try:
             while True:
                 opcode, payload = read_frame(reader.read)
@@ -198,6 +201,30 @@ class Echo(socketserver.BaseRequestHandler):
                 elif opcode == 8:
                     self.request.sendall(frame(payload[:2], 8))
                     return
+        except OSError:
+            return
+
+    def talk(self, reader):
+        """A server that talks by itself, for a replay's timing and its close: "first" 0.4 s after the opening, then
+        after the client's first message "second" 0.5 s later and "third" 0.3 s after that, and 0.3 s after that its
+        close, 4001 "talked out"."""
+        try:
+            time.sleep(0.4)
+            self.request.sendall(frame(b"first"))
+            opcode, payload = read_frame(reader.read)
+            while opcode in (9, 10):
+                if opcode == 9:
+                    self.request.sendall(frame(payload, 10))
+                opcode, payload = read_frame(reader.read)
+            if opcode not in (1, 2):
+                return
+            self.write_down(dict(talked=payload.decode(errors="replace")[:200]))
+            for wait, said in ((0.5, b"second"), (0.3, b"third")):
+                time.sleep(wait)
+                self.request.sendall(frame(said))
+            time.sleep(0.3)
+            self.request.sendall(frame((4001).to_bytes(2, "big") + b"talked out", 8))
+            read_frame(reader.read)                      # the client's close in answer
         except OSError:
             return
 
@@ -225,7 +252,7 @@ def serve(folder, port):
 def part_of(url):
     """Which part of the app a request in the archive belongs to, or None."""
     for marker, part in (("/web/page.html", "page"), ("/web/style.css", "page.css"), ("/web/pixel.png", "page.image"), ("/web/page.js", "page.script"),
-                         ("/web/data.json", "page.fetch"), ("/echo", "socket"), ("/web/download.bin", "background")):
+                         ("/web/data.json", "page.fetch"), ("/echo", "socket"), ("/talk", "talk"), ("/web/download.bin", "background")):
         if marker in url:
             return part
     for part, address in PUBLIC.items():
@@ -540,7 +567,9 @@ def sockets(label, fixture, port):
     """The app's web socket, sent a line and read its echo, with the recording on: whether the library wrote its
     messages down and `har` puts them into the entry of its upgrade, and what each kind of rule for it did: fail, answer
     and play, the last with the echo server gone, so that what the app reads is what the recording says the server
-    sent. Which loader's task it was is what the library says once in the device's log."""
+    sent. Which loader's task it was is what the library says once in the device's log. Then a web socket to a server
+    that talks by itself and closes it, recorded and played back with the server gone: the server's messages as long
+    after the opening and the app's line as they came, and its close."""
     out = ROOT / "evidence" / label
     out.mkdir(parents=True)                          # a label is used once
     app = net.fixture_app(fixture)
@@ -569,6 +598,25 @@ def sockets(label, fixture, port):
         say(f"{name}: the app said {json.dumps(app_said)}; the archive has {json.dumps(entries)[:1500]}")
         return app_said, entries
 
+    def talk_round(name):
+        """The app's web socket to the server that talks by itself (Echo.talk), and the archive of its round."""
+        last = ((said(udid, bundle) or {}).get("talk") or {}).get("round", 0)
+        asked = time.time()
+        window = lambda: f"{int(time.time() - asked) + 30}s"
+        xctest.simctl("spawn", udid, "notifyutil", "-p", NOTIFY + "talk", limit=60)
+        net.until(lambda: ((said(udid, bundle) or {}).get("talk") or {}).get("round", 0) > last, 60)
+        net.until(lambda: any(part_of(each["request"]["url"]) == "talk" and each.get("_webSocketMessages")
+                              for each in net.archive(udid, window(), bundle, since=asked)[0]["log"]["entries"]), 20, step=2)
+        har, _ = net.archive(udid, window(), bundle, since=asked)
+        (out / f"{name}.har").write_text(json.dumps(har, indent=1) + "\n")
+        entries = [dict(status=(each.get("response") or {}).get("status"), started=each.get("startedDateTime"), time=each.get("time"),
+                        served=each.get("_served"), messages=each.get("_webSocketMessages"))
+                   for each in har["log"]["entries"] if part_of(each["request"]["url"]) == "talk"]
+        app_said = (said(udid, bundle) or {}).get("talk") or {}
+        result["rounds"].append(dict(round=name, rules=net.rules(home)[0], app=app_said, entries=entries))
+        say(f"{name}: the app said {json.dumps(app_said)}; the archive has {json.dumps(entries)[:1500]}")
+        return app_said, entries
+
     try:
         xctest.boot_empty(udid, list(xctest.TEST_JOBS), out, lazy="services")
         installed = xctest.simctl("install", udid, str(app), limit=300)
@@ -585,6 +633,9 @@ def sockets(label, fixture, port):
         messages = [(each.get("type"), each.get("opcode"), each.get("data")) for each in (entries[0].get("messages") or [])] if len(entries) == 1 else None
         result["recorded"] = dict(echoed=app_said.get("socket", "").startswith("echo hello"), upgrade=[each["status"] for each in entries],
                                   messages=messages == [("send", 1, line), ("receive", 1, line), ("send", 8, "")])
+        # A server that talks by itself: recorded now, with its timing and its close, and played back below once the
+        # echo server has gone.
+        talked, talk_entries = talk_round("talk-recorded")
         # What a rule does to it: no connection; a server that will not open it; the recording played back as the whole
         # network with the echo server gone, whose server in the app says what the echo server said then, not what an
         # echo of this round's line would be.
@@ -611,6 +662,21 @@ def sockets(label, fixture, port):
             result["rules"][name] = dict(app=app_said.get("socket"), upgrade=app_said.get("upgrade"), asExpected=expected(app_said, entries),
                                          archive=[(each["status"], each["served"], each["rule"]) for each in entries])
         net.clear(home)
+        net.play(home, out / "talk-recorded.har", only=True)
+        replayed, replay_entries = talk_round("talk-played")
+        net.clear(home)
+        gaps = lambda came: ([came["got"][0]["at"]] + [each["at"] - came["sentAt"] for each in came["got"][1:]]
+                             if len(came.get("got", [])) == 3 and came.get("sentAt", -1) >= 0 else [])
+        heard = lambda found: [(each.get("type"), each.get("opcode"), each.get("data")) for each in (found[0].get("messages") or [])] if found else None
+        result["talk"] = dict(recorded=gaps(talked), played=gaps(replayed), close=[(came.get("closeCode"), came.get("closeReason")) for came in (talked, replayed)],
+                              messages=heard(talk_entries), playedBy=[each.get("served") for each in replay_entries])
+        result["talk"]["asExpected"] = ([each.get("data") for each in talked.get("got", [])] == ["first", "second", "third"]
+                                        and heard(talk_entries) == [("receive", 1, "first"), ("send", 1, "hello, talker"), ("receive", 1, "second"),
+                                                                    ("receive", 1, "third"), ("receive", 8, "talked out")]
+                                        and len(result["talk"]["played"]) == 3 == len(result["talk"]["recorded"])
+                                        and all(abs(a - b) <= 0.25 for a, b in zip(result["talk"]["played"], result["talk"]["recorded"]))
+                                        and result["talk"]["close"] == [(4001, "talked out")] * 2)
+        say(f"talk: {json.dumps(result['talk'])}")
         shown = xctest.simctl("spawn", udid, "log", "show", "--last", f"{int(time.time() - began) + 30}s", "--style", "ndjson", "--info", "--debug",
                               "--predicate", SOCKETS_SAID, limit=600)
         # What the library said in the app: where it is, each reading of the rules, whether a web socket's opening
@@ -625,7 +691,7 @@ def sockets(label, fixture, port):
                 (out / name).write_text((home / name).read_text())
         net.record(udid, False)
         result["passed"] = (all(result["recorded"].values()) and result["recorded"]["upgrade"] == [101] and bool(result["loaders"])
-                            and all(each["asExpected"] for each in result["rules"].values()))
+                            and all(each["asExpected"] for each in result["rules"].values()) and result["talk"]["asExpected"])
     except (AssertionError, subprocess.SubprocessError, OSError, RuntimeError, TypeError, ValueError, KeyError) as error:
         result["stopped"] = f"{type(error).__name__}: {error}"
         say("stopped:", result["stopped"])

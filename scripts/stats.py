@@ -2,6 +2,7 @@
 
     attrapp stats             whether reports are sent and where to, when the last one went, and what it held
     attrapp stats --send      one sent now, whatever the setting says: whoever types it says yes to this one
+    attrapp health --bundle --send   a bundle sent to the same collector instead, for the project's maintainer alone
 
 A report holds counts, versions and words from the lists in health.py, and a random number for the installation;
 `fit` there holds every report to that before it leaves. With stats.send on, the daily job (daily.py) sends one a week
@@ -17,6 +18,7 @@ import json
 import os
 import subprocess
 import time
+import urllib.parse
 
 import journal
 import settings
@@ -126,6 +128,42 @@ def send(hours=168.0, to=None):
         pass
     remember(sent=time.time(), to=to, error=None, failed=None)
     return dict(sent=True, to=to, copy=str(place() / "sent" / f"{stamp}.json"), answer=(done.stdout or "").strip()[:200])
+
+
+def send_bundle(path, commit=None, to=None):
+    """A bundle (`attrapp health --bundle`) sent to the collector that stats.to names, at its /bundle, which keeps it for
+    the days it says, where only the project's maintainer reads it, and gives back a code to name it in an issue. Whoever
+    runs `attrapp health --bundle --send` says yes to this one: unlike a report it holds command lines, folders and the
+    names of devices and apps. It never raises."""
+    import health
+    try:
+        to = to or settings.value("stats.to")
+    except ValueError as error:
+        return dict(sent=False, why=str(error))
+    if not to or not to.endswith("/report"):
+        return dict(sent=False, why="stats.to names no collector to send a bundle to")
+    number, model = health.installation(), health.model()
+    if not number:
+        return dict(sent=False, why="this copy has no installation number: the journal's folder cannot be written")
+    address = to.removesuffix("/report") + "/bundle"
+    given = dict(installation=number, **({"commit": commit} if commit else {}), **({"model": model} if model else {}))
+    try:
+        done = subprocess.run(["/usr/bin/curl", "--silent", "--show-error", "--max-time", "600", "--request", "POST",
+                               "--header", "Content-Type: application/zip", "--data-binary", f"@{path}",
+                               "--write-out", "\n%{http_code}", f"{address}?{urllib.parse.urlencode(given)}"],
+                              capture_output=True, text=True, timeout=660)
+    except (OSError, subprocess.SubprocessError) as error:
+        return dict(sent=False, why=f"{type(error).__name__}: {error}"[:300])
+    text, _, status = (done.stdout or "").rpartition("\n")
+    try:
+        answer = json.loads(text) if status == "201" else None
+    except ValueError:
+        answer = None
+    if done.returncode or not isinstance(answer, dict) or not isinstance(answer.get("code"), str):
+        return dict(sent=False, why=f"{status} {text.strip()} {(done.stderr or '').strip()}".strip()[:300] or f"curl exited {done.returncode}")
+    return dict(sent=True, to=address, code=answer["code"], days=answer.get("days"), megabytes=round((answer.get("bytes") or 0) / 2 ** 20, 1),
+                next=f"Put the code {answer['code']} in the issue: with it the project's maintainer finds the bundle, which nobody else "
+                     f"can read. The collector deletes it after {answer.get('days')} days.")
 
 
 def copies():

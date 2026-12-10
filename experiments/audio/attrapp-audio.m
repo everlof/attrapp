@@ -28,10 +28,11 @@
 //     procedure (measured for those four in the lab's almost-empty device, evidence audio-4).
 //
 // So the library takes CoreAudio's place for those calls, for every caller in the app: it is the audio hardware. It
-// has a microphone (one channel) and a speaker (two channels), both 48 kHz 32-bit float, and it makes the aggregate of
-// the two that AudioToolbox asks for. A thread of the library's is the hardware's clock: every 512 frames it calls the
-// I/O procedures with what the microphone hears and a buffer for what is played. Nothing is handed on to the real
-// CoreAudio, so the process opens no connection to the Mac's coreaudiod.
+// has a microphone (one channel) and a speaker (two channels), both 48 kHz 32-bit float, and it makes the aggregates of
+// them that AudioToolbox asks for, each with the directions of the devices it is made of: AudioToolbox keeps more than
+// one at a time, and makes one of the speaker alone for a session that only plays (measured). A thread of the library's
+// is the hardware's clock: every 512 frames it calls the I/O procedures with what the microphone hears and a buffer for
+// what is played. Nothing is handed on to the real CoreAudio, so the process opens no connection to the Mac's coreaudiod.
 //
 // What the microphone hears is a file in the device, as the network's rules and the clock are: hear.json in
 // Library/attrapp/audio of the device's data folder (the folder SIMULATOR_SHARED_RESOURCES_DIRECTORY names), or in the
@@ -52,8 +53,16 @@
 // file; at most five minutes a file. The header is brought up to date every 16 buffers, so a file read while it grows
 // is whole to within a fifth of a second.
 //
-// Not here: sample rates other than 48 kHz, the volume, mute and the route's changes, AudioServicesPlaySystemSound (see
-// above). The microphone question is the device's own: tccd in the device asks it, and nothing here answers it.
+// An interruption, as a phone call makes one, is session.json in the same folder (see Interrupt below), and headphones,
+// wired or Bluetooth, are route.json there (see WatchRoute). The device's
+// volume and silent switch are the runtime's own: each process is played at the volume its audio session sets (see
+// ProcessVolume below), and its observers of outputVolume are told when it changes (see TellVolume). MPVolumeView's
+// slider sets the device's volume, as a phone's server lets it (see WatchVolumeControl).
+//
+// Not here: sample rates other than 48 kHz, an app's own mute (setOutputMuted:) and the route's changes,
+// AudioServicesPlaySystemSound (see above). The microphone question is the device's own: tccd in the device asks it,
+// and nothing here answers it.
+#import <AudioToolbox/AudioToolbox.h>
 #import <AudioToolbox/ExtendedAudioFile.h>
 #import <CoreAudio/AudioHardwareBase.h>
 #import <CoreAudio/CoreAudioTypes.h>
@@ -61,6 +70,9 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <mach/mach_time.h>
+#include <notify.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
 #include <os/lock.h>
 #include <pthread.h>
 #include <sys/stat.h>
@@ -114,9 +126,15 @@ extern OSStatus AudioDeviceRemovePropertyListener(AudioObjectID, UInt32, Boolean
 extern OSStatus AudioDeviceAddIOProc(AudioObjectID, AudioDeviceIOProc, void *);
 extern OSStatus AudioDeviceRemoveIOProc(AudioObjectID, AudioDeviceIOProc);
 
-// The hardware: a microphone and a speaker, the aggregate of the two that AudioToolbox makes, and a stream for each
-// direction of each. The numbers are the objects' identifiers, as the Mac's audio server would hand them out.
-enum { System = 1, Microphone = 0x61, Speaker = 0x62, Aggregate = 0x63, MicrophoneStream = 0x71, SpeakerStream = 0x72, AggregateInput = 0x73, AggregateOutput = 0x74 };
+// The hardware: a microphone and a speaker, the aggregates of them that AudioToolbox makes, and a stream for each
+// direction of each. AudioToolbox keeps more than one aggregate at a time: for a session that plays and records it
+// made one of the speaker and then, while that one was there, one of both (measured). The numbers are the objects'
+// identifiers. Each aggregate gets one that was never used before, as the Mac's audio server hands them out:
+// AudioToolbox stops an aggregate after it destroyed it, and a new one of the same identifier is what it stops then (up
+// to build/audio-5 the library used a destroyed aggregate's identifier again; measured). The first aggregate is
+// FirstAggregate and each next one is 4 higher; an aggregate's streams are its identifier + 1 for the input and + 2
+// for the output.
+enum { System = 1, Microphone = 0x61, Speaker = 0x62, MicrophoneStream = 0x71, SpeakerStream = 0x72, FirstAggregate = 0x100, MostAggregates = 8 };
 enum { InputChannels = 1, OutputChannels = 2, MostFrames = 4096, FewestFrames = 64 };
 static const Float64 Rate = 48000;
 
@@ -129,11 +147,24 @@ enum {
     ProcessIsMain = 'main', DataSource = 'ssrc', DataSources = 'ssc#',
 };
 
+// The process's volume on the speaker, a Float32 from 0 to 1, which no header names: the runtime's AudioSession sets it
+// on the output device whenever the device's volume or silent switch changes, and when its own session is activated
+// (measured). It works out the phone's rules itself: the device's volume, or 0 when the silent switch is on and the
+// session's category is Ambient or SoloAmbient. The Mac's audio server would play the process at that volume
+// (inferred: the iOS runtime sends it to the Mac's HAL, whose own public sibling is ProcessMute, 'appm'), and so does
+// the library: what the speaker plays, and what is kept, is at that volume.
+enum { ProcessVolume = 'appv' };
+static volatile Float32 Loudness = 1;
+
 static BOOL Talks;                      // ATTRAPP_AUDIO_LOG: every call written to stderr, with who made it
 static os_unfair_lock Lock = OS_UNFAIR_LOCK_INIT;
-static CFDictionaryRef Described;       // what the aggregate was made from, while it exists
 static UInt32 Frames = 512;             // the hardware's buffer
 static NSString *SetInput, *SetOutput;  // the Mac devices that the device's audio settings name
+// An aggregate: its identifier, what it was made from, while it exists, and whether the microphone and the speaker are
+// in it.
+static struct { AudioObjectID identifier; CFDictionaryRef described; BOOL hears, speaks; } Aggregates[MostAggregates];
+static AudioObjectID NextAggregate = FirstAggregate;
+static BOOL Asked;                      // the process has asked the hardware something, as its audio session does
 
 // This symbol says to a tool that the library is in the process.
 __attribute__((visibility("default"))) const int AttrappAudioMicrophone = 1;
@@ -147,6 +178,7 @@ static const char *Code(UInt32 code, char *text) {
 }
 
 static void Said(const void *caller, const char *what, AudioObjectID object, const AudioObjectPropertyAddress *address, OSStatus status, UInt32 size) {
+    Asked = YES;
     if (!Talks) return;
     Dl_info info = {0};
     dladdr(caller, &info);
@@ -425,9 +457,38 @@ static void Tell(AudioObjectID object, UInt32 selector) {
     });
 }
 
-static BOOL IsDevice(AudioObjectID object) { return object == Microphone || object == Speaker || (object == Aggregate && Described); }
-static BOOL HasInput(AudioObjectID device) { return device == Microphone || device == Aggregate; }
-static BOOL HasOutput(AudioObjectID device) { return device == Speaker || device == Aggregate; }
+// Which of the table's places holds an aggregate of that identifier, or -1.
+static int Place(AudioObjectID object) {
+    if (object < FirstAggregate || (object - FirstAggregate) % 4) return -1;
+    for (int i = 0; i < MostAggregates; i++)
+        if (Aggregates[i].described && Aggregates[i].identifier == object) return i;
+    return -1;
+}
+static BOOL IsAggregate(AudioObjectID object) { return Place(object) >= 0; }
+// The microphone, the speaker and the aggregates there are now, into `devices`, which has room for 2 + MostAggregates.
+static int AllDevices(AudioObjectID *devices) {
+    int count = 0;
+    devices[count++] = Microphone, devices[count++] = Speaker;
+    for (int i = 0; i < MostAggregates; i++)
+        if (Aggregates[i].described) devices[count++] = Aggregates[i].identifier;
+    return count;
+}
+static BOOL IsDevice(AudioObjectID object) { return object == Microphone || object == Speaker || IsAggregate(object); }
+static BOOL HasInput(AudioObjectID device) { return device == Microphone || (Place(device) >= 0 && Aggregates[Place(device)].hears); }
+static BOOL HasOutput(AudioObjectID device) { return device == Speaker || (Place(device) >= 0 && Aggregates[Place(device)].speaks); }
+static AudioObjectID InputOf(AudioObjectID device) { return device == Microphone ? MicrophoneStream : device + 1; }
+static AudioObjectID OutputOf(AudioObjectID device) { return device == Speaker ? SpeakerStream : device + 2; }
+static BOOL IsInputStream(AudioObjectID stream) { return stream == MicrophoneStream || (stream >= FirstAggregate && (stream - FirstAggregate) % 4 == 1); }
+// The device a stream is of, or kAudioObjectUnknown: an aggregate's streams are there while it is, one for each
+// direction it has.
+static AudioObjectID OwnerOf(AudioObjectID stream) {
+    if (stream == MicrophoneStream) return Microphone;
+    if (stream == SpeakerStream) return Speaker;
+    if (stream < FirstAggregate || (stream - FirstAggregate) % 4 == 0 || (stream - FirstAggregate) % 4 == 3) return kAudioObjectUnknown;
+    AudioObjectID device = stream - (stream - FirstAggregate) % 4;
+    return (IsInputStream(stream) ? HasInput(device) : HasOutput(device)) ? device : kAudioObjectUnknown;
+}
+static BOOL IsStream(AudioObjectID object) { return OwnerOf(object) != kAudioObjectUnknown; }
 
 static void *Clock(void *unused) {
     pthread_setname_np("attrapp audio hardware");
@@ -472,13 +533,22 @@ static void *Clock(void *unused) {
                 for (UInt32 j = 0; j < frames * OutputChannels; j++) mixed[j] += output[j];
             }
         }
-        if (speaks) Keep(mixed, frames);
+        if (speaks) {
+            const Float32 loudness = Loudness;
+            if (loudness != 1)
+                for (UInt32 j = 0; j < frames * OutputChannels; j++) mixed[j] *= loudness;
+            Keep(mixed, frames);
+        }
         os_unfair_lock_lock(&Lock);
         SampleNow = sample + frames;
         os_unfair_lock_unlock(&Lock);
     }
     KeepClosed();
-    for (AudioObjectID device = Microphone; device <= Aggregate; device++) Tell(device, kAudioDevicePropertyDeviceIsRunning);
+    AudioObjectID devices[2 + MostAggregates];
+    os_unfair_lock_lock(&Lock);
+    int many = AllDevices(devices);
+    os_unfair_lock_unlock(&Lock);
+    for (int i = 0; i < many; i++) Tell(devices[i], kAudioDevicePropertyDeviceIsRunning);
     return NULL;
 }
 
@@ -523,7 +593,11 @@ static OSStatus Start(AudioObjectID device, AudioDeviceIOProcID identifier) {
         pthread_t thread;
         pthread_create(&thread, &attributes, Clock, NULL);
         pthread_attr_destroy(&attributes);
-        for (AudioObjectID each = Microphone; each <= Aggregate; each++) Tell(each, kAudioDevicePropertyDeviceIsRunning);
+        AudioObjectID devices[2 + MostAggregates];
+        os_unfair_lock_lock(&Lock);
+        int many = AllDevices(devices);
+        os_unfair_lock_unlock(&Lock);
+        for (int i = 0; i < many; i++) Tell(devices[i], kAudioDevicePropertyDeviceIsRunning);
     }
     return 0;
 }
@@ -561,7 +635,8 @@ static AudioObjectID DeviceNamed(CFStringRef name) {
     NSString *uid = (__bridge NSString *)name;
     if ([uid isEqualToString:@"attrapp-microphone"] || [uid isEqualToString:SetInput]) return Microphone;
     if ([uid isEqualToString:@"attrapp-speaker"] || [uid isEqualToString:SetOutput]) return Speaker;
-    if (Described && [uid isEqualToString:((__bridge NSDictionary *)Described)[@"uid"]]) return Aggregate;
+    for (int i = 0; i < MostAggregates; i++)
+        if (Aggregates[i].described && [uid isEqualToString:((__bridge NSDictionary *)Aggregates[i].described)[@"uid"]]) return Aggregates[i].identifier;
     return kAudioObjectUnknown;
 }
 
@@ -582,8 +657,9 @@ static NSData *Value(AudioObjectID asked, const AudioObjectPropertyAddress *addr
             case kAudioObjectPropertyClass: return NUMBER(UInt32, SystemClass);
             case kAudioObjectPropertyOwner: return NUMBER(AudioObjectID, kAudioObjectUnknown);
             case Devices: {
-                AudioObjectID devices[] = {Microphone, Speaker, Aggregate};
-                return [NSData dataWithBytes:devices length:(Described ? 3 : 2) * sizeof(AudioObjectID)];
+                AudioObjectID devices[2 + MostAggregates];
+                int count = AllDevices(devices);
+                return [NSData dataWithBytes:devices length:count * sizeof(AudioObjectID)];
             }
             case DefaultInput: return NUMBER(AudioObjectID, Microphone);
             case DefaultOutput: case DefaultSystemOutput: return NUMBER(AudioObjectID, Speaker);
@@ -595,10 +671,10 @@ static NSData *Value(AudioObjectID asked, const AudioObjectPropertyAddress *addr
             case ProcessIsMain: return NUMBER(UInt32, 1);
         }
     } else if (IsDevice(asked)) {
-        BOOL aggregate = asked == Aggregate;
-        NSDictionary *described = aggregate ? (__bridge NSDictionary *)Described : nil;
+        BOOL aggregate = IsAggregate(asked);
+        NSDictionary *described = aggregate ? (__bridge NSDictionary *)Aggregates[Place(asked)].described : nil;
         BOOL input = scope == kAudioObjectPropertyScopeInput, output = scope == kAudioObjectPropertyScopeOutput;
-        AudioObjectID heard = aggregate ? AggregateInput : MicrophoneStream, played = aggregate ? AggregateOutput : SpeakerStream;
+        AudioObjectID heard = InputOf(asked), played = OutputOf(asked);
         switch (selector) {
             case kAudioObjectPropertyBaseClass: return NUMBER(UInt32, aggregate ? kAudioDeviceClassID : kAudioObjectClassID);
             case kAudioObjectPropertyClass: return NUMBER(UInt32, aggregate ? AggregateClass : kAudioDeviceClassID);
@@ -644,18 +720,26 @@ static NSData *Value(AudioObjectID asked, const AudioObjectPropertyAddress *addr
                 UInt32 pair[2] = {1, (input ? InputChannels : OutputChannels) > 1 ? 2 : 1};
                 return [NSData dataWithBytes:pair length:sizeof pair];
             }
-            case FullSubDevices: if (aggregate) return TEXT((@[@"attrapp-microphone", @"attrapp-speaker"])); break;
-            case ActiveSubDevices: if (aggregate) return [NSData dataWithBytes:(AudioObjectID[]){Microphone, Speaker} length:2 * sizeof(AudioObjectID)]; break;
-            case MainSubDevice: case ClockDevice: if (aggregate) return TEXT(@"attrapp-speaker"); break;
+            case FullSubDevices: case ActiveSubDevices: {
+                if (!aggregate) break;
+                AudioObjectID devices[2];
+                NSMutableArray *names = [NSMutableArray array];
+                int count = 0;
+                if (HasInput(asked)) devices[count++] = Microphone, [names addObject:@"attrapp-microphone"];
+                if (HasOutput(asked)) devices[count++] = Speaker, [names addObject:@"attrapp-speaker"];
+                return selector == FullSubDevices ? TEXT(names) : [NSData dataWithBytes:devices length:count * sizeof(AudioObjectID)];
+            }
+            case MainSubDevice: case ClockDevice: if (aggregate) return TEXT(HasOutput(asked) ? @"attrapp-speaker" : @"attrapp-microphone"); break;
+            case ProcessVolume: if (HasOutput(asked) && !input) return NUMBER(Float32, Loudness); break;
             case Composition: if (aggregate) return TEXT(described); break;
         }
-    } else if (asked >= MicrophoneStream && asked <= AggregateOutput && (asked < AggregateInput || Described)) {
-        BOOL input = asked == MicrophoneStream || asked == AggregateInput;
+    } else if (IsStream(asked)) {
+        BOOL input = IsInputStream(asked);
         AudioStreamBasicDescription format = Format(input);
         switch (selector) {
             case kAudioObjectPropertyBaseClass: return NUMBER(UInt32, kAudioObjectClassID);
             case kAudioObjectPropertyClass: return NUMBER(UInt32, kAudioStreamClassID);
-            case kAudioObjectPropertyOwner: return NUMBER(AudioObjectID, asked == MicrophoneStream ? Microphone : asked == SpeakerStream ? Speaker : Aggregate);
+            case kAudioObjectPropertyOwner: return NUMBER(AudioObjectID, OwnerOf(asked));
             case kAudioObjectPropertyName: return TEXT(input ? @"attrapp Microphone" : @"attrapp Speaker");
             case kAudioStreamPropertyIsActive: return NUMBER(UInt32, 1);
             case kAudioStreamPropertyDirection: return NUMBER(UInt32, input);
@@ -677,7 +761,7 @@ static NSData *Value(AudioObjectID asked, const AudioObjectPropertyAddress *addr
 }
 
 static Boolean Exists(AudioObjectID object) {
-    Boolean exists = object == System || IsDevice(object) || (object >= MicrophoneStream && object <= (Described ? AggregateOutput : SpeakerStream));
+    Boolean exists = object == System || IsDevice(object) || IsStream(object);
     Said(__builtin_return_address(0), "exists", object, NULL, exists ? 0 : kAudioHardwareBadObjectError, 0);
     return exists;
 }
@@ -692,7 +776,8 @@ static Boolean HasProperty(AudioObjectID object, const AudioObjectPropertyAddres
 
 static BOOL Settable(AudioObjectID object, UInt32 selector) {
     return IsDevice(object) && (selector == BufferFrameSize || selector == StreamUsage || selector == kAudioDevicePropertyNominalSampleRate ||
-                                selector == kAudioDevicePropertyPreferredChannelLayout || selector == kAudioDevicePropertyPreferredChannelsForStereo);
+                                selector == kAudioDevicePropertyPreferredChannelLayout || selector == kAudioDevicePropertyPreferredChannelsForStereo ||
+                                (selector == ProcessVolume && HasOutput(object)));
 }
 
 static OSStatus IsSettable(AudioObjectID object, const AudioObjectPropertyAddress *address, Boolean *settable) {
@@ -763,10 +848,18 @@ static OSStatus Set(const void *caller, AudioObjectID object, const AudioObjectP
             status = 0;
         } else if (address->mSelector == kAudioDevicePropertyNominalSampleRate && size == sizeof(Float64)) {
             status = *(const Float64 *)data == Rate ? 0 : kAudioDeviceUnsupportedFormatError;
+        } else if (address->mSelector == ProcessVolume && size == sizeof(Float32) && HasOutput(object)) {
+            const Float32 wanted = MIN(MAX(*(const Float32 *)data, 0), 1), was = Loudness;
+            Loudness = wanted;
+            if (wanted != was) {
+                NSLog(@"attrapp-audio: this process plays at a volume of %.2f, as its audio session set it", wanted);
+                Tell(object, ProcessVolume);
+            }
+            status = 0;
         }
-    } else if (address && data && object >= MicrophoneStream && object <= AggregateOutput &&
+    } else if (address && data && IsStream(object) &&
                (address->mSelector == kAudioStreamPropertyVirtualFormat || address->mSelector == kAudioStreamPropertyPhysicalFormat)) {
-        AudioStreamBasicDescription format = Format(object == MicrophoneStream || object == AggregateInput);
+        AudioStreamBasicDescription format = Format(IsInputStream(object));
         const AudioStreamBasicDescription *wanted = data;
         status = size == sizeof format && wanted->mSampleRate == format.mSampleRate && wanted->mChannelsPerFrame == format.mChannelsPerFrame &&
                  wanted->mFormatID == format.mFormatID ? 0 : kAudioDeviceUnsupportedFormatError;
@@ -903,26 +996,48 @@ static OSStatus NearestStartTime(AudioObjectID device, AudioTimeStamp *requested
 
 static OSStatus CreateAggregate(CFDictionaryRef description, AudioObjectID *device) {
     if (!description || !device) return kAudioHardwareIllegalOperationError;
+    // It has the directions of the devices it is made of, as the Mac's aggregates do: AudioToolbox makes one of the
+    // speaker alone for a session that only plays (measured, AVAudioSessionCategoryPlayback), and with an input there
+    // it never started its output.
+    NSArray *made = ((__bridge NSDictionary *)description)[@"subdevices"];
+    BOOL hears = ![made isKindOfClass:NSArray.class], speaks = hears;
+    for (NSDictionary *each in hears ? @[] : made) {
+        AudioObjectID named = [each isKindOfClass:NSDictionary.class] ? DeviceNamed((__bridge CFStringRef)each[@"uid"]) : kAudioObjectUnknown;
+        hears = hears || named == Microphone;
+        speaks = speaks || named == Speaker;
+    }
+    int free = -1;
     os_unfair_lock_lock(&Lock);
-    CFDictionaryRef before = Described;
-    Described = CFDictionaryCreateCopy(NULL, description);
+    for (int i = 0; i < MostAggregates && free < 0; i++)
+        if (!Aggregates[i].described) free = i;
+    if (free >= 0) {
+        Aggregates[free].hears = hears, Aggregates[free].speaks = speaks;
+        Aggregates[free].described = CFDictionaryCreateCopy(NULL, description);
+        Aggregates[free].identifier = NextAggregate;
+        NextAggregate += 4;
+        *device = Aggregates[free].identifier;
+    }
     os_unfair_lock_unlock(&Lock);
-    if (before) CFRelease(before);
-    *device = Aggregate;
+    if (free < 0) {
+        Said(__builtin_return_address(0), "aggregate", kAudioObjectUnknown, NULL, kAudioHardwareIllegalOperationError, 0);
+        return kAudioHardwareIllegalOperationError;
+    }
     if (Talks) fprintf(stderr, "attrapp-audio aggregate %s\n", ((__bridge NSDictionary *)description).description.UTF8String);
-    Said(__builtin_return_address(0), "aggregate", Aggregate, NULL, 0, 0);
+    Said(__builtin_return_address(0), "aggregate", *device, NULL, 0, 0);
     Tell(System, Devices);
     return 0;
 }
 
 static OSStatus DestroyAggregate(AudioObjectID device) {
-    Said(__builtin_return_address(0), "aggregate-gone", device, NULL, device == Aggregate ? 0 : kAudioHardwareBadDeviceError, 0);
-    if (device != Aggregate) return kAudioHardwareBadDeviceError;
+    BOOL known = IsAggregate(device);
+    Said(__builtin_return_address(0), "aggregate-gone", device, NULL, known ? 0 : kAudioHardwareBadDeviceError, 0);
+    if (!known) return kAudioHardwareBadDeviceError;
     os_unfair_lock_lock(&Lock);
     for (int i = 0; i < MostProcedures; i++)
-        if (Procedures[i].used && Procedures[i].device == Aggregate) Procedures[i].running = NO;
-    CFDictionaryRef before = Described;
-    Described = NULL;
+        if (Procedures[i].used && Procedures[i].device == device) Procedures[i].running = NO;
+    const int place = Place(device);
+    CFDictionaryRef before = place >= 0 ? Aggregates[place].described : NULL;
+    if (place >= 0) Aggregates[place].described = NULL;
     os_unfair_lock_unlock(&Lock);
     if (before) CFRelease(before);
     Tell(System, Devices);
@@ -930,6 +1045,628 @@ static OSStatus DestroyAggregate(AudioObjectID device) {
 }
 
 static OSStatus Unload(void) { return 0; }
+
+// An interruption, as a phone's audio server makes one when a call comes in. session.json in the same folder says
+// whether the device's audio is interrupted, and a timer of the library's reads it four times a second:
+//     {"interrupted": true, "reason": 0}         from now on; reason is what AVAudioSessionInterruptionReasonKey says
+//     {"interrupted": false, "resume": true}     no longer; resume is AVAudioSessionInterruptionOptionShouldResume
+// When one begins, the app's audio stops, as a phone's server stops it: the audio queues that run are paused with
+// AudioQueuePause, the I/O units started with AudioOutputUnitStart are stopped with AudioOutputUnitStop, and
+// AUAudioUnits such as AVAudioEngine's output unit (AUHALOutputUnit, which AVAudioEngine starts with
+// -startHardwareAndReturnError:) with -stopHardware. AVAudioEngine hears of it through its own listener of the unit's
+// running state, and is no longer running (measured). AVAudioPlayer plays through an audio queue: told of the
+// interruption, it says it is paused, but its queue went on sounding until something stopped it (measured), which on a
+// phone is the server. The hardware itself does not stop under AudioToolbox: told that its I/O stopped abnormally
+// (kAudioDevicePropertyIOStoppedAbnormally), AudioToolbox's mix engine locked itself up for good (measured). Then, if
+// the app's audio session is active, the library tells the app as a phone does, with the session as the notifications'
+// object, on a serial queue that is not the main one, as the session posts its own (AudioSession's is
+// "com.apple.AVAudioSessionNotification"; read):
+//   - AVAudioSessionInterruptionNotification, began with its reason. AVAudioPlayer and AVAudioRecorder pause themselves
+//     on it and tell their delegates (measured).
+//   - The session made inactive with -setActive:NO, which in a Simulator posts nothing (measured), so that isActive is
+//     NO as on a phone, where the interruption is the session's deactivation.
+//   - AVAudioSessionDidBecomeInactiveNotification with an AVAudioSessionDeactivationContext of source 2 (the system)
+//     and an AVAudioSessionInterruptionContext of the reason: iOS 27's SDK names these two as what replaces the first,
+//     and the runtime's session never posts them itself (measured). The contexts are made with their own initializers,
+//     as the system makes them.
+// AVPlayer is paused too, as a phone's player pauses itself (see WatchPlayers below).
+// When it ends, a process that was told of the beginning is told AVAudioSessionInterruptionNotification, ended with
+// ShouldResume or not, and AVAudioSessionResumptionRecommendationNotification with an AVAudioSessionResumptionContext
+// that recommends the same. Nothing starts again by itself. A process that starts while the audio is interrupted is not
+// told of it. Asked for its session to be active while the audio is interrupted, an app is refused, as a phone's server
+// refuses one while a call has the audio (see Activated below).
+
+@interface NSObject (AttrappAudioSession)
++ (id)sharedInstance;
+- (BOOL)isActive;
+- (BOOL)setActive:(BOOL)active error:(NSError **)error;
+- (instancetype)initWithReason:(NSUInteger)reason wasSuspended:(BOOL)suspended;
+- (instancetype)initWithSource:(NSInteger)source interruptionContext:(id)interruption;
+- (instancetype)initWithRecommendation:(NSInteger)recommendation;
+- (float)rate;
+- (id)currentItem;
+- (NSArray *)tracks;
+- (id)assetTrack;
+- (NSString *)mediaType;
+- (NSArray *)inputs;
+- (NSArray *)outputs;
+- (id)currentRoute;
+- (NSString *)portType;
+- (NSString *)portName;
+- (NSString *)UID;
+- (NSString *)category;
+- (NSString *)mode;
+- (NSUInteger)categoryOptions;
+- (instancetype)initWithRawDescription:(NSDictionary *)raw owningSession:(id)session;
+@end
+
+static NSString *SessionFile;
+static struct timespec SessionWritten;
+static BOOL Interrupted;                // told that an interruption began, and not yet that it ended
+enum { MostUnits = 16, MostQueues = 32 };
+static AudioUnit Units[MostUnits];      // the I/O units started and not stopped, as AudioOutputUnitStart was called
+static AudioQueueRef Queues[MostQueues];  // the audio queues started and not paused, stopped or disposed of
+static NSHashTable *Hardware;           // the AUAudioUnits whose hardware was started and not stopped, held weakly
+static BOOL (*StartHardware)(id, SEL, NSError **);
+static void (*StopHardware)(id, SEL);
+
+static BOOL HardwareStarted(id unit, SEL selector, NSError **error) {
+    BOOL started = StartHardware(unit, selector, error);
+    if (started) @synchronized(Hardware) { [Hardware addObject:unit]; }
+    return started;
+}
+
+static void HardwareStopped(id unit, SEL selector) {
+    @synchronized(Hardware) { [Hardware removeObject:unit]; }
+    StopHardware(unit, selector);
+}
+
+// AUHALOutputUnit is AudioToolboxCore's, which AudioToolbox loads, so it is there when the library starts.
+static void WatchHardware(void) {
+    Class units = objc_getClass("AUHALOutputUnit");
+    Method start = units ? class_getInstanceMethod(units, @selector(startHardwareAndReturnError:)) : NULL;
+    Method stop = units ? class_getInstanceMethod(units, @selector(stopHardware)) : NULL;
+    if (!start || !stop) {
+        NSLog(@"attrapp-audio: no AUHALOutputUnit to watch; an interruption will not stop AVAudioEngine");
+        return;
+    }
+    Hardware = [NSHashTable weakObjectsHashTable];
+    StartHardware = (BOOL (*)(id, SEL, NSError **))method_setImplementation(start, (IMP)HardwareStarted);
+    StopHardware = (void (*)(id, SEL))method_setImplementation(stop, (IMP)HardwareStopped);
+}
+
+// AVPlayer plays through an audio queue that MediaToolbox starts with AudioQueueStartWithFlags, which the library does
+// not see, and the runtime's MediaToolbox has no link to the session's interruptions: an AVPlayer played on through
+// one (measured). On a phone the player pauses, and AVPlayer says why: its rate changed for the reason
+// AVPlayerRateDidChangeReasonAudioSessionInterrupted. AVPlayer has its own way to set a rate with one of FigPlayer's
+// reasons, and turns reason 13 into that one (read: -_rateDidChangeNotificationPayloadForFigRateChangeReason:...). So
+// the library keeps the players that were set to play, weakly, and pauses those that play that way. Nothing plays them
+// again: on a phone the app does when the interruption ends saying it should resume.
+typedef struct { int64_t value; int32_t timescale; uint32_t flags; int64_t epoch; } Time;    // CMTime
+// FigPlaybackRateChangeReason, as the runtime's FigPlaybackRateChangeReasonGetDescription names them: 12
+// StopForRouteChange, 13 StopForInterruption.
+enum { StopForRouteChange = 12, AudioSessionInterrupted = 13 };
+static NSHashTable *Players;            // the AVPlayers that were set to play, held weakly
+static SEL SetRateSelector;
+static void (*SetRate)(id, SEL, float, Time, BOOL, int, BOOL);
+
+static void RateSet(id player, SEL selector, float rate, Time ramp, BOOL immediately, int reason, BOOL coordinated) {
+    if (rate != 0) @synchronized(Players) { [Players addObject:player]; }
+    SetRate(player, selector, rate, ramp, immediately, reason, coordinated);
+}
+
+// AVPlayer is AVFCore's, which AVFoundation loads, so it is there when the library starts in an app that links it.
+static void WatchPlayers(void) {
+    Class players = objc_getClass("AVPlayer");
+    SetRateSelector = sel_registerName("_setRate:withVolumeRampDuration:playImmediately:rateChangeReason:affectsCoordinatedPlayback:");
+    Method method = players ? class_getInstanceMethod(players, SetRateSelector) : NULL;
+    if (!players) return;
+    if (!method || strcmp(method_getTypeEncoding(method), "v56@0:8f16{?=qiIq}20B44i48B52") != 0) {
+        NSLog(@"attrapp-audio: AVPlayer is not as the library knows it; an interruption will not pause it");
+        return;
+    }
+    Players = [NSHashTable weakObjectsHashTable];
+    SetRate = (void (*)(id, SEL, float, Time, BOOL, int, BOOL))method_setImplementation(method, (IMP)RateSet);
+}
+
+// When the route an AVPlayer plays to goes, as headphones unplugged, a phone's server pauses the player: MediaToolbox
+// pauses a player on a route's removal unless it was told not to where its item has no sound
+// (kFigPlayerProperty_DisableAutoPauseOnRouteRemovalIfNoAudio, AVPlayer's -_setDisallowsAutoPauseOnRouteRemovalIfNoAudio:).
+// The library pauses the players that play, with the reason StopForRouteChange, of which AVPlayer tells the app no
+// reason of its own (read: -_rateDidChangeNotificationPayloadForFigRateChangeReason:rateChangeIdentifier:...
+// gives an empty payload for 12). AVAudioPlayer is not paused, as on a phone: the app pauses it itself.
+// PauseForRoute() returns how many it paused.
+static BOOL Pausable(id player) {
+    SEL disallows = sel_registerName("_disallowsAutoPauseOnRouteRemovalIfNoAudio");
+    if (![player respondsToSelector:disallows] || !((BOOL (*)(id, SEL))objc_msgSend)(player, disallows)) return YES;
+    for (id track in [[player currentItem] tracks])
+        if ([[[track assetTrack] mediaType] isEqual:@"soun"]) return YES;     // AVMediaTypeAudio
+    return NO;
+}
+
+static int PauseForRoute(void) {
+    NSArray *players = nil;
+    if (Players) @synchronized(Players) { players = Players.allObjects; }
+    int paused = 0;
+    for (id player in players)
+        if ([player rate] != 0 && Pausable(player)) SetRate(player, SetRateSelector, 0, (Time){0, 1, 1, 0}, NO, StopForRouteChange, NO), paused++;
+    return paused;
+}
+
+static OSStatus UnitStart(AudioUnit unit) {
+    OSStatus status = AudioOutputUnitStart(unit);
+    if (status == 0) {
+        os_unfair_lock_lock(&Lock);
+        BOOL known = NO;
+        for (int i = 0; i < MostUnits; i++) known = known || Units[i] == unit;
+        for (int i = 0; i < MostUnits && !known; i++)
+            if (!Units[i]) Units[i] = unit, known = YES;
+        os_unfair_lock_unlock(&Lock);
+    }
+    return status;
+}
+
+static void Queued(AudioQueueRef queue, BOOL runs) {
+    os_unfair_lock_lock(&Lock);
+    BOOL known = NO;
+    for (int i = 0; i < MostQueues; i++)
+        if (Queues[i] == queue) {
+            if (!runs) Queues[i] = NULL;
+            known = YES;
+        }
+    for (int i = 0; i < MostQueues && runs && !known; i++)
+        if (!Queues[i]) Queues[i] = queue, known = YES;
+    os_unfair_lock_unlock(&Lock);
+}
+
+static OSStatus QueueStart(AudioQueueRef queue, const AudioTimeStamp *at) {
+    OSStatus status = AudioQueueStart(queue, at);
+    if (status == 0) Queued(queue, YES);
+    return status;
+}
+
+static OSStatus QueuePause(AudioQueueRef queue) {
+    Queued(queue, NO);
+    return AudioQueuePause(queue);
+}
+
+static OSStatus QueueStop(AudioQueueRef queue, Boolean now) {
+    Queued(queue, NO);
+    return AudioQueueStop(queue, now);
+}
+
+static OSStatus QueueDispose(AudioQueueRef queue, Boolean now) {
+    Queued(queue, NO);
+    return AudioQueueDispose(queue, now);
+}
+
+static OSStatus UnitStop(AudioUnit unit) {
+    os_unfair_lock_lock(&Lock);
+    for (int i = 0; i < MostUnits; i++)
+        if (Units[i] == unit) Units[i] = NULL;
+    os_unfair_lock_unlock(&Lock);
+    return AudioOutputUnitStop(unit);
+}
+
+static NSString *Exported(const char *name, NSString *otherwise) {
+    void *symbol = dlsym(RTLD_DEFAULT, name);
+    return symbol && *(void **)symbol ? (__bridge NSString *)*(void **)symbol : otherwise;
+}
+
+static void Interrupt(BOOL begins, NSDictionary *said) {
+    int stopped = 0, paused = 0, halted = 0;
+    if (begins) {
+        AudioUnit running[MostUnits];
+        AudioQueueRef queues[MostQueues];
+        os_unfair_lock_lock(&Lock);
+        for (int i = 0; i < MostUnits; i++)
+            if (Units[i]) running[stopped++] = Units[i], Units[i] = NULL;
+        for (int i = 0; i < MostQueues; i++)
+            if (Queues[i]) queues[paused++] = Queues[i], Queues[i] = NULL;
+        os_unfair_lock_unlock(&Lock);
+        for (int i = 0; i < paused; i++) AudioQueuePause(queues[i]);
+        for (int i = 0; i < stopped; i++) AudioOutputUnitStop(running[i]);
+        NSArray *started = nil;
+        if (Hardware) @synchronized(Hardware) { started = Hardware.allObjects; }
+        for (id unit in started) [unit stopHardware];
+        stopped += (int)started.count;
+        NSArray *players = nil;
+        if (Players) @synchronized(Players) { players = Players.allObjects; }
+        for (id player in players)
+            if ([player rate] != 0) SetRate(player, SetRateSelector, 0, (Time){0, 1, 1, 0}, NO, AudioSessionInterrupted, NO), halted++;
+    }
+    // The session is asked only where the app has one: asking for it would make one.
+    Class sessions = Asked ? NSClassFromString(@"AVAudioSession") : Nil;
+    id session = sessions ? [sessions sharedInstance] : nil;
+    BOOL active = [session respondsToSelector:@selector(isActive)] && [session isActive];
+    NSUInteger reason = [said[@"reason"] isKindOfClass:NSNumber.class] ? [said[@"reason"] unsignedIntegerValue] : 0;
+    BOOL resume = [said[@"resume"] isKindOfClass:NSNumber.class] && [said[@"resume"] boolValue];
+    if (begins ? !active || Interrupted : !Interrupted) {
+        if (begins)
+            NSLog(@"attrapp-audio: the audio is interrupted; %d audio queues paused, %d I/O units stopped, %d players paused; the session is %@, so nothing is told",
+                  paused, stopped, halted, session ? (active ? @"told already" : @"not active") : @"not there");
+        return;
+    }
+    Interrupted = begins;
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    NSString *type = Exported("AVAudioSessionInterruptionTypeKey", @"AVAudioSessionInterruptionTypeKey");
+    NSError *error = nil;
+    BOOL inactive = NO;
+    if (begins) {
+        [center postNotificationName:Exported("AVAudioSessionInterruptionNotification", @"AVAudioSessionInterruptionNotification") object:session
+                            userInfo:@{type: @1, Exported("AVAudioSessionInterruptionReasonKey", @"AVAudioSessionInterruptionReasonKey"): @(reason)}];
+        inactive = [session setActive:NO error:&error];
+        id interruption = [[NSClassFromString(@"AVAudioSessionInterruptionContext") alloc] initWithReason:reason wasSuspended:NO];
+        id context = [[NSClassFromString(@"AVAudioSessionDeactivationContext") alloc] initWithSource:2 interruptionContext:interruption];
+        if (context)
+            [center postNotificationName:Exported("AVAudioSessionDidBecomeInactiveNotification", @"AVAudioSessionDidBecomeInactiveNotification") object:session
+                                userInfo:@{Exported("AVAudioSessionDeactivationContextKey", @"AVAudioSessionDeactivationContextKey"): context}];
+    } else {
+        [center postNotificationName:Exported("AVAudioSessionInterruptionNotification", @"AVAudioSessionInterruptionNotification") object:session
+                            userInfo:@{type: @0, Exported("AVAudioSessionInterruptionOptionKey", @"AVAudioSessionInterruptionOptionKey"): @(resume ? 1 : 0)}];
+        id context = [[NSClassFromString(@"AVAudioSessionResumptionContext") alloc] initWithRecommendation:resume ? 1 : 0];
+        if (context)
+            [center postNotificationName:Exported("AVAudioSessionResumptionRecommendationNotification", @"AVAudioSessionResumptionRecommendationNotification")
+                                  object:session userInfo:@{Exported("AVAudioSessionResumptionContextKey", @"AVAudioSessionResumptionContextKey"): context}];
+    }
+    if (begins)
+        NSLog(@"attrapp-audio: the audio is interrupted; %d audio queues paused, %d I/O units stopped, %d players paused; the app was told, reason %lu; the session %@",
+              paused, stopped, halted, (unsigned long)reason, inactive ? @"made inactive" : [NSString stringWithFormat:@"stayed active: %@", error]);
+    else
+        NSLog(@"attrapp-audio: the audio is no longer interrupted; the app was told, %@", resume ? @"should resume" : @"should not resume");
+}
+
+static void ReadSession(void) {
+    struct stat status;
+    BOOL exists = stat(SessionFile.fileSystemRepresentation, &status) == 0;
+    struct timespec written = exists ? status.st_mtimespec : (struct timespec){0};
+    if (written.tv_sec == SessionWritten.tv_sec && written.tv_nsec == SessionWritten.tv_nsec) return;
+    SessionWritten = written;
+    NSData *data = exists ? [NSData dataWithContentsOfFile:SessionFile] : nil;
+    NSDictionary *said = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    if (![said isKindOfClass:NSDictionary.class]) said = @{};
+    Interrupt([said[@"interrupted"] isKindOfClass:NSNumber.class] && [said[@"interrupted"] boolValue], said);
+}
+
+// A session asked to be active while the device's audio is interrupted: refused, as a phone's server refuses an app
+// while a call has the audio, with AVAudioSessionErrorCodeInsufficientPriority ('!pri') and "Session activation
+// failed", as developers' reports of phones show it (a phone was not compared here), unless the session mixes with
+// others: the Ambient category does, and the options MixWithOthers, DuckOthers and InterruptSpokenAudioAndMixWithOthers
+// make the other categories do. The session stays as it was. It goes for an app that was told the interruption began
+// and for one started during it, which was told nothing, until session.json says it has ended; the file is read at
+// each asking, not at the timer's next look. Sound an app starts without asking, an audio queue or an AVAudioPlayer told
+// to play, is not refused.
+static BOOL (*SetActive)(id, SEL, BOOL, NSError **);
+static BOOL (*SetActiveWithOptions)(id, SEL, BOOL, NSUInteger, NSError **);
+
+static BOOL Refused(id session, NSError **error) {
+    NSData *data = SessionFile ? [NSData dataWithContentsOfFile:SessionFile] : nil;
+    NSDictionary *said = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    if (![said isKindOfClass:NSDictionary.class] || ![said[@"interrupted"] isKindOfClass:NSNumber.class] || ![said[@"interrupted"] boolValue]) return NO;
+    NSUInteger mixes = 0x1 | 0x2 | 0x11;    // MixWithOthers, DuckOthers, InterruptSpokenAudioAndMixWithOthers
+    if ([[session category] isEqualToString:Exported("AVAudioSessionCategoryAmbient", @"AVAudioSessionCategoryAmbient")] || ([session categoryOptions] & mixes))
+        return NO;
+    if (error) *error = [NSError errorWithDomain:NSOSStatusErrorDomain code:561017449 userInfo:@{NSLocalizedDescriptionKey: @"Session activation failed"}];
+    NSLog(@"attrapp-audio: the app asked for its session to be active during an interruption, in %@, which does not mix with others; refused, insufficient priority",
+          [session category]);
+    return YES;
+}
+
+static BOOL Activated(id session, SEL selector, BOOL active, NSError **error) {
+    return active && Refused(session, error) ? NO : SetActive(session, selector, active, error);
+}
+
+static BOOL ActivatedWithOptions(id session, SEL selector, BOOL active, NSUInteger options, NSError **error) {
+    return active && Refused(session, error) ? NO : SetActiveWithOptions(session, selector, active, options, error);
+}
+
+static void WatchActivation(void) {
+    Class class = objc_getClass("AVAudioSession");
+    Method plain = class ? class_getInstanceMethod(class, @selector(setActive:error:)) : NULL;
+    Method optioned = class ? class_getInstanceMethod(class, sel_registerName("setActive:withOptions:error:")) : NULL;
+    if (plain) SetActive = (BOOL (*)(id, SEL, BOOL, NSError **))method_setImplementation(plain, (IMP)Activated);
+    if (optioned) SetActiveWithOptions = (BOOL (*)(id, SEL, BOOL, NSUInteger, NSError **))method_setImplementation(optioned, (IMP)ActivatedWithOptions);
+}
+
+// The device's volume as the app reads it, and its observers told when it changes, as a phone's session tells them:
+// the runtime's session reads the new volume from the device's audio settings and changes outputVolume without telling
+// anyone (measured: no key-value observing and no notification). The library looks four times a second, once the
+// process has asked the hardware something. For an observer that asks for the old value, outputVolume says the old one
+// until it has been told that it will change, on the thread that tells it only: read on another thread at that moment,
+// a global old value had the app read the volume go back for an instant (audio-32).
+static float (*OutputVolume)(id, SEL);
+static __thread float Shown = NAN;      // what outputVolume says on this thread while the observers are told it will change
+static float LastVolume = NAN;
+
+static float ShownVolume(id session, SEL selector) {
+    const float shown = Shown;
+    return isnan(shown) ? OutputVolume(session, selector) : shown;
+}
+
+static void WatchVolume(void) {
+    Class class = objc_getClass("AVAudioSession");
+    Method method = class ? class_getInstanceMethod(class, sel_registerName("outputVolume")) : NULL;
+    if (method) OutputVolume = (float (*)(id, SEL))method_setImplementation(method, (IMP)ShownVolume);
+}
+
+static void TellVolume(void) {
+    if (!Asked || !OutputVolume) return;
+    id session = [objc_getClass("AVAudioSession") sharedInstance];
+    const float now = OutputVolume(session, sel_registerName("outputVolume"));
+    if (!isnan(LastVolume) && now != LastVolume) {
+        Shown = LastVolume;
+        [session willChangeValueForKey:@"outputVolume"];
+        Shown = NAN;
+        [session didChangeValueForKey:@"outputVolume"];
+        NSLog(@"attrapp-audio: the device's volume is %.2f; the app's observers were told", now);
+    }
+    LastVolume = now;
+}
+
+// MPVolumeView's slider, as a phone's audio server makes it work. MediaPlayer's system data source
+// (MPVolumeControllerSystemDataSource, behind MPVolumeView's slider and MPVolumeController) asks MediaExperience's
+// AVSystemController for the volume, its category and whether it can be set, and sets it there. In a Simulator
+// +[AVSystemController sharedAVSystemController] is nil, so the source has no category, its reload does nothing, and
+// it says it is not available: capabilities 0, volume 0 (measured, and read: -_reload returns when it has no
+// category). MPVolumeView then makes no slider, and an app that sets the volume with the view's slider, as apps do
+// that turn it up themselves, finds none (measured). On a phone the server says the speaker's volume can be set. So
+// the source's reload, whose work is to ask AVSystemController and hand on what it says, is the library's: it tells
+// the source what the server would, through the source's own methods: capabilities 3, relative and absolute
+// (absolute, 2, is what makes the source available, read: -updateVolumeControlCapabilities:; that a phone's speaker
+// has both is inferred), the category Audio/Video, and the device's volume, sim_volume in the device's audio settings
+// (the file SIMULATOR_AUDIO_SETTINGS_PATH names), which it reads rather than make the app a session. The source's own
+// reload, given a category, went on to ask the AVSystemController that is not there and set the capabilities back to
+// 0 (measured). As on a phone, where the reload asks on a queue of its own and answers on the main queue (read), the
+// answer comes on the main queue a moment after the source is made: by then the controller and the slider that made
+// it listen, and the slider shows the volume. Told at once instead, while the source was being made, the controller
+// heard it and the slider never did, and read 0 (measured). When the app sets the volume through the source, by the slider or MPVolumeController, the source keeps
+// it as before and the library sets the device's volume as SpringBoard sets it, with its notify state
+// (com.apple.springboard.volumestate, a percent): CoreSimulatorBridge writes that into the device's audio settings,
+// and every app's session reads it there, as every app on a phone hears the server's new volume. When the device's
+// volume changes, the sources are told on the main queue, as AVSystemController's notifications reach them.
+@interface NSObject (AttrappVolumeControl)
+- (void)updateVolumeControlCapabilities:(unsigned)capabilities;
+- (void)_setVolumeAudioCategory:(NSString *)category;
+- (void)updateVolume:(float)volume silenceVolumeHUD:(BOOL)silence;
+@end
+
+enum { VolumeRelative = 1, VolumeAbsolute = 2 };  // the source's capabilities
+static NSHashTable *Sources;            // MediaPlayer's system volume data sources, held weakly, used on the main queue
+static void (*SetSourceVolume)(id, SEL, float);
+static float SourcesVolume = NAN;       // what the sources were last told, on the timer's queue
+static struct timespec VolumeWritten;   // the settings file as it was when last read for them
+
+// The device's volume as its audio settings say, 0 to 1, or NAN where they do not say.
+static float DeviceVolume(void) {
+    const char *settings = getenv("SIMULATOR_AUDIO_SETTINGS_PATH");
+    NSDictionary *set = settings ? [NSDictionary dictionaryWithContentsOfFile:@(settings)] : nil;
+    return [set[@"sim_volume"] isKindOfClass:NSNumber.class] ? [set[@"sim_volume"] floatValue] / 100 : NAN;
+}
+
+static void Seed(id source, float volume) {
+    [source updateVolumeControlCapabilities:VolumeRelative | VolumeAbsolute];
+    [source _setVolumeAudioCategory:@"Audio/Video"];
+    if (!isnan(volume)) [source updateVolume:volume silenceVolumeHUD:YES];
+}
+
+static void Reloaded(id source, SEL selector) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [Sources addObject:source];
+        Seed(source, DeviceVolume());
+    });
+}
+
+static void SourceVolumeSet(id source, SEL selector, float volume) {
+    SetSourceVolume(source, selector, volume);
+    const uint64_t percent = (uint64_t)lroundf(fminf(fmaxf(volume, 0), 1) * 100);
+    int token = 0;
+    if (notify_register_check("com.apple.springboard.volumestate", &token) != NOTIFY_STATUS_OK) {
+        NSLog(@"attrapp-audio: the app set the volume to %llu%%, and SpringBoard's state could not be set (notify status %u)", percent,
+              notify_register_check("com.apple.springboard.volumestate", &token));
+        return;
+    }
+    notify_set_state(token, percent);
+    notify_cancel(token);
+    notify_post("com.apple.springboard.volumestate");
+    NSLog(@"attrapp-audio: the app set the device's volume to %llu%%, as a phone's server lets it", percent);
+}
+
+// On the timer's queue: the sources told when the device's volume changes, whoever changed it.
+static void TellSources(void) {
+    const char *settings = getenv("SIMULATOR_AUDIO_SETTINGS_PATH");
+    struct stat status;
+    if (!Sources || !settings || stat(settings, &status) != 0) return;
+    if (status.st_mtimespec.tv_sec == VolumeWritten.tv_sec && status.st_mtimespec.tv_nsec == VolumeWritten.tv_nsec) return;
+    VolumeWritten = status.st_mtimespec;
+    const float now = DeviceVolume();
+    if (isnan(now) || now == SourcesVolume) return;
+    SourcesVolume = now;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        for (id source in Sources.allObjects) [source updateVolume:now silenceVolumeHUD:NO];
+    });
+}
+
+// MPVolumeControllerSystemDataSource is MediaPlayer's, there when the library starts in an app that links MediaPlayer.
+static void WatchVolumeControl(void) {
+    Class sources = objc_getClass("MPVolumeControllerSystemDataSource");
+    Method reload = sources ? class_getInstanceMethod(sources, sel_registerName("_reload")) : NULL;
+    Method set = sources ? class_getInstanceMethod(sources, sel_registerName("setVolume:")) : NULL;
+    if (!sources) return;
+    BOOL known = reload && set && [sources instancesRespondToSelector:@selector(updateVolumeControlCapabilities:)]
+        && [sources instancesRespondToSelector:@selector(_setVolumeAudioCategory:)]
+        && [sources instancesRespondToSelector:@selector(updateVolume:silenceVolumeHUD:)];
+    if (!known || strcmp(method_getTypeEncoding(set), "v20@0:8f16") != 0) {
+        NSLog(@"attrapp-audio: MediaPlayer's volume data source is not as the library knows it; MPVolumeView's slider stays away");
+        return;
+    }
+    Sources = [NSHashTable weakObjectsHashTable];
+    method_setImplementation(reload, (IMP)Reloaded);
+    SetSourceVolume = (void (*)(id, SEL, float))method_setImplementation(set, (IMP)SourceVolumeSet);
+}
+
+// Headphones, as a phone's audio server describes them. A Simulator's session makes its route from its category alone,
+// the speaker and the built-in microphone, and never says that it changed (read: -[AVAudioSession currentRoute] is
+// -initWithCategory:owningSession:; measured). On a phone the server describes the route in a dictionary that the
+// session turns into AVAudioSessionRouteDescription with -initWithRawDescription:owningSession:, which the runtime's
+// AudioSession has too: kMXAudioRoute_Headphone becomes AVAudioSessionPortHeadphones, kMXAudioRoute_MicrophoneWired
+// AVAudioSessionPortHeadsetMic, kMXAudioRoute_HeadphonesBT AVAudioSessionPortBluetoothA2DP and kMXAudioRoute_HeadsetBT
+// AVAudioSessionPortBluetoothHFP (measured). route.json in the same folder says whether they are in, and which:
+//     {"headphones": true, "kind": "wired"}    {"headphones": true, "kind": "bluetooth", "name": "AirPods"}
+// While they are, the route the app reads is the one a phone would give its category. Wired headphones with a
+// microphone take the speaker's place, and their microphone the built-in one's where the category records. Bluetooth
+// headphones with a microphone, as AirPods are, are used as a phone uses them (Apple's documentation of the category
+// options): hands-free (HFP), output and input, where the category records and allows it, as the chat modes do by
+// themselves; otherwise in stereo (A2DP), for output only, where the category only plays or allows it; otherwise not at
+// all. The app's available inputs add the headphones' microphone while the route has it. Ports are named as a phone
+// names them. Headphones that are in as the app opens are read as the library starts, so that the app's route begins
+// with them and nothing is told of them, as on a phone: read on the first look a quarter of a second later instead,
+// they were told to an app that had asked for its session by then as a new device (flight-audio-1). When they go in
+// or out and the app's route changes with it, an app that has asked the hardware something
+// is told AVAudioSessionRouteChangeNotification, with the reason (a new device, or the old one gone) and the route
+// before, on the library's queue, as the session tells it on a phone. When they go, an AVPlayer that plays is paused
+// first, as a phone's server pauses it (PauseForRoute() above); also in an app that never asked for its session, whose
+// category plays to headphones of either kind. Nothing else changes: what the app plays is still kept, and a
+// category's own change is not told.
+enum { Unplugged, Wired, Bluetooth };
+enum { AllowBluetoothHFP = 4, AllowBluetoothA2DP = 32 };  // AVAudioSessionCategoryOptions
+static NSString *RouteFile;
+static struct timespec RouteWritten;
+static volatile int Headphones;
+static NSString *HeadphonesName;  // Bluetooth headphones' name, read and written under @synchronized (RouteFile)
+static id (*CurrentRoute)(id, SEL);
+static id (*AvailableInputs)(id, SEL);
+
+static NSDictionary *Port(int identifier, NSString *type, NSString *name, NSString *uid) {
+    NSString *key = @"kMXSession_RouteDetailedDescriptionKey_";
+    BOOL headphones = [@[@"kMXAudioRoute_Headphone", @"kMXAudioRoute_HeadphonesBT", @"kMXAudioRoute_HeadsetBT"] containsObject:type];
+    return @{[key stringByAppendingString:@"ID"]: @(identifier), [key stringByAppendingString:@"PortType"]: type,
+             [key stringByAppendingString:@"Name"]: name, [key stringByAppendingString:@"UID"]: uid,
+             [key stringByAppendingString:@"IsHeadphones"]: @(headphones)};
+}
+
+static id Route(id session, SEL selector) {
+    id route = CurrentRoute(session, selector);
+    int headphones = Headphones;
+    if (!headphones || !route) return route;
+    NSArray *outputs = [route outputs], *inputs = [route inputs];
+    if (headphones == Wired) {
+        outputs = outputs.count ? @[Port(0x6870, @"kMXAudioRoute_Headphone", @"Headphones", @"Wired Headphones")] : @[];
+        inputs = inputs.count ? @[Port(0x6d77, @"kMXAudioRoute_MicrophoneWired", @"Headset Microphone", @"Wired Microphone")] : @[];
+    } else {
+        NSString *name;
+        @synchronized (RouteFile) {
+            name = HeadphonesName ?: @"Headphones";
+        }
+        NSString *address = @"02:00:00:00:00:01";  // a locally administered address, a phone's UIDs are the device's
+        NSUInteger options = [session categoryOptions];
+        BOOL chat = [@[@"AVAudioSessionModeVoiceChat", @"AVAudioSessionModeVideoChat", @"AVAudioSessionModeGameChat"] containsObject:[session mode]];
+        if (inputs.count && ((options & AllowBluetoothHFP) || chat)) {
+            outputs = outputs.count ? @[Port(0x6268, @"kMXAudioRoute_HeadsetBT", name, [address stringByAppendingString:@"-tsco"])] : @[];
+            inputs = @[Port(0x6268, @"kMXAudioRoute_MicrophoneBluetooth", name, [address stringByAppendingString:@"-tsco"])];
+        } else if (outputs.count && (!inputs.count || (options & AllowBluetoothA2DP))) {
+            NSMutableArray *own = [NSMutableArray array];
+            for (id input in inputs) [own addObject:Port(0x6d62, @"kMXAudioRoute_MicrophoneBuiltIn", [input portName], [input UID])];
+            outputs = @[Port(0x6261, @"kMXAudioRoute_HeadphonesBT", name, [address stringByAppendingString:@"-tacl"])];
+            inputs = own;
+        } else {
+            return route;
+        }
+    }
+    NSString *key = @"kMXSession_RouteDetailedDescriptionKey_";
+    id plugged = [[objc_getClass("AVAudioSessionRouteDescription") alloc]
+        initWithRawDescription:@{[key stringByAppendingString:@"Outputs"]: outputs, [key stringByAppendingString:@"Inputs"]: inputs} owningSession:session];
+    return plugged ?: route;
+}
+
+// The headphones' microphone among the inputs the app may choose, while the route has it. Choosing one is not followed.
+static id Inputs(id session, SEL selector) {
+    NSArray *available = AvailableInputs(session, selector);
+    if (!Headphones || ![available isKindOfClass:NSArray.class]) return available;
+    NSMutableArray *ports = [available mutableCopy];
+    for (id input in [[session currentRoute] inputs])
+        if (![[ports valueForKey:@"UID"] containsObject:[input UID]]) [ports addObject:input];
+    return ports;
+}
+
+static void WatchRoute(void) {
+    Class class = objc_getClass("AVAudioSession");
+    Method method = class ? class_getInstanceMethod(class, sel_registerName("currentRoute")) : NULL;
+    Method available = class ? class_getInstanceMethod(class, sel_registerName("availableInputs")) : NULL;
+    if (!method || !class_getInstanceMethod(objc_getClass("AVAudioSessionRouteDescription"), sel_registerName("initWithRawDescription:owningSession:")))
+        return;
+    CurrentRoute = (id (*)(id, SEL))method_setImplementation(method, (IMP)Route);
+    if (available) AvailableInputs = (id (*)(id, SEL))method_setImplementation(available, (IMP)Inputs);
+}
+
+// A route in a few words, to know whether it changed: each port's type and UID.
+static NSString *Described(id route) {
+    NSMutableArray *ports = [NSMutableArray array];
+    for (id port in [route outputs]) [ports addObject:[NSString stringWithFormat:@"out %@ %@", [port portType], [port UID]]];
+    for (id port in [route inputs]) [ports addObject:[NSString stringWithFormat:@"in %@ %@", [port portType], [port UID]]];
+    return [ports componentsJoinedByString:@", "];
+}
+
+static void ReadRoute(BOOL tell) {
+    struct stat status;
+    BOOL exists = stat(RouteFile.fileSystemRepresentation, &status) == 0;
+    struct timespec written = exists ? status.st_mtimespec : (struct timespec){0};
+    if (written.tv_sec == RouteWritten.tv_sec && written.tv_nsec == RouteWritten.tv_nsec) return;
+    RouteWritten = written;
+    NSData *data = exists ? [NSData dataWithContentsOfFile:RouteFile] : nil;
+    NSDictionary *said = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    if (![said isKindOfClass:NSDictionary.class]) said = nil;
+    BOOL in = [said[@"headphones"] isKindOfClass:NSNumber.class] && [said[@"headphones"] boolValue];
+    int now = !in ? Unplugged : [said[@"kind"] isEqual:@"bluetooth"] ? Bluetooth : Wired;
+    NSString *name = [said[@"name"] isKindOfClass:NSString.class] && [said[@"name"] length] ? said[@"name"] : @"Headphones";
+    NSString *was;
+    @synchronized (RouteFile) {
+        was = HeadphonesName;
+    }
+    if (now == Headphones && (now != Bluetooth || [name isEqualToString:was])) return;
+    NSString *what = now == Unplugged ? @"out" : now == Wired ? @"wired, in" : [NSString stringWithFormat:@"Bluetooth, %@, in", name];
+    // The session is asked only where the app has one: asking for it would make one.
+    id session = tell && Asked && CurrentRoute ? [objc_getClass("AVAudioSession") sharedInstance] : nil;
+    id before = session ? [session currentRoute] : nil;
+    @synchronized (RouteFile) {
+        HeadphonesName = name;
+    }
+    Headphones = now;
+    if (!tell) {
+        NSLog(@"attrapp-audio: headphones %@ as the app opens; its route begins with them", what);
+        return;
+    }
+    BOOL changed = session && before && ![Described(before) isEqualToString:Described([session currentRoute])];
+    int paused = now == Unplugged && (!session || changed) ? PauseForRoute() : 0;
+    NSString *players = paused == 1 ? @"; an AVPlayer paused" : paused ? [NSString stringWithFormat:@"; %d AVPlayers paused", paused] : @"";
+    if (!session || !before) {
+        NSLog(@"attrapp-audio: headphones %@; the app has no audio session, so nothing is told%@", what, players);
+        return;
+    }
+    if (!changed) {
+        NSLog(@"attrapp-audio: headphones %@; the app's category keeps its route, so nothing is told", what);
+        return;
+    }
+    NSString *reasonKey = Exported("AVAudioSessionRouteChangeReasonKey", @"AVAudioSessionRouteChangeReasonKey");
+    NSString *beforeKey = Exported("AVAudioSessionRouteChangePreviousRouteKey", @"AVAudioSessionRouteChangePreviousRouteKey");
+    [NSNotificationCenter.defaultCenter postNotificationName:Exported("AVAudioSessionRouteChangeNotification", @"AVAudioSessionRouteChangeNotification")
+                                                      object:session userInfo:@{reasonKey: @(now ? 1 : 2), beforeKey: before}];
+    NSLog(@"attrapp-audio: headphones %@; the app was told the route changed, %@%@", what, now ? @"a new device" : @"the old device gone", players);
+}
+
+static void WatchSession(void) {
+    if (!Folder) return;
+    SessionFile = [Folder stringByAppendingPathComponent:@"session.json"];
+    RouteFile = [Folder stringByAppendingPathComponent:@"route.json"];
+    struct stat status;
+    if (stat(SessionFile.fileSystemRepresentation, &status) == 0) SessionWritten = status.st_mtimespec;
+    ReadRoute(NO);
+    static dispatch_source_t timer;
+    dispatch_queue_t queue = dispatch_queue_create("attrapp.audio.session", DISPATCH_QUEUE_SERIAL);
+    timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC), 250 * NSEC_PER_MSEC, 50 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(timer, ^{ @autoreleasepool { ReadSession(); ReadRoute(YES); TellVolume(); TellSources(); } });
+    dispatch_resume(timer);
+}
 
 // The older API, turned into the same questions.
 
@@ -993,6 +1730,13 @@ __attribute__((constructor)) static void Begin(void) {
     SetOutput = [set[@"sim_output_device_uid"] isKindOfClass:NSString.class] ? set[@"sim_output_device_uid"] : nil;
     // What is heard is read when the clock starts, not here: a sound file is converted by AudioToolbox, which an app
     // that never plays or records need not be made to do at launch.
+    WatchHardware();
+    WatchPlayers();
+    WatchVolume();
+    WatchVolumeControl();
+    WatchRoute();
+    WatchSession();
+    WatchActivation();
     if (Talks) fprintf(stderr, "attrapp-audio is the audio hardware of this process; it hears %s\n", HeardFile.UTF8String ?: "silence, with no folder named");
     // A line in the app's log, for whoever wants to know whether the library is in it.
     NSLog(@"attrapp-audio: in %@", NSBundle.mainBundle.bundleIdentifier ?: @(getprogname()));
@@ -1016,4 +1760,6 @@ __attribute__((used, section("__DATA,__interpose"))) static const struct {
     INSTEAD(DeviceGet, AudioDeviceGetProperty), INSTEAD(DeviceInfo, AudioDeviceGetPropertyInfo), INSTEAD(DeviceSet, AudioDeviceSetProperty),
     INSTEAD(DeviceListen, AudioDeviceAddPropertyListener), INSTEAD(DeviceForget, AudioDeviceRemovePropertyListener),
     INSTEAD(AddProc, AudioDeviceAddIOProc), INSTEAD(RemoveProc, AudioDeviceRemoveIOProc),
+    INSTEAD(UnitStart, AudioOutputUnitStart), INSTEAD(UnitStop, AudioOutputUnitStop),
+    INSTEAD(QueueStart, AudioQueueStart), INSTEAD(QueuePause, AudioQueuePause), INSTEAD(QueueStop, AudioQueueStop), INSTEAD(QueueDispose, AudioQueueDispose),
 };

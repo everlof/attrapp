@@ -10,11 +10,11 @@
 // sends an app, handed to UIKit through the entry it has for that. UIKit then makes its own UIScreen and
 // UIWindow, the content sits in a view controller, and the alert is presented, not placed.
 //
-// The same program runs inside a booted device (experiments/empty_device.py spawn). There the mock display is
+// The same program runs inside a booted device (device/empty_device.py spawn). There the mock display is
 // given only if CoreAnimation reports no display, and `stay` or `stay:SECONDS` keeps the process after drawing.
 //
 // In a device that runs the compositor and no SpringBoard it can be the home-screen process, and then its
-// window is on the device's screen (experiments/empty_device.py home builds it with the identity that takes):
+// window is on the device's screen (device/empty_device.py home builds it with the identity that takes):
 //   app       start through UIApplicationMain with UIKit's application class for a home-screen process
 //   root      make the window a UIRootSceneWindow, the kind that goes straight onto a display
 //   checkin   check in with the compositor as the home-screen process and report that it has launched

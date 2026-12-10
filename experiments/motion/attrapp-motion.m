@@ -39,8 +39,20 @@
 // the activity or the altimeter answers; denied, they answer CMErrorMotionActivityNotAuthorized (105) as on a phone.
 // With no device there is no tccd: ATTRAPP_MOTION_PERMISSION=granted answers for it.
 //
-// Not here: CMHeadphoneMotionManager (it needs AirPods), CMBatchedSensorManager, the private managers, and a phone's
-// noise and biases: the samples are exact.
+// AirPods' head motion (CMHeadphoneMotionManager), read in the runtime on 10 December 2026: the Simulator's CoreMotion has
+// the whole class, but -isDeviceMotionAvailable is a bare NO and its link to the service is four empty methods of
+// CMHeadphoneMotionManagerInternal (connect, disconnect, connectStatus, disconnectStatus). On a phone or a Mac that link is
+// an XPC connection to relatived (com.apple.relatived.public for the motion, com.apple.relatived.status for the
+// connection), whose messages reach the manager on its own queue as -onStatusEventPrivate: (EventType Connect, with
+// AvailableReferenceFrames, or Disconnect) and -onDeviceMotionPrivate: (a CMDeviceMotion). The rest is CoreMotion's: the
+// start asks TCC for Motion & Fitness and goes on whatever the answer, keeps the app's queue and handler, tells the
+// delegate of the connection on that queue, sets the first sample's attitude as the reference of the ones after, and
+// hands each on. So the library plays relatived: available while a motion is set, and while CoreMotion streams it sends
+// the connection as the device's headphones are put on or taken off, and a sample every 1/25 s while they are on and
+// Motion & Fitness is allowed (25 Hz is what developers and studies report of AirPods; not measured here).
+//
+// Not here: CMHeadphoneActivityManager, CMBatchedSensorManager, the private managers, and a phone's noise and biases:
+// the samples are exact.
 #import <CoreMotion/CoreMotion.h>
 #import <Foundation/Foundation.h>
 #import <objc/message.h>
@@ -271,6 +283,40 @@ static NSDictionary *SampleAt(AttrappRecording *recording, NSDictionary *play, d
     return samples[low];
 }
 
+// What a gait does to the body at a time: a sway of the hips about the vertical (its angle and rate), and the user's
+// acceleration given the body's up and side in the frame of what it moves, the phone or the head.
+typedef struct {
+    NSString *kind;
+    double since, cadence, phase;
+    BOOL stepping;
+    double sway, swayRate;
+} Stride;
+
+static Stride StrideAt(NSDictionary *motion, double epoch) {
+    NSDictionary *gait = Gait(motion);
+    Stride stride = {0};
+    stride.kind = [gait[@"kind"] isKindOfClass:NSString.class] ? gait[@"kind"] : @"still";
+    stride.since = epoch - Number(gait[@"since"], epoch);
+    stride.cadence = Number(gait[@"cadence"], 0) / 60;
+    stride.phase = 2 * M_PI * stride.cadence * stride.since;
+    stride.stepping = ([stride.kind isEqual:@"walk"] || [stride.kind isEqual:@"run"]) && stride.cadence > 0;
+    stride.swayRate = stride.stepping ? 0.12 * cos(stride.phase / 2) : 0;
+    stride.sway = stride.stepping ? 0.12 * sin(stride.phase / 2) / (M_PI * stride.cadence) : 0;
+    return stride;
+}
+
+static Vector3 StrideAcceleration(Stride stride, Vector3 up, Vector3 side) {
+    double phase = stride.phase;
+    if (stride.stepping) {
+        double bounce = [stride.kind isEqual:@"run"] ? 0.9 : 0.28;
+        return Add(Scale(up, bounce * sin(phase)), Scale(side, bounce * 0.3 * sin(phase / 2)));
+    }
+    if ([stride.kind isEqual:@"cycle"]) return Add(Scale(side, 0.08 * sin(phase)), Scale(up, 0.04 * sin(2 * phase)));
+    if ([stride.kind isEqual:@"drive"])
+        return Add(Scale(up, 0.02 * sin(2 * M_PI * 11 * stride.since)), Scale(side, 0.03 * sin(2 * M_PI * 0.4 * stride.since)));
+    return V(0, 0, 0);
+}
+
 // The motion at a moment, consistent in itself: the accelerometer reads gravity, which follows the attitude, and the
 // user's acceleration; the rotation rate is what turns the attitude, so a turn, a walk's sway and a shake move the
 // attitude as much as the gyroscope says.
@@ -279,17 +325,15 @@ static Moment MomentAt(double uptime) {
     NSDictionary *motion = Motion(&recording) ?: @{};
     double epoch = Epoch(uptime);
     Moment moment = {0};
-    NSDictionary *pose = Dictionary(motion[@"pose"]), *heading = Dictionary(motion[@"heading"]), *gait = Gait(motion);
+    NSDictionary *pose = Dictionary(motion[@"pose"]), *heading = Dictionary(motion[@"heading"]);
     double pitch = Number(pose[@"pitch"], 0) * M_PI / 180, roll = Number(pose[@"roll"], 0) * M_PI / 180;
     double turn = Number(heading[@"rate"], 0) * M_PI / 180;
     moment.yaw = Number(heading[@"yaw"], 0) * M_PI / 180 + turn * MAX(epoch - Number(heading[@"at"], epoch), 0);
     moment.height = HeightAt(motion, epoch);
     // The gait: one bounce of the body for each step, up and down along gravity, and a sway of the hips to the side and
     // about the vertical at half the cadence. A car hums and sways a little; a bicycle is pedalled at its cadence.
-    NSString *kind = [gait[@"kind"] isKindOfClass:NSString.class] ? gait[@"kind"] : @"still";
-    double since = epoch - Number(gait[@"since"], epoch), cadence = Number(gait[@"cadence"], 0) / 60, phase = 2 * M_PI * cadence * since;
-    BOOL stepping = ([kind isEqual:@"walk"] || [kind isEqual:@"run"]) && cadence > 0;
-    double swayRate = stepping ? 0.12 * cos(phase / 2) : 0, sway = stepping ? 0.12 * sin(phase / 2) / (M_PI * cadence) : 0;
+    Stride stride = StrideAt(motion, epoch);
+    double swayRate = stride.swayRate, sway = stride.sway;
     // A shake: the phone thrown left and right along its x axis, five times a second, and twisted about its z axis
     // with it, for the shake's seconds.
     NSDictionary *shake = Dictionary(motion[@"shake"]);
@@ -299,14 +343,7 @@ static Moment MomentAt(double uptime) {
     Vector3 up = IntoPhone(moment.attitude, V(0, 0, 1));
     Vector3 side = IntoPhone(moment.attitude, V(sin(moment.yaw), -cos(moment.yaw), 0));
     moment.rotation = Add(Scale(up, turn + swayRate), V(0, 0, envelope * 3.0 * cos(w * shaken)));
-    if (stepping) {
-        double bounce = [kind isEqual:@"run"] ? 0.9 : 0.28;
-        moment.user = Add(Scale(up, bounce * sin(phase)), Scale(side, bounce * 0.3 * sin(phase / 2)));
-    } else if ([kind isEqual:@"cycle"]) {
-        moment.user = Add(Scale(side, 0.08 * sin(phase)), Scale(up, 0.04 * sin(2 * phase)));
-    } else if ([kind isEqual:@"drive"]) {
-        moment.user = Add(Scale(up, 0.02 * sin(2 * M_PI * 11 * since)), Scale(side, 0.03 * sin(2 * M_PI * 0.4 * since)));
-    }
+    moment.user = StrideAcceleration(stride, up, side);
     if (envelope > 0) moment.user = Add(moment.user, V(2.4 * envelope * sin(w * shaken), 0.4 * envelope * sin(2 * w * shaken), 0));
     // A recording overrides whatever it has: an attitude (pitch, roll and yaw in degrees), the user's acceleration (g),
     // the rotation rate (rad/s), the field (µT), the raw accelerometer (g) and a height (m).
@@ -326,6 +363,34 @@ static Moment MomentAt(double uptime) {
     moment.field = IntoPhone(moment.attitude, EarthField);
     if (sample && Recorded(sample, @"acceleration", &value)) moment.acceleration = value;
     if (sample && Recorded(sample, @"field", &value)) moment.field = value;
+    return moment;
+}
+
+// The head's motion at a moment, for AirPods: the body turns with the motion's heading and its gait's sway and bounces
+// with its steps, as the phone's holder does, and the head has a pose of its own on top (degrees: pitch lifts the chin,
+// roll the left ear, yaw turns it to the left) and may nod or shake for a moment, 20 degrees each way twice. An upright
+// head looking ahead has the attitude of a phone lying face up with its top ahead, x through the right ear, y ahead and
+// z up (not compared with AirPods). Headphones have no magnetometer: no field.
+static Moment HeadAt(double uptime) {
+    NSDictionary *motion = Motion(NULL) ?: @{};
+    NSDictionary *headphones = Dictionary(motion[@"headphones"]), *pose = Dictionary(headphones[@"pose"]), *heading = Dictionary(motion[@"heading"]);
+    NSDictionary *gesture = Dictionary(headphones[@"gesture"]);
+    double epoch = Epoch(uptime);
+    Moment moment = {0};
+    double turn = Number(heading[@"rate"], 0) * M_PI / 180;
+    double body = Number(heading[@"yaw"], 0) * M_PI / 180 + turn * MAX(epoch - Number(heading[@"at"], epoch), 0);
+    Stride stride = StrideAt(motion, epoch);
+    double since = epoch - Number(gesture[@"at"], -1e12), lasting = MAX(Number(gesture[@"seconds"], 1), 0.1), w = 2 * M_PI * 2 / lasting;
+    BOOL moving = gesture && since >= 0 && since <= lasting, nod = [gesture[@"kind"] isEqual:@"nod"];
+    double envelope = moving ? sin(M_PI * since / lasting) : 0, envelopeRate = moving ? M_PI / lasting * cos(M_PI * since / lasting) : 0;
+    double swing = 20 * M_PI / 180 * envelope * sin(w * since), swingRate = 20 * M_PI / 180 * (envelopeRate * sin(w * since) + envelope * w * cos(w * since));
+    double pitch = Number(pose[@"pitch"], 0) * M_PI / 180 + (nod ? swing : 0), roll = Number(pose[@"roll"], 0) * M_PI / 180;
+    moment.yaw = body + Number(pose[@"yaw"], 0) * M_PI / 180 + stride.sway + (nod ? 0 : swing);
+    moment.attitude = Attitude(pitch, roll, moment.yaw);
+    Vector3 up = IntoPhone(moment.attitude, V(0, 0, 1)), side = IntoPhone(moment.attitude, V(sin(body), -cos(body), 0));
+    moment.rotation = Add(Scale(up, turn + stride.swayRate + (nod ? 0 : swingRate)), V(nod ? swingRate : 0, 0, 0));
+    moment.user = StrideAcceleration(stride, up, side);
+    moment.acceleration = Add(IntoPhone(moment.attitude, V(0, 0, -1)), moment.user);
     return moment;
 }
 
@@ -396,6 +461,22 @@ static CMDeviceMotion *MakeDeviceMotion(Moment moment, double uptime, CMAttitude
     double compass = fmod(360 - moment.yaw * 180 / M_PI, 360);
     sample.heading = north ? (float)(compass < 0 ? compass + 360 : compass) : -1;
     DeviceMotionInternal internal = {north ? 5 : -1, {0, 0, 0}, 0, 0};
+    return ((id (*)(id, SEL, DeviceMotionSample, DeviceMotionInternal, double))objc_msgSend)(
+        [CMDeviceMotion alloc], sel_registerName("initWithDeviceMotion:internal:timestamp:"), sample, internal, uptime);
+}
+
+// A sample of the headphones' as relatived hands CoreMotion one: the attitude in a frame with z up (CoreMotion makes it
+// relative to the first sample itself), no field and no heading, and the bud whose sensors it came from (1 left,
+// 2 right: CMDeviceMotionSensorLocation).
+static CMDeviceMotion *MakeHeadMotion(Moment moment, double uptime, int location) {
+    DeviceMotionSample sample = {0};
+    sample.quaternion = moment.attitude;
+    sample.userAcceleration = F(moment.user);
+    sample.rotationRate = F(moment.rotation);
+    sample.isInitialized = true;
+    sample.heading = -1;
+    sample.sensorLocation = location;
+    DeviceMotionInternal internal = {-1, {0, 0, 0}, 0, 0};
     return ((id (*)(id, SEL, DeviceMotionSample, DeviceMotionInternal, double))objc_msgSend)(
         [CMDeviceMotion alloc], sel_registerName("initWithDeviceMotion:internal:timestamp:"), sample, internal, uptime);
 }
@@ -541,7 +622,7 @@ static NSError *MotionError(NSInteger code) {
 @property (nonatomic) CMAttitudeReferenceFrame frame;
 @property (nonatomic) double yawBase, heightBase, lastCalled, began;
 @property (nonatomic) NSInteger lastSteps;
-@property (nonatomic) NSString *lastKind;
+@property (nonatomic) NSString *lastKind, *lastCounted;
 @end
 
 @implementation AttrappStream
@@ -735,14 +816,18 @@ static void StartPedometer(id self, SEL _cmd, NSDate *from, CMPedometerHandler h
         }
         stream.queue = nil;
         stream.lastSteps = -1;
+        stream.lastCounted = nil;
         stream.handler = ^(CMPedometerData *data, NSError *error) { handler(data, error); };
         stream.make = ^id(AttrappStream *each, double uptime) {
             NSDictionary *motion = Motion(NULL);
             double now = Epoch(uptime);
             CMPedometerData *data = MakePedometerData(motion, since, now);
-            BOOL changed = data.numberOfSteps.integerValue != each.lastSteps && uptime - each.lastCalled >= 1;
+            // A change in the steps or the floors is told, at most once a second: floors climbed while standing too.
+            NSString *counted = [NSString stringWithFormat:@"%@ %@ %@", data.numberOfSteps, data.floorsAscended, data.floorsDescended];
+            BOOL changed = ![counted isEqual:each.lastCounted] && uptime - each.lastCalled >= 1;
             BOOL due = uptime - each.lastCalled >= 2.5 && Stepping(Gait(motion)[@"kind"]);
             if (!changed && !due && each.lastSteps >= 0) return nil;
+            each.lastCounted = counted;
             each.lastSteps = data.numberOfSteps.integerValue;
             each.lastCalled = uptime;
             return data;
@@ -915,6 +1000,123 @@ static void QueryActivities(id self, SEL _cmd, NSDate *from, NSDate *to, NSOpera
     });
 }
 
+#pragma mark - CMHeadphoneMotionManager: relatived's part
+
+// The service's part for one manager: while CoreMotion streams (its internal object's _deviceMotionStreaming or
+// _statusStreaming, set when it would have connected), a timer on the manager's own queue, which its private methods
+// insist on, tells it of the connection as the device's headphones are put on or taken off, and of a sample every 1/25 s
+// while they are on and its motion streams.
+@interface AttrappHeadphoneLink : NSObject
+@property (nonatomic, weak) id manager;
+@property (nonatomic) dispatch_source_t timer;
+@property (nonatomic) BOOL connected, allowed;
+@property (nonatomic) double askedAt;
+@end
+
+@implementation AttrappHeadphoneLink
+
+- (void)dealloc {
+    if (_timer) dispatch_source_cancel(_timer);
+}
+
+@end
+
+static const void *LinkKey = &LinkKey;
+static const double HeadphoneInterval = 1.0 / 25;
+
+static id IvarOf(id object, const char *name) {
+    Ivar ivar = object ? class_getInstanceVariable(object_getClass(object), name) : NULL;
+    return ivar ? object_getIvar(object, ivar) : nil;
+}
+
+static BOOL FlagOf(id object, const char *name) {
+    Ivar ivar = object ? class_getInstanceVariable(object_getClass(object), name) : NULL;
+    return ivar && *((BOOL *)((char *)(__bridge void *)object + ivar_getOffset(ivar)));
+}
+
+static NSString *HeadphoneKey(const char *symbol, NSString *otherwise) {
+    NSString *__unsafe_unretained *named = (NSString *__unsafe_unretained *)dlsym(RTLD_DEFAULT, symbol);
+    return named && *named ? *named : otherwise;
+}
+
+// Motion & Fitness, which relatived would check: what TCC says, read as the app may read it, or with no device what
+// ATTRAPP_MOTION_PERMISSION says.
+static BOOL HeadphonesAllowed(void) {
+    const char *given = getenv("ATTRAPP_MOTION_PERMISSION");
+    if (given && *given) return !strcmp(given, "granted");
+    return CMHeadphoneMotionManager.authorizationStatus == CMAuthorizationStatusAuthorized;
+}
+
+static void HeadphoneTick(AttrappHeadphoneLink *link) {
+    id manager = link.manager, internal = IvarOf(manager, "_internal");
+    if (!internal) return;
+    BOOL streaming = FlagOf(internal, "_deviceMotionStreaming"), status = FlagOf(internal, "_statusStreaming");
+    double uptime = NSProcessInfo.processInfo.systemUptime;
+    if (uptime - link.askedAt > 1) {
+        link.allowed = HeadphonesAllowed();
+        link.askedAt = uptime;
+    }
+    NSDictionary *headphones = Dictionary(Motion(NULL)[@"headphones"]);
+    BOOL on = [headphones[@"connected"] boolValue] && link.allowed;
+    if (status && on != link.connected) {
+        link.connected = on;
+        Say(@"headphones %@", on ? @"put on: connected" : @"taken off: disconnected");
+        NSString *type = HeadphoneKey("kCMHeadphoneEventTypeKey", @"EventType");
+        NSDictionary *event = on ? @{type: HeadphoneKey("kCMHeadphoneEventTypeConnect", @"Connect"),
+                                     HeadphoneKey("kCMHeadphoneAvailableReferenceFramesKey", @"AvailableReferenceFrames"): @(CMAttitudeReferenceFrameXArbitraryZVertical)}
+                                 : @{type: HeadphoneKey("kCMHeadphoneEventTypeDisconnect", @"Disconnect")};
+        ((void (*)(id, SEL, id))objc_msgSend)(manager, sel_registerName("onStatusEventPrivate:"), event);
+    }
+    if (!on || !streaming || !link.connected) return;
+    int location = [headphones[@"location"] isEqual:@"right"] ? 2 : 1;
+    ((void (*)(id, SEL, id))objc_msgSend)(manager, sel_registerName("onDeviceMotionPrivate:"), MakeHeadMotion(HeadAt(uptime), uptime, location));
+}
+
+// After CoreMotion resumed or paused its streaming: the service on while either streams, off when neither does.
+static void Link(id manager) {
+    id internal = IvarOf(manager, "_internal");
+    BOOL streaming = FlagOf(internal, "_deviceMotionStreaming"), status = FlagOf(internal, "_statusStreaming");
+    AttrappHeadphoneLink *link = objc_getAssociatedObject(manager, LinkKey);
+    if (!status) link.connected = NO;
+    if (!streaming && !status) {
+        if (link.timer) {
+            dispatch_source_cancel(link.timer);
+            link.timer = nil;
+            Say(@"headphones: the service let go");
+        }
+        return;
+    }
+    if (!link) {
+        link = [AttrappHeadphoneLink new];
+        link.manager = manager;
+        link.askedAt = -1e9;
+        objc_setAssociatedObject(manager, LinkKey, link, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    if (link.timer) return;
+    dispatch_queue_t queue = IvarOf(internal, "_dispatchQueue");
+    link.timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
+    dispatch_source_set_timer(link.timer, DISPATCH_TIME_NOW, (uint64_t)(HeadphoneInterval * NSEC_PER_SEC), (uint64_t)(HeadphoneInterval * NSEC_PER_SEC / 20));
+    __weak AttrappHeadphoneLink *weak = link;
+    dispatch_source_set_event_handler(link.timer, ^{ HeadphoneTick(weak); });
+    dispatch_resume(link.timer);
+    Say(@"headphones: the service is on, for %@", streaming ? @"the motion" : @"the connection");
+}
+
+// -resumeDeviceMotionStreamingPrivate, -pauseDeviceMotionStreamingPrivate, -resumeStatusStreamingPrivate and
+// -pauseStatusStreamingPrivate: CoreMotion's own, then the service follows.
+static void Streamed(id self, SEL _cmd) {
+    IMP original = Original(CMHeadphoneMotionManager.class, _cmd);
+    if (original) ((void (*)(id, SEL))original)(self, _cmd);
+    Link(self);
+}
+
+// With no device there is no tccd: CoreMotion's own question, which the headphones' start asks before it goes on
+// whatever the answer, goes on at once when ATTRAPP_MOTION_PERMISSION answers instead.
+static void AskedNobody(id self, SEL _cmd, BOOL allowingMac, void (^block)(void)) {
+    void (^then)(void) = [block copy];             // CoreMotion's is on its stack
+    if (then) dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), then);
+}
+
 #pragma mark - Taking the classes
 
 static void Take(Class class, BOOL meta, NSString *name, IMP replacement) {
@@ -987,6 +1189,14 @@ __attribute__((constructor)) static void TakeTheMotion(void) {
     Take(activities, NO, @"startActivityUpdatesToQueue:withHandler:", (IMP)StartActivities);
     Take(activities, NO, @"stopActivityUpdates", (IMP)StopActivities);
     Take(activities, NO, @"queryActivityStartingFromDate:toDate:toQueue:withHandler:", (IMP)QueryActivities);
+
+    Class headphones = CMHeadphoneMotionManager.class;
+    Take(headphones, NO, @"isDeviceMotionAvailable", (IMP)Available);
+    for (NSString *name in @[@"resumeDeviceMotionStreamingPrivate", @"pauseDeviceMotionStreamingPrivate", @"resumeStatusStreamingPrivate",
+                             @"pauseStatusStreamingPrivate"])
+        Take(headphones, NO, name, (IMP)Streamed);
+    const char *given = getenv("ATTRAPP_MOTION_PERMISSION");
+    if (given && *given) Take(NSClassFromString(@"CMMotionUtils"), YES, @"tccServiceMotionAccessAllowingMac:block:", (IMP)AskedNobody);
 
     Say(@"in %@: motion from %@, %@", NSBundle.mainBundle.bundleIdentifier ?: NSProcessInfo.processInfo.processName, Folder(),
         IsSet() ? @"set" : @"none set yet");

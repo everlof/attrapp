@@ -2,6 +2,7 @@
 """attrapp's commands: settings, light devices, the simctl stand-in, health, the monitor and the rest, and the
 preview's, where this copy of attrapp has the preview."""
 import argparse
+import importlib
 import json
 from pathlib import Path
 import subprocess
@@ -14,6 +15,16 @@ try:                                                 # the preview stays in the 
 except ImportError:
     session = None
 import settings
+
+
+def stand_in(name):
+    """A stand-in's module (camera, studio, state, clock, …), which is in experiments/, with the device tool it uses
+    in device/ beside it on the path."""
+    for folder in ("device", "experiments"):
+        place = str(Path(__file__).resolve().parent.parent / folder)
+        if place not in sys.path:
+            sys.path.insert(0, place)
+    return importlib.import_module(name)
 
 
 def presentation_options(parser, defaults=False):
@@ -131,6 +142,9 @@ def arguments(argv=None):
                          help="Put everything behind the findings into one zip instead, for a person you hand it to: the findings, the report, the "
                               "journal's calls, CoreSimulator's log, the devices and this copy's version. On the Desktop unless a folder is given. "
                               "It holds command lines, folders and names, so it is not for a GitHub issue. Nothing is sent")
+    command.add_argument("--send", action="store_true",
+                         help="With --bundle: send the bundle to the project's collector, where only the project's maintainer reads it, "
+                              "for 30 days, and print the code to name it by in an issue. Whoever types it says yes to this one")
     command.add_argument("--directory", help="Where the stand-in is; ~/.local/bin unless given")
     command = commands.add_parser("update", help="Bring this copy of attrapp up to date with the repository it was cloned from, once the "
                                                  "new commit's unit tests pass on this Mac; `attrapp settings update.auto true` has it done "
@@ -199,19 +213,24 @@ def arguments(argv=None):
                               "seconds N: how long a session lasts before it times out (60 unless set). show: the tags near, what was "
                               "written to them and how each session ended. clear: all of that forgotten. An app has NFC only with "
                               "attrapp's NFC library in it, which present puts into every app that an attrapp device opens from then "
-                              "on (experiments/nfc_device.py)")
+                              "on, and is refused a session that its build's entitlement does not name, as on a phone "
+                              "(experiments/nfc_device.py)")
     command.add_argument("what", nargs="*", help="present: the tags. seconds: the number")
     command = commands.add_parser("audio", help="The microphone and the speaker of the apps in a Simulator device (TODO T49): what "
-                                                "they hear, set from the Mac, and what they played, kept as WAV files. Without WHAT, "
+                                                "they hear, set from the Mac, what they played, kept as WAV files, an interruption "
+                                                "as a phone call makes one, the device's volume and silent switch, and wired "
+                                                "or Bluetooth headphones. Without WHAT, "
                                                 "what is set now")
     command.add_argument("device", help="UDID or name of a Simulator device")
     # REMAINDER, so that a level such as -20 and --once, --voice and --last reach the audio's own words.
     command.add_argument("what", nargs=argparse.REMAINDER, help="hear tone HZ [LEVEL], hear noise [LEVEL], hear silence, hear file PATH "
-                                                                "[LEVEL] [--once], hear say TEXT [--voice NAME], played [--last]. An app "
-                                                                "hears this only with attrapp's audio library in it, which setting what is "
-                                                                "heard puts into every app that an attrapp device opens from then on; "
-                                                                "without it an app in a Simulator records the Mac's microphone "
-                                                                "(experiments/audio_device.py)")
+                                                                "[LEVEL] [--once], hear say TEXT [--voice NAME], played [--last], interrupt "
+                                                                "[--reason default|mic-muted|route-disconnected|N], interrupt end [--resume], "
+                                                                "volume PERCENT, silent on|off (these two in a running device), headphones "
+                                                                "wired|bluetooth [--name NAME]|off. An app hears "
+                                                                "this only with attrapp's audio library in it, which each of these puts into "
+                                                                "every app that an attrapp device opens from then on; without it an app in a "
+                                                                "Simulator records the Mac's microphone (experiments/audio_device.py)")
     command = commands.add_parser("network",help="An app's network in a booted Simulator device (TODO T48): every http and https request "
                                                   "as CFNetwork itself records it, and answered by rule: an answer changed while the app "
                                                   "shows the old one, a recording played back, a bad network")
@@ -371,54 +390,45 @@ def main():
         import processes
         result = dict(page=processes.page(args.page)) if args.page else processes.catalog()
     elif args.operation == "camera":
-        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "experiments"))
-        import camera_device
+        camera_device = stand_in("camera_device")
         if args.action == "serve":
             return camera_device.serve_newest(args.source, args.port)
         result = camera_device.show(args.source, args.position, args.port)
     elif args.operation == "studio":
-        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "experiments"))
-        import studio_device
+        studio_device = stand_in("studio_device")
         return studio_device.serve_newest(args.device, args.bundle, args.port, args.window)
     elif args.operation == "state":
-        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "experiments"))
-        import state_device
+        state_device = stand_in("state_device")
         try:
             result = state_device.change(args.device, args.what)
         except (ValueError, RuntimeError) as error:
             raise SystemExit(f"attrapp state: {error}") from error
     elif args.operation == "clock":
-        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "experiments"))
-        import clock_device
+        clock_device = stand_in("clock_device")
         try:
             result = clock_device.change(args.device, args.what, app=args.app)
         except (ValueError, RuntimeError) as error:
             raise SystemExit(f"attrapp clock: {error}") from error
     elif args.operation == "motion":
-        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "experiments"))
-        import motion_device
+        motion_device = stand_in("motion_device")
         try:
             result = motion_device.change(args.device, args.what)
         except (ValueError, RuntimeError, OSError) as error:
             raise SystemExit(f"attrapp motion: {error}") from error
     elif args.operation == "nfc":
-        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "experiments"))
-        import nfc_device
+        nfc_device = stand_in("nfc_device")
         try:
             result = nfc_device.command(args.device, args.action, args.what)
         except (ValueError, RuntimeError) as error:
             raise SystemExit(f"attrapp nfc: {error}") from error
     elif args.operation == "audio":
-        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "experiments"))
-        import audio_device
+        audio_device = stand_in("audio_device")
         try:
             result = audio_device.change(args.device, args.what)
         except (ValueError, RuntimeError, OSError) as error:
             raise SystemExit(f"attrapp audio: {error}") from error
     elif args.operation == "network":
-        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "experiments"))
-        import network_device
-        import state_device
+        network_device, state_device = stand_in("network_device"), stand_in("state_device")
         try:
             udid = state_device.booted(args.device)
             result = network_device.command(udid, args.action, args.what, app=args.app, last=args.last, minutes=args.minutes, method=args.method,
@@ -427,8 +437,7 @@ def main():
         except (ValueError, RuntimeError) as error:
             raise SystemExit(f"attrapp network: {error}") from error
     elif args.operation == "flight":
-        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "experiments"))
-        import flight_device
+        flight_device = stand_in("flight_device")
         try:
             result = flight_device.command(args.device, args.action, args.what)
         except (ValueError, RuntimeError, OSError) as error:
@@ -437,8 +446,14 @@ def main():
         import health
         if args.bundle is not None:
             result = health.bundle(args.hours, args.directory, args.bundle or None)
-            if sys.stdout.isatty():
+            if args.send:
+                import stats
+                sent = stats.send_bundle(result["file"], (result.get("attrapp") or {}).get("commit"))
+                result.update(sent=sent, next=sent.get("next") or f"It was not sent: {sent.get('why')}")
+            elif sys.stdout.isatty():
                 subprocess.run(["open", "-R", result["file"]], check=False)          # shown in Finder, to be dragged into a chat
+        elif args.send:
+            raise SystemExit("attrapp health: --send sends a bundle, as `attrapp health --bundle --send`")
         else:
             result = health.report(args.hours, args.directory) if args.report else health.findings(args.hours, args.directory)
     elif args.operation == "simctl":

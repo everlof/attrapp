@@ -109,6 +109,10 @@ DOMAIN, UPDATE = "com.apple.CFNetwork", "com.apple.CFNetwork.har-capture-update"
 RECORDING = "recording.json"
 PREDICATE = 'subsystem == "com.apple.CFNetwork" AND category == "HAR"'
 TALK = 'subsystem == "com.apple.CFNetwork" AND eventMessage CONTAINS[c] "HAR logging"'
+# What CFNetwork says of each task as it begins and as it ends, in categories of its own that the runtime's profile
+# keeps: a task leaves both whether or not the archive has it (cfnetwork-log-1).
+TASKS = ('subsystem == "com.apple.CFNetwork" AND ((category == "Default" AND eventMessage CONTAINS " resuming, ") '
+         'OR (category == "Summary" AND eventMessage CONTAINS " summary for task "))')
 BODY_LIMIT = 1 << 20
 # A lab device of its own, made like xctest_device's almost-empty one, so that a journey here need not wait for the
 # studio's or the tests' journeys, which hold that one for as long as they run.
@@ -503,6 +507,42 @@ def archive(udid, last="10m", app=None, since=0.0):
     entries.sort(key=started)
     return dict(log=dict(version="1.2", creator=dict(name="CFNetwork, attrapp's network library and WebKit's inspector, read by attrapp", version="1"),
                          entries=entries)), lines
+
+
+def tasks(udid, last="10m", app=None, since=0.0):
+    """The tasks CFNetwork began in the device's processes, in the app's alone with APP, since SINCE (the Unix clock's):
+    each by the identifier its archive entry has (_taskUUID), with its process, when it began, and how it ended and the
+    status its summary gives, where it ended. The log names no URL of a task's."""
+    name = executable(udid, app) if app else None
+    shown = xctest.simctl("spawn", udid, "log", "show", "--last", last, "--style", "ndjson", "--info", "--predicate", TASKS, limit=600)
+    found = {}
+    for line in shown.stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        process = str(event.get("processImagePath", "")).rsplit("/", 1)[-1]
+        told = re.match(r"Task <([0-9A-Fa-f-]{36})>\.<\d+> (resuming|summary for task (\w+))", str(event.get("eventMessage", "")))
+        if not told or (app and process != name):
+            continue
+        try:
+            at = datetime.datetime.strptime(event.get("timestamp", ""), "%Y-%m-%d %H:%M:%S.%f%z").timestamp()
+        except (TypeError, ValueError):
+            continue
+        task = found.setdefault(told.group(1).upper(), dict(task=told.group(1).upper(), process=dict(name=process, pid=event.get("processID"))))
+        if told.group(2) == "resuming":
+            task.setdefault("began", at)
+        else:
+            status = re.search(r"response_status=(-?\d+)", event["eventMessage"])
+            task.update(ended=told.group(3), **({"status": int(status.group(1))} if status else {}))
+    return sorted((each for each in found.values() if each.get("began", 0) >= since), key=lambda each: each["began"])
+
+
+def not_archived(har, begun):
+    """The tasks of BEGUN (tasks) that HAR has no entry for, each with when it began as the archive dates an entry."""
+    archived = {str(entry.get("_taskUUID") or "").upper() for entry in har["log"]["entries"]}
+    return [dict(each, began=datetime.datetime.fromtimestamp(each["began"]).astimezone().isoformat(timespec="milliseconds"))
+            for each in begun if each["task"] not in archived]
 
 
 # The rules.
@@ -908,6 +948,8 @@ PLAYED = [dict(type="send", opcode=1, data="hello over a web socket", time=1.0),
           dict(type="send", opcode=9, data="", time=1.4), dict(type="receive", opcode=10, data="", time=1.5),
           dict(type="send", opcode=8, data="bye", time=1.6, _closeCode=1000)]
 PLAYED_GOT = ["played: hello", base64.b64encode(b"played").decode()]
+# What the library writes down of a web socket to the server that talks by itself.
+TALKED = [("receive", 1, "first"), ("send", 1, "hello, talker"), ("receive", 1, "second"), ("receive", 1, "third"), ("receive", 8, "talked out")]
 
 def probe(label, build_label, port):
     """The probe tool run against the Simulator runtime as an ordinary process, with the library in it: a round of
@@ -935,6 +977,13 @@ def probe(label, build_label, port):
         tool.stdin.flush()
         came = json.loads(tool.stdout.readline())
         result["rounds"].append(dict(name=name, rules=rules(home)[0], came=came))
+        return came
+
+    def talk(url):
+        tool.stdin.write(f"talk {url}\n")
+        tool.stdin.flush()
+        came = json.loads(tool.stdout.readline())["talk"]
+        result["rounds"].append(dict(name=f"talk to {url}", rules=rules(home)[0], came=came))
         return came
 
     def check(what, passed, saw):
@@ -969,6 +1018,17 @@ def probe(label, build_label, port):
         check("each of their messages is written down while CFNetwork records, by the task's name or what it says of itself, as Chrome's archives have them",
               all([(each.get("type"), each.get("opcode"), each.get("data")) for each in said[loader]] == expected(sockets[loader].get("pong"))
                   and said[loader][-1].get("_closeCode") == 1000 for loader in sockets), said)
+        # A web socket to a server that talks by itself (web_device.Echo.talk): its timing and its close, recorded here
+        # and played back below.
+        talker = ws.replace("/echo", "/talk")
+        talked = talk(talker)
+        check("a server that talks by itself: three messages, the last two after the tool's, then its close, 4001 'talked out'",
+              [each.get("data") for each in talked.get("got", [])] == ["first", "second", "third"] and talked.get("closeCode") == 4001
+              and talked.get("closeReason") == "talked out", talked)
+        talk_lines = messages(home).get(talked.get("task"), {}).get("messages", [])
+        check("the server's close is written down after its messages, as a receive of opcode 8 with its code and reason",
+              [(each.get("type"), each.get("opcode"), each.get("data")) for each in talk_lines] == TALKED and talk_lines[-1].get("_closeCode") == 4001,
+              talk_lines)
 
         answer(home, f"{base}/hello.json", body=json.dumps(dict(message="from a rule")))
         answer(home, "*/basket", method="POST", status=503, body="busy")
@@ -1042,6 +1102,10 @@ def probe(label, build_label, port):
         # And a web socket to each echo server, whose server said something else than an echo, as `har` writes one.
         for url in (ws, wss):
             entries.append(dict(request=dict(method="GET", url=url, headers=[]), response=dict(status=101, headers=[]), _webSocketMessages=PLAYED))
+        # And the talking one as it was written down, begun when the tool resumed it.
+        began = datetime.datetime.fromtimestamp(talked.get("began", 0)).astimezone().isoformat(timespec="milliseconds")
+        entries.append(dict(startedDateTime=began, time=0, request=dict(method="GET", url=talker, headers=[]), response=dict(status=101, headers=[]),
+                            _webSocketMessages=talk_lines))
         (out / "recorded.har").write_text(json.dumps(dict(log=dict(version="1.2", entries=entries)), indent=1) + "\n")
         stop(servers)
         play(home, out / "recorded.har", only=True)
@@ -1058,6 +1122,14 @@ def probe(label, build_label, port):
                   and own[task].get("_attrapp", {}).get("socket") and own[task].get("response", {}).get("status") == 101 for task, url in played_tasks.items()),
               {task: dict(written=written.get(task, {}).get("url"), entry=own.get(task, {}).get("_attrapp")) for task in played_tasks})
         check("a request that the archive does not hold fails as with no connection", came_to(came, "moved", error=-1009), came.get("moved"))
+        replayed = talk(talker)
+        gaps = lambda came: [came["got"][0]["at"]] + [each["at"] - came["sentAt"] for each in came["got"][1:]] if len(came.get("got", [])) == 3 and "sentAt" in came else []
+        check("played back, a server's messages come when they came: the first as long after the opening, the others as long after the tool's message, "
+              "within 0.15 s", len(gaps(replayed)) == 3 == len(gaps(talked)) and all(abs(a - b) <= 0.15 for a, b in zip(gaps(replayed), gaps(talked))),
+              dict(recorded=gaps(talked), played=gaps(replayed), came=replayed))
+        check("and the server's close comes as it did, 4001 'talked out', with the Mac's server not asked",
+              replayed.get("closeCode") == 4001 and replayed.get("closeReason") == "talked out"
+              and (out / "server.log").read_text().count('"talked"') == 1, replayed)
         check("a played picture is the bytes that were recorded", came_to(came, "picture", 200) and came["picture"].get("sha256") == first["picture"]["sha256"],
               came.get("picture"))
         came = round_of("played back again")

@@ -7,6 +7,7 @@ import pathlib
 import plistlib
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -141,6 +142,21 @@ class UpdateTests(Isolated):
         update.remember(looked=dict(update.remembered()["looked"], at=time.time() - update.FRESH - 1))
         self.assertEqual(update.quick(self.copy)["behind"], 1)
 
+    def test_two_writers_of_update_json_each_keep_what_the_other_wrote(self):
+        read = update.remembered
+
+        def slowly():                                       # each reads before the other writes, unless one waits
+            found = read()
+            time.sleep(0.1)
+            return found
+        with mock.patch.object(update, "remembered", side_effect=slowly):
+            writers = [threading.Thread(target=update.remember, kwargs={name: 1}) for name in ("looked", "last")]
+            for writer in writers:
+                writer.start()
+            for writer in writers:
+                writer.join()
+        self.assertEqual(sorted(update.remembered()), ["last", "looked"])
+
     def test_an_offline_look_says_nothing_new(self):
         self.git(self.copy, "remote", "set-url", "origin", str(self.root / "gone.git"))
         self.assertIsNone(update.quick(self.copy))
@@ -169,6 +185,23 @@ class TestsOfTheNewCommitTests(Isolated):
         self.assertFalse(found["passed"])
         self.assertIn("FAILED", found["said"])
         self.assertEqual(self.git(made, "status", "--porcelain"), "")              # nothing was written into the repository
+
+
+class SettleTests(Isolated):
+    def test_the_new_code_gives_the_light_devices_its_home_screen_and_keeps_which_it_was(self):
+        import light_device
+        import recorder
+        import simctl
+        given = dict(home="/built/homescreen-new/SpringBoard", renewed=[dict(udid="U1", name="Work phone")], waiting=[], failed=[], said="1 light devices …")
+        with mock.patch.object(simctl, "refresh", return_value=False), mock.patch.object(daily, "sync", return_value=dict(job=False)), \
+                mock.patch.object(recorder, "sync", return_value=dict(wanted=False)), mock.patch.object(light_device, "renew", return_value=given) as renew:
+            self.assertEqual(update.settled(), dict(standIn=False, daily=dict(job=False), recorder=dict(wanted=False), light=given))
+            self.assertEqual(update.remembered()["home"], "/built/homescreen-new/SpringBoard")
+            renew.side_effect = AssertionError("SpringBoard's table of display shapes did not answer")
+            self.assertEqual(update.settled()["light"], dict(error="SpringBoard's table of display shapes did not answer"))
+            renew.side_effect, renew.return_value = None, dict(given, home=None, renewed=[])
+            update.settled()
+        self.assertEqual(update.remembered()["home"], "/built/homescreen-new/SpringBoard")   # until an update gives another
 
 
 class DailyTests(Isolated):
@@ -346,6 +379,24 @@ class HealthTests(Isolated):
         self.assertEqual(say(switches=dict(auto=False, send=True), daily=dict(plist=True, ran=time.time()), stats=dict(error="curl: (6) no host"))
                          ["The last report did not go"], "note")
         self.assertEqual(health.findings(data=gathered([]))["verdict"], "well")      # none of it where nothing was gathered
+
+    def test_a_light_device_left_with_an_older_home_screen_by_an_update_is_worth_a_look(self):
+        from test_health import gathered
+        import light_device
+        import shared_device
+        self.assertEqual(health.older_home(), [])                                     # no update has given one
+        update.remember(home="/built/homescreen-new/SpringBoard")
+        listed = [("U1", "Work phone", dict(level="empty")), ("U2", "Busy phone", dict(level="empty")), ("U3", "Work tablet", dict(level="slim"))]
+        made = {"U1": "/built/homescreen-new/SpringBoard", "U2": "/built/homescreen-old/SpringBoard"}
+        with mock.patch.object(shared_device, "lab", return_value=object()), mock.patch.object(light_device, "listed", return_value=listed), \
+                mock.patch.object(light_device, "made_with", side_effect=lambda udid, tool: made.get(udid)):
+            older = health.older_home()
+        self.assertEqual(older, [dict(udid="U2", name="Busy phone")])
+        found = health.findings(data=dict(gathered([]), olderHome=older))
+        self.assertEqual((found["verdict"], found["findings"][0]["seen"]), ("look", "1 light devices run an older home-screen process than this copy's: Busy phone."))
+        self.assertIn("`attrapp light DEVICE empty`", found["findings"][0]["do"])
+        with mock.patch.object(health, "installation", return_value="00112233aabbccdd"):
+            self.assertNotIn("Busy phone", json.dumps(health.report(data=dict(gathered([]), olderHome=older))))   # a name never leaves the Mac
 
 
 if __name__ == "__main__":

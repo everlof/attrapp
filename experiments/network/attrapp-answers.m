@@ -161,6 +161,31 @@ static NSString *SocketKey(NSString *url) {
     return components.string ?: url;
 }
 
+// When an archive's entry was answered, in seconds since 1970: its start, as CFNetwork's archive writes it, and when its
+// answer had come in after that: by CFNetwork's precise timings (`_precisionPreservingTimings`, the end of receive, in
+// seconds), else by the sum of its timings in milliseconds. Not by its time, which for a web socket's upgrade is the
+// socket's whole life (web-sockets-7). 0 when it does not say.
+static double Opened(NSDictionary *entry) {
+    static NSISO8601DateFormatter *dates, *whole;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dates = [NSISO8601DateFormatter new];
+        dates.formatOptions = NSISO8601DateFormatWithInternetDateTime | NSISO8601DateFormatWithFractionalSeconds;
+        whole = [NSISO8601DateFormatter new];
+    });
+    NSString *started = [entry[@"startedDateTime"] isKindOfClass:NSString.class] ? entry[@"startedDateTime"] : nil;
+    NSDate *date = started ? [dates dateFromString:started] ?: [whole dateFromString:started] : nil;
+    if (!date) return 0;
+    NSDictionary *precise = [entry[@"_precisionPreservingTimings"] isKindOfClass:NSDictionary.class] ? entry[@"_precisionPreservingTimings"] : nil;
+    NSDictionary *received = [precise[@"receive"] isKindOfClass:NSDictionary.class] ? precise[@"receive"] : nil;
+    if ([received[@"end"] isKindOfClass:NSNumber.class]) return date.timeIntervalSince1970 + [received[@"end"] doubleValue];
+    NSDictionary *timings = [entry[@"timings"] isKindOfClass:NSDictionary.class] ? entry[@"timings"] : nil;
+    double taken = 0;
+    for (NSString *part in @[@"blocked", @"dns", @"connect", @"send", @"wait", @"receive"])
+        if ([timings[part] isKindOfClass:NSNumber.class] && [timings[part] doubleValue] > 0) taken += [timings[part] doubleValue] / 1000;
+    return date.timeIntervalSince1970 + taken;
+}
+
 @implementation AttrappArchive
 
 + (instancetype)at:(NSString *)path {
@@ -189,7 +214,9 @@ static NSString *SocketKey(NSString *url) {
             NSArray *messages = entry[@"_webSocketMessages"];
             if (url && [messages isKindOfClass:NSArray.class] && messages.count) {
                 if (!sockets[SocketKey(url)]) sockets[SocketKey(url)] = [NSMutableArray array];
-                [sockets[SocketKey(url)] addObject:messages];
+                // With when the socket opened in front, which its upgrade's start and time say, for the replay's timing.
+                double opened = Opened(entry);
+                [sockets[SocketKey(url)] addObject:opened > 0 ? [@[@{@"type": @"open", @"time": @(opened)}] arrayByAddingObjectsFromArray:messages] : messages];
                 played++;
             }
             if ([response[@"status"] isKindOfClass:NSNumber.class] && [response[@"status"] integerValue] == 101) continue;   // an upgrade is no answer

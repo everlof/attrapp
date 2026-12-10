@@ -4,8 +4,9 @@ import SwiftUI
 import UIKit
 
 // What an app is told of the phone's motion, written as apps ask: every CMMotionManager update with a handler on a
-// queue of its own, the pedometer since the app opened, the relative altitude, the activity, and shakes through the
-// window's motionEnded, the way SwiftUI apps catch them. Nothing is checked for availability first, as many apps do
+// queue of its own, the pedometer since the app opened, the relative altitude, the activity, shakes through the
+// window's motionEnded, the way SwiftUI apps catch them, and the head's motion from AirPods with a delegate that is told
+// when they connect. Nothing is checked for availability first, as many apps do
 // not; what each class says of it is shown. Each change is in the log, and twice a second in Documents/moves.json for
 // experiments/motion_device.py.
 @main
@@ -42,18 +43,33 @@ private func rounded(_ value: Double, _ places: Double = 3) -> Double {
 
 private func triple(_ x: Double, _ y: Double, _ z: Double) -> [Double] { [rounded(x), rounded(y), rounded(z)] }
 
+// CMHeadphoneMotionManager's delegate, told on the queue the head's motion comes on.
+final class HeadListener: NSObject, CMHeadphoneMotionManagerDelegate {
+    var changed: (Bool) -> Void = { _ in }
+
+    func headphoneMotionManagerDidConnect(_ manager: CMHeadphoneMotionManager) { changed(true) }
+
+    func headphoneMotionManagerDidDisconnect(_ manager: CMHeadphoneMotionManager) { changed(false) }
+}
+
 final class Moves: ObservableObject {
     private let log = Logger(subsystem: "dev.scratch.simulacrum.moves", category: "motion")
     private let manager = CMMotionManager()
     private let pedometer = CMPedometer()
     private let altimeter = CMAltimeter()
     private let activities = CMMotionActivityManager()
+    private let headphones = CMHeadphoneMotionManager()
+    private let listener = HeadListener()
     private let queue = OperationQueue()
     private let opened = Date()
     private let lock = NSLock()
 
     // What came, kept by the handlers on their queue and read by the timer on the main queue.
-    private var counts = ["accelerometer": 0, "gyro": 0, "magnetometer": 0, "deviceMotion": 0, "pedometer": 0, "altitude": 0, "activity": 0]
+    private var counts = ["accelerometer": 0, "gyro": 0, "magnetometer": 0, "deviceMotion": 0, "pedometer": 0, "altitude": 0, "activity": 0,
+                          "headphones": 0]
+    private var head: CMDeviceMotion?
+    private var headConnected = false
+    private var headEvents: [String] = []
     private var acceleration: CMAcceleration?
     private var peak = 0.0
     private var rotation: CMRotationRate?
@@ -77,6 +93,7 @@ final class Moves: ObservableObject {
     @Published var moving = "activity: …"
     @Published var shaken = "shakes: 0"
     @Published var permission = "motion permission: …"
+    @Published var headWords = "head: …"
 
     init() {
         queue.name = "moves"
@@ -120,6 +137,19 @@ final class Moves: ObservableObject {
             guard let self, let data else { return }
             self.took("activity", nil) { self.activity = data }
         }
+        listener.changed = { [weak self] connected in
+            guard let self else { return }
+            self.took("headphoneEvent", nil) {
+                self.headConnected = connected
+                self.headEvents.append(connected ? "connected" : "disconnected")
+            }
+            self.log.notice("headphones \(connected ? "connected" : "disconnected", privacy: .public)")
+        }
+        headphones.delegate = listener
+        headphones.startDeviceMotionUpdates(to: queue) { [weak self] data, _ in
+            guard let self, let data else { return }
+            self.took("headphones", nil) { self.head = data }
+        }
         NotificationCenter.default.addObserver(forName: .shaken, object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
             self.lock.lock()
@@ -143,7 +173,8 @@ final class Moves: ObservableObject {
     private func read(because reason: String) {
         lock.lock()
         let counts = counts, acceleration = acceleration, rotation = rotation, field = field, motion = motion, walked = walked,
-            walkedError = walkedError, altitude = altitude, activity = activity, shakes = shakes, peak = peak, lastTimestamp = lastTimestamp
+            walkedError = walkedError, altitude = altitude, activity = activity, shakes = shakes, peak = peak, lastTimestamp = lastTimestamp,
+            head = head, headConnected = headConnected, headEvents = headEvents
         self.peak = 0
         lock.unlock()
 
@@ -211,6 +242,20 @@ final class Moves: ObservableObject {
             moving = "activity: none"
         }
         shaken = "shakes: \(shakes)"
+        let headStatus = ["not determined", "restricted", "denied", "authorized"][min(CMHeadphoneMotionManager.authorizationStatus().rawValue, 3)]
+        var heard: [String: Any] = ["available": headphones.isDeviceMotionAvailable, "active": headphones.isDeviceMotionActive,
+                                    "connected": headConnected, "events": headEvents, "count": counts["headphones"] ?? 0, "permission": headStatus]
+        if let h = head, headConnected {
+            let pitch = degrees(h.attitude.pitch), roll = degrees(h.attitude.roll), yaw = degrees(h.attitude.yaw)
+            let bud = h.sensorLocation == .headphoneLeft ? "left" : h.sensorLocation == .headphoneRight ? "right" : "default"
+            headWords = String(format: "head: pitch %.0f roll %.0f yaw %.0f, %@ bud", pitch, roll, yaw, bud)
+            heard["attitude"] = [rounded(pitch, 1), rounded(roll, 1), rounded(yaw, 1)]
+            heard["gravity"] = triple(h.gravity.x, h.gravity.y, h.gravity.z)
+            heard["sensorLocation"] = h.sensorLocation.rawValue
+        } else {
+            headWords = headphones.isDeviceMotionAvailable ? "head: no AirPods connected" : "head: not available"
+        }
+        now["headphones"] = heard
         let status = ["not determined", "restricted", "denied", "authorized"][min(CMPedometer.authorizationStatus().rawValue, 3)]
         permission = "motion permission: \(status)"
         now["permission"] = status
@@ -239,6 +284,7 @@ struct ContentView: View {
             Text(moves.height).accessibilityIdentifier("altitude")
             Text(moves.moving).accessibilityIdentifier("activity")
             Text(moves.shaken).accessibilityIdentifier("shakes")
+            Text(moves.headWords).accessibilityIdentifier("head")
             Text(moves.permission).font(.footnote).accessibilityIdentifier("permission")
             Spacer()
         }

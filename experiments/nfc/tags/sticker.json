@@ -1,0 +1,14 @@
+{
+ "name": "sticker",
+ "about": "An NTAG215 sticker of the kind on a product or a game figure: its link can be read by anyone, its pages from 16 on written only after its password, and its NFC counter counts each read. Its password, PACK, counter and signature are made up.",
+ "type": "mifare-ultralight",
+ "model": "ntag215",
+ "identifier": "04E1A2B3C4D580",
+ "records": [{"url": "https://example.com/sticker"}],
+ "password": "C0DE5EC2",
+ "pack": "8080",
+ "protectFrom": 16,
+ "counting": true,
+ "counter": 41,
+ "signature": "5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A"
+}

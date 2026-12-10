@@ -8,6 +8,9 @@
 //                           certificate, which one of the sessions pins; with WS, an echo server's ws:// URL, a web
 //                           socket in each of URLSession's loaders in each round as well; with WSS, the same over TLS
 //                           with the pinned certificate, in sessions that pin it
+//
+// A line `talk URL` is a web socket alone, to a server that talks by itself: each message the tool is given and when, one
+// message sent once the first has come, and how the server closed it.
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 #include <CommonCrypto/CommonDigest.h>
@@ -137,6 +140,43 @@ static NSDictionary *Socket(NSURLSession *session, NSURL *url, BOOL fromARequest
     return came;
 }
 
+// A web socket to a server that talks by itself: each message the tool is given and how long after the task was resumed,
+// one message of the tool's sent as soon as the first has come, and the code and the reason the task has once the server
+// has closed it. A plain cancel at the end, which writes nothing down.
+static NSDictionary *Talk(NSURLSession *session, NSURL *url) {
+    NSURLSessionWebSocketTask *task = [session webSocketTaskWithURL:url];
+    NSDate *began = [NSDate date];
+    [task resume];
+    NSMutableDictionary *came = [NSMutableDictionary dictionaryWithObject:@(began.timeIntervalSince1970) forKey:@"began"];
+    if ([task respondsToSelector:@selector(_uniqueIdentifier)]) came[@"task"] = [task _uniqueIdentifier].UUIDString ?: @"";
+    NSMutableArray *got = [NSMutableArray array];
+    __block NSError *failed;
+    while (!failed && got.count < 10) {
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        [task receiveMessageWithCompletionHandler:^(NSURLSessionWebSocketMessage *answer, NSError *error) {
+            if (answer)
+                [got addObject:@{@"data": answer.type == NSURLSessionWebSocketMessageTypeString ? answer.string ?: @"" : [answer.data base64EncodedStringWithOptions:0],
+                                 @"at": @(round(-began.timeIntervalSinceNow * 1000) / 1000)}];
+            failed = error;
+            dispatch_semaphore_signal(done);
+        }];
+        if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC))) {
+            came[@"stopped"] = @"no message and no close in 20 s";
+            break;
+        }
+        if (got.count == 1 && !came[@"sentAt"] && !failed) {
+            came[@"sentAt"] = @(round(-began.timeIntervalSinceNow * 1000) / 1000);
+            [task sendMessage:[[NSURLSessionWebSocketMessage alloc] initWithString:@"hello, talker"] completionHandler:^(NSError *error) {}];
+        }
+    }
+    came[@"got"] = got;
+    came[@"closeCode"] = @(task.closeCode);
+    came[@"closeReason"] = task.closeReason ? [[NSString alloc] initWithData:task.closeReason encoding:NSUTF8StringEncoding] ?: @"" : @"";
+    if (failed) came[@"error"] = @(failed.code);
+    [task cancel];
+    return came;
+}
+
 int main(int count, char **arguments) {
     @autoreleasepool {
         if (count < 4 || count > 6) {
@@ -164,6 +204,15 @@ int main(int count, char **arguments) {
         printf("{\"ready\": %d}\n", getpid());
         fflush(stdout);
         while (fgets(line, sizeof line, stdin)) {
+            if (!strncmp(line, "talk ", 5)) {
+                NSString *asked = [@(line + 5) stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+                NSData *said = [NSJSONSerialization dataWithJSONObject:@{@"talk": Talk(ephemeral, [NSURL URLWithString:asked])} options:NSJSONWritingSortedKeys
+                                                                 error:NULL];
+                fwrite(said.bytes, 1, said.length, stdout);
+                printf("\n");
+                fflush(stdout);
+                continue;
+            }
             NSMutableDictionary *round = [NSMutableDictionary dictionary];
             dispatch_group_t group = dispatch_group_create();
             NSDate *began = [NSDate date];

@@ -81,6 +81,19 @@ class Arithmetic(unittest.TestCase):
         self.assertEqual(clock_device.describe(UNSET, REAL)["clock"], "the Mac's")
 
 
+class StatusBar(unittest.TestCase):
+    def test_the_bars_time_is_the_apps_minute_or_the_one_before_in_either_way_of_writing_hours(self):
+        shows = clock_device.bar_shows
+        self.assertTrue(shows({"time": "1:59"}, {"date": "2027-03-14 01:59:52"}))
+        self.assertTrue(shows({"time": "13:59"}, {"date": "2027-03-14 13:59:52"}))
+        self.assertTrue(shows({"time": "11:59"}, {"date": "2027-03-29 00:00:01"}))     # given a moment before midnight
+        self.assertTrue(shows({"time": "12:00"}, {"date": "2027-03-29 00:00:01"}))
+        self.assertFalse(shows({"time": "7:59"}, {"date": "2027-03-14 01:59:52"}))     # the Mac's time zone's
+        self.assertFalse(shows({"time": "2:01"}, {"date": "2027-03-14 01:59:52"}))
+        self.assertFalse(shows(None, {"date": "2027-03-14 01:59:52"}))
+        self.assertFalse(shows({"time": "1:59 PM"}, {"date": "2027-03-14 13:59:52"}))
+
+
 class Device(unittest.TestCase):
     def setUp(self):
         self.calls = []

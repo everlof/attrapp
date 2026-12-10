@@ -7,11 +7,60 @@ import WebKit
 //   page        a WKWebView loads BASE/web/page.html, which has a style sheet, a picture and a script, and the script
 //               fetches data.json; the page tells the app what became of each (dev.scratch.simulacrum.web.page)
 //   socket      a URLSessionWebSocketTask to WS sends a line and reads the echo (….web.socket)
+//   talk        a URLSessionWebSocketTask to WS/talk, a server that talks by itself: each message and how long after
+//               the task was resumed it came, one line sent once the first has come, and how the server closed it
+//               (….web.talk)
 //   background  a download in a background URLSession, which nsurlsessiond carries out (….web.background)
 //   public      plain GETs from public servers: https://www.apple.com/ as it comes, and https://cloudflare-quic.com/
 //               with assumesHTTP3Capable, each with the protocol that URLSession's metrics name (….web.public)
 // Where the servers are comes as launch arguments (-base, -ws) from web_device.py. What each part came to goes into a
 // label and into Documents/web.json, under the part's name with its round.
+// A web socket's messages, each with how long after the task was resumed it came, until the server closes it; one line
+// sent as soon as the first message has come.
+final class Talker: @unchecked Sendable {
+    let task: URLSessionWebSocketTask
+    let began = Date()
+    let done: @Sendable ([String: Any]) -> Void
+    private var got: [[String: Any]] = []
+    private var sentAt: Double?
+    private let lock = NSLock()
+
+    init(task: URLSessionWebSocketTask, done: @escaping @Sendable ([String: Any]) -> Void) {
+        self.task = task
+        self.done = done
+    }
+
+    private func since() -> Double { (Date().timeIntervalSince(began) * 1000).rounded() / 1000 }
+
+    func listen() {
+        task.receive { result in
+            switch result {
+            case .success(let message):
+                let text: String
+                switch message {
+                case .string(let string): text = string
+                case .data(let data): text = data.base64EncodedString()
+                @unknown default: text = ""
+                }
+                self.lock.lock()
+                self.got.append(["data": text, "at": self.since()])
+                let first = self.sentAt == nil
+                if first { self.sentAt = self.since() }
+                self.lock.unlock()
+                if first { self.task.send(.string("hello, talker")) { _ in } }
+                self.listen()
+            case .failure(let error):
+                self.lock.lock()
+                let said: [String: Any] = ["got": self.got, "sentAt": self.sentAt ?? -1, "closeCode": self.task.closeCode.rawValue,
+                                           "closeReason": self.task.closeReason.flatMap { String(data: $0, encoding: .utf8) } ?? "",
+                                           "error": (error as NSError).code, "upgrade": (self.task.response as? HTTPURLResponse)?.statusCode ?? 0]
+                self.lock.unlock()
+                self.done(said)
+            }
+        }
+    }
+}
+
 @main
 struct WebApp: App {
     @StateObject private var lab = Lab()
@@ -23,7 +72,7 @@ struct WebApp: App {
     }
 }
 
-let Parts = ["page", "socket", "background", "public"]
+let Parts = ["page", "socket", "talk", "background", "public"]
 
 @MainActor
 final class Lab: NSObject, ObservableObject, WKNavigationDelegate, WKScriptMessageHandler {
@@ -61,6 +110,7 @@ final class Lab: NSObject, ObservableObject, WKNavigationDelegate, WKScriptMessa
         switch part {
         case "page": page()
         case "socket": socket()
+        case "talk": talk()
         case "background": background()
         case "public": publicOnes()
         default: break
@@ -116,11 +166,33 @@ final class Lab: NSObject, ObservableObject, WKNavigationDelegate, WKScriptMessa
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        endPage(rounds["page"] ?? 0, ["document": "failed \((error as NSError).code)", "domain": (error as NSError).domain])
+        endPage(rounds["page"] ?? 0, told(error, ["document": "failed \((error as NSError).code)"]))
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        endPage(rounds["page"] ?? 0, ["document": "failed later \((error as NSError).code)"])
+        endPage(rounds["page"] ?? 0, told(error, ["document": "failed later \((error as NSError).code)"]))
+    }
+
+    // What the navigation delegate was told of a failure, as an app reads it: the domain, its words, the failing URL,
+    // whether Swift sees a URLError, the keys, and the underlying error.
+    private func told(_ error: Error, _ said: [String: Any]) -> [String: Any] {
+        let error = error as NSError
+        var said = said
+        said["domain"] = error.domain
+        said["words"] = error.localizedDescription
+        said["failingURL"] = (error.userInfo[NSURLErrorFailingURLStringErrorKey] as? String) ?? ""
+        said["failingURLObject"] = (error.userInfo[NSURLErrorFailingURLErrorKey] as? URL)?.absoluteString ?? ""
+        said["urlError"] = (error as Error as? URLError).map { "\($0.code.rawValue)" } ?? "no"
+        said["keys"] = error.userInfo.keys.sorted().joined(separator: " ")
+        said["values"] = error.userInfo.filter { $0.value is String || $0.value is NSNumber }.mapValues { "\($0)" }
+        if let code = error.userInfo["_kCFStreamErrorCodeKey"] {
+            said["stream"] = "\(error.userInfo["_kCFStreamErrorDomainKey"] ?? "") \(code)"
+        }
+        if let under = error.userInfo[NSUnderlyingErrorKey] as? NSError {
+            said["underlying"] = "\(under.domain) \(under.code): " + under.userInfo.keys.sorted().joined(separator: " ")
+            said["underlyingURL"] = (under.userInfo[NSURLErrorFailingURLStringErrorKey] as? String) ?? ""
+        }
+        return said
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
@@ -152,6 +224,18 @@ final class Lab: NSObject, ObservableObject, WKNavigationDelegate, WKScriptMessa
                 }
             }
         }
+    }
+
+    // The web socket whose server talks by itself.
+
+    private func talk() {
+        let round = nextRound("talk")
+        let task = URLSession.shared.webSocketTask(with: URL(string: "\(ws)/talk")!)
+        let talker = Talker(task: task) { [weak self] said in
+            Task { @MainActor in self?.report("talk", said, round: round) }
+        }
+        task.resume()
+        talker.listen()
     }
 
     // The background download.

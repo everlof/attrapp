@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The phone's motion for an app in a Simulator, which has no motion sensors: the accelerometer, the gyroscope, the
-magnetometer, the attitude, steps, floors, height and the activity, and a shake (TODO T50).
+magnetometer, the attitude, steps, floors, height and the activity, a shake, and AirPods' head motion (TODO T50).
 
     motion_device.py build LABEL            attrapp's motion library (experiments/motion/attrapp-motion.m) and the probe
                                             tool, built for the iOS Simulator, into build/motion-LABEL. Boots nothing
@@ -22,6 +22,14 @@ magnetometer, the attitude, steps, floors, height and the activity, and a shake 
                                               shake                UIKit's shake for the app in front, and a shake in
                                                                    the accelerometer when a motion is set
                                               play FILE [--loop]   a recording of timed samples played back
+                                              headphones [left|right|off]
+                                                                   AirPods put on, the left bud's sensors
+                                                                   unless right; off takes them off
+                                              head PITCH [ROLL [YAW]]
+                                                                   the head's pose, degrees: pitch lifts the
+                                                                   chin, roll the left ear, yaw turns it left
+                                                                   of where the body heads
+                                              nod, head-shake      the head nods or shakes for a second
                                               none                 no motion: the device is as any Simulator again
                                             The motion is a file in the device; any change but `shake` and `none` also
                                             puts the library where the device's home-screen process puts it into every
@@ -165,7 +173,9 @@ def number(word, what):
 
 
 WORDS = ("flat, tilt PITCH [ROLL], heading DEGREES, turn DPS, walk [--pace SPM], run [--pace SPM], cycle, drive, still, steps N, "
-         "floors UP [DOWN], height METRES, ground METRES, shake, play FILE [--loop], none")
+         "floors UP [DOWN], height METRES, ground METRES, shake, play FILE [--loop], headphones [left|right|off], head PITCH [ROLL [YAW]], "
+         "nod, head-shake, none")
+GESTURE_SECONDS = 1.0                              # a nod or a shake of the head: twice each way in that long
 
 
 def parse(words):
@@ -221,6 +231,18 @@ def parse(words):
             given = pathlib.Path(words.pop(0))
             loop = words[:1] == ["--loop"] and bool(words.pop(0))
             steps.append(("play", (str(given), loop)))
+        elif word == "headphones":
+            which = words.pop(0) if words[:1] in (["left"], ["right"], ["off"]) else "left"
+            steps.append(("headphones", which))
+        elif word == "head":
+            pitch = number(words.pop(0) if words else None, "head")
+            roll = number(words.pop(0), "head's roll") if numeric("roll") else 0.0
+            yaw = number(words.pop(0), "head's yaw") if numeric("yaw") else 0.0
+            if abs(pitch) > 90 or abs(roll) > 90 or abs(yaw) > 180:
+                raise ValueError("head takes a pitch and a roll from -90 to 90 degrees and a yaw from -180 to 180")
+            steps.append(("head", (pitch, roll, yaw)))
+        elif word in ("nod", "head-shake"):
+            steps.append(("gesture", "nod" if word == "nod" else "shake"))
         elif word == "none":
             steps.append(("none", None))
         else:
@@ -312,6 +334,16 @@ def apply(motion, step, at, home=None):
         motion["ground"] = value
     elif what == "shake":
         motion["shake"] = dict(at=at, seconds=value)
+    elif what in ("headphones", "head", "gesture"):
+        headphones = motion.setdefault("headphones", dict(connected=False, location="left", pose=dict(pitch=0.0, roll=0.0, yaw=0.0)))
+        if what == "headphones":
+            headphones["connected"] = value != "off"
+            headphones["location"] = value if value != "off" else headphones.get("location", "left")
+            headphones["since"] = at
+        elif what == "head":
+            headphones["pose"] = dict(pitch=value[0], roll=value[1], yaw=value[2])
+        else:
+            headphones["gesture"] = dict(kind=value, at=at, seconds=GESTURE_SECONDS)
     elif what == "play":
         given, loop = value
         source = pathlib.Path(given).expanduser()
@@ -343,6 +375,10 @@ def shifted(motion, seconds):
         for each in motion.get(key) or []:
             if isinstance(each, dict) and isinstance(each.get(name), (int, float)):
                 each[name] += seconds
+    headphones = motion.get("headphones")
+    for each, name in ((headphones, "since"), ((headphones or {}).get("gesture"), "at")):
+        if isinstance(each, dict) and isinstance(each.get(name), (int, float)):
+            each[name] += seconds
     return motion
 
 
@@ -360,6 +396,9 @@ def describe(motion, at):
     play = motion.get("play")
     if play:
         said["playing"] = dict(file=play["file"], secondsIn=round(at - play["at"], 1), of=play.get("seconds"), loop=play.get("loop"))
+    headphones = motion.get("headphones")
+    if isinstance(headphones, dict):
+        said["headphones"] = dict(on=bool(headphones.get("connected")), sensors=headphones.get("location", "left"), head=headphones.get("pose"))
     return said
 
 
@@ -458,7 +497,7 @@ def probe(label, build_label):
         # questions for the pedometer, which go to locationd, hung in LocationSupport's reply wait (motion-2). What a
         # Simulator answers is measured in the device instead (motion-1, and `run` as it is and after `none`).
         # Denied: the pedometer, the activity and the altimeter refuse as on a phone.
-        set_motion("flat", "walk")
+        set_motion("flat", "walk", "headphones")
         came = once(dict(base, ATTRAPP_MOTION_PERMISSION="denied"))
         result["rounds"].append(dict(name="Motion & Fitness denied", came=came))
         check("with Motion & Fitness denied the pedometer and its query answer 105, not authorized",
@@ -467,6 +506,8 @@ def probe(label, build_label):
         check("the activity's query answers 105 too, and no activity comes", came["activityQuery"] == [{"error": {"domain": "CMErrorDomain", "code": 105}}]
               and came["activity"]["count"] == 0, dict(query=came["activityQuery"], activity=came["activity"]))
         check("the sensors need no permission and come", came["accelerometer"]["count"] > 0, came["accelerometer"])
+        check("with Motion & Fitness denied the AirPods neither connect nor send samples (a phone was not compared)",
+              came["headphoneEvents"] == [] and came["headphones"]["count"] == 0, dict(events=came["headphoneEvents"], samples=came["headphones"]))
 
         # Granted, one process while the motion changes.
         keep(home, None)
@@ -500,6 +541,60 @@ def probe(label, build_label):
               and came["pulled"]["deviceMotion"] not in (None, {}), came["pulled"])
         check("the magnetometer's interval is kept, as on a phone", came["intervals"][2] == 0.1, came["intervals"])
         check("every reference frame is offered", came["frames"] == 15, came["frames"])
+
+        # AirPods (CMHeadphoneMotionManager), started with the probe as an app starts them, with a delegate.
+        check("headphones: available while a motion is set, started, and nothing connects or comes until they are put on",
+              came["available"]["headphones"] and came["headphoneState"]["active"] and came["headphoneEvents"] == [] and came["headphones"]["count"] == 0,
+              dict(available=came["available"]["headphones"], state=came["headphoneState"], events=came["headphoneEvents"], samples=came["headphones"]))
+        set_motion("heading", "290", "head", "20", "10", "0", "headphones")
+        came = ask("AirPods put on, the head up 20 and rolled 10, the body heading 290", 1.5)
+        head = came["headphones"].get("newest", {})
+        check("headphones on: the delegate is told they connected, on the app's queue", came["headphoneEvents"] == [dict(event="connected", onQueue=True)],
+              came["headphoneEvents"])
+        check("headphones on: samples come 25 a second on the app's queue, as CMDeviceMotion from the left bud's sensors",
+              came["headphones"]["count"] >= 30 and 0.038 < came["headphones"].get("interval", 0) < 0.042 and came["headphones"]["offQueue"] == 0
+              and head.get("class") == "CMDeviceMotion" and head.get("sensorLocation") == 1, dict(samples=came["headphones"]))
+        check("CoreMotion's own reference: pitch and roll as the head holds them, the yaw near nought where it pointed when they connected",
+              close(head.get("attitude", [0, 0])[:2], [20, 10], 0.01) and abs(head["attitude"][2]) < 3 and close(head.get("gravity"), gravity_of(20, 10), 0.001)
+              and head.get("heading") == -1 and close(came["headphoneState"]["pulled"]["attitude"], head["attitude"], 1), dict(head=head))
+        connected = head["attitude"][2]
+        set_motion("head", "20", "10", "30")
+        came = ask("the head turned 30 to the left", 1.0)
+        turned = came["headphones"]["newest"]["attitude"]
+        check("head 20 10 30: the yaw 30 degrees on from where it was", abs(turned[2] - connected - 30) < 0.1 and close(turned[:2], [20, 10], 0.01),
+              dict(connected=connected, turned=turned))
+        set_motion("head", "0", "0", "0", "nod")
+        came = ask("a nod", 1.5)
+        peak = came["headphoneState"]["peakRotation"]
+        check("nod: the head turns about the axis through the ears, both ways, and comes back level", peak[0] > 3 and peak[1] < 0.5 and peak[2] < 0.5
+              and close(came["headphones"]["newest"]["gravity"], [0, 0, -1], 0.001), dict(peak=peak, newest=came["headphones"]["newest"]))
+        set_motion("head-shake")
+        came = ask("a shake of the head", 1.5)
+        peak = came["headphoneState"]["peakRotation"]
+        check("head-shake: about the vertical", peak[2] > 3 and peak[0] < 0.5 and peak[1] < 0.5, peak)
+        set_motion("headphones", "off")
+        came = ask("AirPods taken off", 1.0)
+        check("headphones off: the delegate is told they disconnected, and samples stop", came["headphoneEvents"] == [dict(event="disconnected", onQueue=True)]
+              and came["headphones"]["count"] <= 2, dict(events=came["headphoneEvents"], samples=came["headphones"]["count"]))
+        set_motion("headphones", "right")
+        came = ask("AirPods put on again, the right bud's sensors", 1.0)
+        check("headphones on again: connected, the right bud's sensors, the yaw's reference set anew", came["headphoneEvents"] == [dict(event="connected", onQueue=True)]
+              and came["headphones"].get("newest", {}).get("sensorLocation") == 2 and abs(came["headphones"]["newest"]["attitude"][2]) < 0.1,
+              dict(events=came["headphoneEvents"], newest=came["headphones"].get("newest")))
+        tool.stdin.write("headphones stop\n")
+        tool.stdin.flush()
+        assert json.loads(tool.stdout.readline()).get("headphones") == "stopped"
+        came = ask("the app stopped the AirPods' updates", 1.0)
+        check("stopped by the app: CoreMotion tells the delegate they disconnected itself, and nothing comes",
+              came["headphoneEvents"] == [dict(event="disconnected", onQueue=True)] and came["headphones"]["count"] <= 1 and not came["headphoneState"]["active"]
+              and came["headphoneState"]["pulled"] is None, dict(events=came["headphoneEvents"], state=came["headphoneState"]))
+        tool.stdin.write("headphones start\n")
+        tool.stdin.flush()
+        assert json.loads(tool.stdout.readline()).get("headphones") == "started"
+        came = ask("started again", 1.0)
+        check("started again: connected again and samples come", came["headphoneEvents"] == [dict(event="connected", onQueue=True)]
+              and came["headphones"]["count"] >= 15, dict(events=came["headphoneEvents"], samples=came["headphones"]["count"]))
+        set_motion("headphones", "off", "heading", "0")
 
         for pitch, roll in ((30, 0), (0, -45), (20, 40)):
             set_motion("tilt", str(pitch), str(roll), "heading", "290")
@@ -553,6 +648,8 @@ def probe(label, build_label):
         came = result["rounds"][-1]["came"]
         check("floors 2: the pedometer counts them, the altitude rises 6 m by the stairs", came["pedometerQuery"].get("up") == 2
               and abs(came["altitude"]["newest"]["relative"] - 6) < 0.01, dict(query=came["pedometerQuery"], altitude=came["altitude"]))
+        check("floors 2: the pedometer's updates tell them too, with no step taken", came["pedometer"].get("newest", {}).get("up") == 2,
+              came["pedometer"])
         wanted = 101.325 * (1 - 2.25577e-5 * 6) ** 5.25588
         check("the pressure is the standard atmosphere's, in kilopascals", abs(came["altitude"]["newest"]["pressure"] - wanted) < 0.001,
               dict(seen=came["altitude"]["newest"]["pressure"], wanted=wanted))
@@ -671,6 +768,10 @@ def watch(udid, bundle, test, limit):
 
 
 # What `run` changes in turn, and what the app is to show after it.
+def head(said):
+    return said.get("headphones") or {}
+
+
 def tour(out):
     recording = out / "recording.json"
     recording.write_text(json.dumps(dict(samples=[dict(t=t / 10, attitude=[t * 2, 0, 0]) for t in range(0, 26)])))
@@ -691,6 +792,13 @@ def tour(out):
         (["height", "10"], "up by a lift to 10 m", lambda s: abs(s.get("altitude", 0) - 10) < 0.05 and s.get("floorsUp") == 2),
         (["drive"], "in a car", lambda s: s.get("activity") == "automotive"),
         (["still", "play", str(recording)], "a recording played", lambda s: s.get("attitude") and abs(s["attitude"][0] - 50) < 0.5),
+        (["headphones"], "AirPods put on: the delegate told, the head upright, the left bud's sensors",
+         lambda s: head(s).get("connected") and head(s).get("events", [])[-1:] == ["connected"] and head(s).get("sensorLocation") == 1
+         and near(head(s).get("attitude"), [0, 0, 0], 0.5)),
+        (["head", "20", "0", "30"], "the head up 20 and turned 30 to the left of where it pointed when they connected",
+         lambda s: near(head(s).get("attitude"), [20, 0, 30], 0.5) and near(head(s).get("gravity"), gravity_of(20, 0), 0.01)),
+        (["headphones", "off"], "AirPods taken off: the delegate told", lambda s: not head(s).get("connected", True)
+         and head(s).get("events", [])[-1:] == ["disconnected"]),
         (["none"], "no motion: as any Simulator", lambda s: not s.get("available", {}).get("accelerometer", True)),
     ]
 

@@ -28,7 +28,7 @@
                                             HOME_JOBS=JOB,JOB leaves more jobs on at that boot;
                                             HOME_KEEP=SECONDS leaves device and program up that long
     empty_device.py app LABEL APP [--tap=X,Y] [--env=NAME=VALUE …] [--status-bar="ARGS"] [--against=PNG] [--no-status-bar-overrides] [ENTITLEMENT …]
-                                            the lab's own home-screen process (audit/homescreen.m) as a launch
+                                            the lab's own home-screen process (device/homescreen.m) as a launch
                                             job of the device, RunningBoard's daemon beside it, and APP, a
                                             Simulator-built .app, started in the device: its scene is put on
                                             the screen by FrontBoard in the home-screen process, under the
@@ -120,10 +120,10 @@ import sys
 import time
 import types
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent / "audit"))
-import ask_uikit
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import runtimes
 
-ROOT = ask_uikit.ROOT
+ROOT = pathlib.Path(__file__).resolve().parents[1]
 NAME = "SIMULACRUM EMPTY"
 SIMCTL = ["/usr/bin/xcrun", "simctl"]
 RUNTIME = "com.apple.CoreSimulator.SimRuntime.iOS-27-2"
@@ -225,7 +225,7 @@ def jobs(udid):
     sheets of other apps. The device's launchd starts one when somebody looks its Mach service up, and UIKit
     in a home-screen process does look up the keyboard's.
     """
-    root = pathlib.Path(ask_uikit.runtime()[0])
+    root = pathlib.Path(runtimes.newest()[0])
     data = pathlib.Path.home() / "Library/Developer/CoreSimulator/Devices" / udid / "data"
     found = {}
     for folder in (root / "System/Library/LaunchDaemons", root / "System/Library/LaunchAgents", root / "System/Library/LaunchAngels", data / "Library/LaunchDaemons"):
@@ -265,7 +265,7 @@ def on_demand(udid, events=True, asked=True):
     "event": something in the device has to post that event first; without it, those of ASKED_FOR unless `asked`
     is false, as where lazy_copies stand in for them (TODO T38).
     """
-    root = pathlib.Path(ask_uikit.runtime()[0])
+    root = pathlib.Path(runtimes.newest()[0])
     data = pathlib.Path.home() / "Library/Developer/CoreSimulator/Devices" / udid / "data"
     found = {}
     for folder in (root / "System/Library/LaunchDaemons", root / "System/Library/LaunchAgents", root / "System/Library/LaunchAngels", data / "Library/LaunchDaemons"):
@@ -308,7 +308,7 @@ def lazy_copies(besides=(), only=FRAMEWORK_DAEMONS):
     """{label: job} for each launch daemon of the runtime that has a Mach service and starts by itself or on events,
     as its copy that starts only when asked for: those `only` names, or with None all of them; none for the labels
     `besides`, which are on as they are."""
-    root = pathlib.Path(ask_uikit.runtime()[0])
+    root = pathlib.Path(runtimes.newest()[0])
     found = {}
     for path in sorted((root / "System/Library/LaunchDaemons").glob("*.plist")):
         try:
@@ -468,7 +468,7 @@ def section(binary, name):
 def springboard_entitlements():
     """SpringBoard's entitlements as the Simulator reads them: the section of the binary. Its code signature
     carries none, and `codesign -d --entitlements` answered with an empty list as often as with these."""
-    binary = pathlib.Path(ask_uikit.runtime()[0]) / "System/Library/CoreServices/SpringBoard.app/SpringBoard"
+    binary = pathlib.Path(runtimes.newest()[0]) / "System/Library/CoreServices/SpringBoard.app/SpringBoard"
     return plistlib.loads(section(binary, "__entitlements"))
 
 
@@ -592,7 +592,7 @@ def home(udid, state, label, arguments):
         print(f"{NAME}: {device()[1]}")
 
 
-# The home-screen process that hosts an app (audit/homescreen.m). It is a launch job of the device, because
+# The home-screen process that hosts an app (device/homescreen.m). It is a launch job of the device, because
 # an app looks for its scene at a Mach service and only a job can own one. To the two of HOME_ENTITLEMENTS it
 # adds the three that RunningBoard's daemon asks for, by name, when it refuses: process-state to look a process
 # up and follow it, assertions.frontboard (or primitiveattribute) to hold it awake, and terminateprocess to end
@@ -681,9 +681,9 @@ def display_shapes():
     UIKit lays the status bar out around it, and an app is told of it at launch. The table is code in
     SpringBoard's own framework, which refuses to load into any other process. So it is asked once per
     runtime in a throwaway process under the debugger, where the framework's code stays readable after the
-    refusal (audit/disassemble.py), and the answer is kept in build/. Nothing is booted for it.
+    refusal (experiments/audit/disassemble.py), and the answer is kept in build/. Nothing is booted for it.
     """
-    kept = ROOT / "build" / f"display-shapes-ios-{ask_uikit.runtime()[1]}.json"
+    kept = ROOT / "build" / f"display-shapes-ios-{runtimes.newest()[1]}.json"
     if not kept.exists():
         # The debugger knows no types in this process, so every call is one it can be told the type of.
         ask = ('({ NSMutableString *found = (NSMutableString *)[NSMutableString string]; for (long type = 0; type < 80; type++) { '
@@ -714,7 +714,7 @@ def build_shell(folder, entitlements):
     subprocess.run(["/usr/bin/xcrun", "--sdk", "iphonesimulator", "clang", "-target", "arm64-apple-ios17.0-simulator", "-fobjc-arc", "-Wall", "-Werror",
                     "-framework", "UIKit", "-framework", "Foundation", "-framework", "CoreGraphics", "-framework", "QuartzCore", "-framework", "IOSurface",
                     "-framework", "CoreImage", f"-Wl,-sectcreate,__TEXT,__entitlements,{folder / 'entitlements.plist'}", f"-Wl,-sectcreate,__TEXT,__info_plist,{folder / 'Info.plist'}",
-                    str(ROOT / "experiments/audit/homescreen.m"), "-o", str(folder / "SpringBoard")], check=True)
+                    str(ROOT / "device/homescreen.m"), "-o", str(folder / "SpringBoard")], check=True)
     return folder / "SpringBoard"
 
 

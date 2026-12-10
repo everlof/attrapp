@@ -175,7 +175,7 @@ class Monitor:
         """The catalog's entries for these names, each with what its launch jobs in the runtime say of it."""
         if self.jobs is None:
             try:
-                self.jobs = processes.jobs(self.tool.ask_uikit.runtime()[0])
+                self.jobs = processes.jobs(self.tool.runtimes.newest()[0])
             except Exception:                             # no runtime mounted: the catalog alone
                 self.jobs = {}
         described = {}

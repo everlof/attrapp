@@ -3,8 +3,9 @@
     attrapp health [--hours 168]            what the stand-in's journal and CoreSimulator's own log say of the last
                                             hours, as findings: what was seen, what it means and what to do about
                                             it. It names devices, agents and folders, and stays on this Mac
-    attrapp health --report [--hours 168]   what may leave the Mac, for an issue in the project's repository: counts,
-                                            versions and words from the lists in this file. Nothing is sent from here
+    attrapp health --report [--hours 168]   what may leave the Mac, which `attrapp stats --send` sends to the project's
+                                            collector: counts, versions and words from the lists in this file.
+                                            Nothing is sent from here
     attrapp health --bundle [FOLDER]        everything behind the findings in one zip, for a person the Mac's owner
                                             hands it to: the journal's calls, CoreSimulator's log, the devices and
                                             this copy's version among them. Not for an issue; nothing is sent from here
@@ -338,15 +339,28 @@ def kept(hours):
     import daily
     import stats
     import update
-    found = dict(update=None, updates=[], commands={}, daily={}, stats={}, switches=dict(auto=False, send=False))
+    found = dict(update=None, updates=[], commands={}, daily={}, stats={}, switches=dict(auto=False, send=False), olderHome=[])
     for name, read in (("update", update.quick), ("updates", lambda: update.remembered().get("updates") or []), ("commands", lambda: stats.commands(hours)),
-                       ("daily", daily.status), ("stats", stats.remembered),
+                       ("daily", daily.status), ("stats", stats.remembered), ("olderHome", older_home),
                        ("switches", lambda: dict(auto=settings.value("update.auto") is True, send=settings.value("stats.send") is True))):
         try:
             found[name] = read()
         except Exception:                             # a look that went wrong says nothing; health itself must not fail on it
             pass
     return found
+
+
+def older_home():
+    """The empty devices whose job names another home-screen process than the one the last update gave the others: booted
+    while it ran, or not made light again then (light_device.renew). [] where no update has given one."""
+    import light_device
+    import shared_device
+    home = update.remembered().get("home")
+    if not home:
+        return []
+    tool = shared_device.lab()
+    return [dict(udid=udid, name=name) for udid, name, record in light_device.listed()
+            if record.get("level") == "empty" and light_device.made_with(udid, tool) != home]
 
 
 def devices(found):
@@ -636,6 +650,12 @@ def findings(hours=168.0, directory=None, data=None):
     if kept_by.get("wholeBootsAround"):
         say("note", "Whole devices were booted around attrapp: " + ", ".join(f"{name} ×{count}" for name, count in kept_by["wholeBootsAround"].items()) + ".",
             "Each weighs 5 GB and more while it runs.", "`attrapp recorder` says who booted each, from where.")
+    older = data.get("olderHome") or []
+    if older:
+        say("look", f"{len(older)} light devices run an older home-screen process than this copy's: " + ", ".join(device["name"] for device in older) + ".",
+            "Each was booted, or could not be made light again, when attrapp was last updated: what was fixed in the home screen since does not "
+            "reach it, at any boot.",
+            "Once the device is shut down, `attrapp light DEVICE empty` gives it this copy's.", devices=older)
     heavy = [device for device in data["booted"] if device.get("level") == "whole" and (device.get("megabytes") or 0) > 2000]
     if heavy:
         say("note", "Whole Simulators are running: " + ", ".join(f"{device['name']} {round(device['megabytes'] / 1000, 1)} GB" for device in heavy) + ".",
@@ -692,7 +712,7 @@ def findings(hours=168.0, directory=None, data=None):
 # A bundle's files, in the order its summary lists them.
 FILES = (("summary.txt", "this"),
          ("findings.json", "`attrapp health`: every finding, with the calls behind it"),
-         ("report.json", "`attrapp health --report`: what may go into a GitHub issue"),
+         ("report.json", "`attrapp health --report`: what `attrapp stats --send` sends to the project"),
          ("attrapp.json", "this copy of attrapp, its settings and where its stand-in is"),
          ("calls.jsonl", "every call the stand-in got in these hours, one a line"),
          ("recorded.jsonl", "every device made, booted, shut down or deleted in these hours, whoever asked, from the recorder"),
@@ -834,7 +854,7 @@ def bundle(hours=168.0, directory=None, folder=None):
                 attrapp=dict(commit=now["commit"], date=now["date"], changed=bool(now["changed"])),
                 findings=[f"{each['weight']}: {each['seen']}" for each in found["findings"]],
                 next="Send the file to whoever asked for it, in a chat or a mail. It holds the calls' command lines, folders and the names of "
-                     "devices and apps, so it is not for a GitHub issue; `attrapp health --report` is.")
+                     "devices and apps, so it goes to that person only, never into a GitHub issue.")
 
 
 def dumped(value):

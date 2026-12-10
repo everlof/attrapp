@@ -41,7 +41,7 @@ MODE is how the device is booted:
     floor   slim, and once it has booted the jobs of the lab's earlier floor (evidence/sim-floor-disable-1,
             TODO T29) are unloaded for that boot, but the JOBs named here
     empty   every job of the runtime off but the lab's handful, and the lab's home-screen process in
-            SpringBoard's place (TODO T31, experiments/empty_device.py). A JOB named here is left on as well,
+            SpringBoard's place (TODO T31, device/empty_device.py). A JOB named here is left on as well,
             and the word `tests` stands for the 25 that an install, a launch and a test were found to need
             (TEST_JOBS below)
 
@@ -71,7 +71,7 @@ import threading
 import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "experiments")]
+sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "device"), str(ROOT / "experiments")]
 import empty_device as tool
 import light_device
 import settings
@@ -334,12 +334,14 @@ def targets(xctestrun):
     return {name: found[name] for name in RUNS if name in found}
 
 
-def xcodebuild(out, name, xctestrun, udid, limit, watch, test=None):
-    """One `xcodebuild test-without-building` for one of the fixture's test bundles, or one test of it; what became of it."""
+def xcodebuild(out, name, xctestrun, udid, limit, watch, test=None, allowance=120):
+    """One `xcodebuild test-without-building` for one of the fixture's test bundles, or one test of it; what became of it.
+    `allowance` is the seconds XCTest gives a test before it fails it."""
     bundle = targets(xctestrun)[name]
     command = ["/usr/bin/xcodebuild", "test-without-building", "-xctestrun", str(xctestrun), "-destination", f"platform=iOS Simulator,id={udid}",
                "-destination-timeout", "60", "-parallel-testing-enabled", "NO", "-resultBundlePath", str(out / f"{name}.xcresult"),
-               "-test-timeouts-enabled", "YES", "-default-test-execution-time-allowance", "120", "-maximum-test-execution-time-allowance", "120",
+               "-test-timeouts-enabled", "YES", "-default-test-execution-time-allowance", str(allowance),
+               "-maximum-test-execution-time-allowance", str(allowance),
                f"-only-testing:{bundle}" + (f"/{bundle}/{test}" if test and name == "ui" else "")]
     began = time.monotonic()
     with open(out / f"xcodebuild-{name}.txt", "w") as output:

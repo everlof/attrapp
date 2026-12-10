@@ -12,6 +12,10 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 SHARED, LOCAL = ROOT / "settings.json", ROOT / "settings.local.json"
 KINDS = {bool: "true or false", int: "a whole number", str: "text"}
+# Settings that take one of a few words. simctl reads them on every call and refuses another word there, so that a
+# Mac's every create went whole after one mistyped `attrapp settings`: it is refused here, when it is written.
+WORDS = {"simctl.route": ("preview", "shared"), "simctl.light": ("off", "slim", "empty"),
+         "simctl.lightNotificationAnswer": ("ask", "allow", "deny"), "simctl.lightPermissionAnswer": ("ask", "allow", "deny")}
 
 
 def read(path):
@@ -77,6 +81,8 @@ def store(name, text):
             raise ValueError(f"{name} must be {KINDS[type(default)]}") from error
     else:
         new = None if text == "null" and default is None else text
+    if name in WORDS and new not in WORDS[name]:
+        raise ValueError(f"{name} must be one of {', '.join(WORDS[name])}, not {new}")
     # Lock a stable sibling, not the file replaced below: every writer must read the preceding writer's choice.
     with LOCAL.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)

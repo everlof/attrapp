@@ -5,10 +5,13 @@
 //
 //   probe ask SECONDS       start every update, wait that long, print one line of JSON and end
 //   probe                   start every update, then for each line `ask SECONDS` on standard input, print one line
-//                           of JSON about those seconds; end at `quit` or at the end of the input
+//                           of JSON about those seconds; end at `quit` or at the end of the input. `headphones stop`
+//                           and `headphones start` stop and start the headphones' updates, and say so in a line
 //
 // The JSON has, for each kind: whether it is available, its authorization, how many samples came in the window, at
-// what interval, on which queue, the newest one, and how its timestamps stand to ProcessInfo's systemUptime.
+// what interval, on which queue, the newest one, and how its timestamps stand to ProcessInfo's systemUptime. For AirPods
+// (CMHeadphoneMotionManager, started as an app starts it, with a delegate) also what the delegate was told, on which
+// queue, and the largest rotation rate about each axis in the window.
 #import <CoreMotion/CoreMotion.h>
 #import <Foundation/Foundation.h>
 
@@ -84,7 +87,8 @@ static NSDictionary *DeviceMotionWords(CMDeviceMotion *motion) {
              @"user": Vector(motion.userAcceleration.x, motion.userAcceleration.y, motion.userAcceleration.z),
              @"rotation": Vector(motion.rotationRate.x, motion.rotationRate.y, motion.rotationRate.z),
              @"field": Vector(motion.magneticField.field.x, motion.magneticField.field.y, motion.magneticField.field.z),
-             @"fieldAccuracy": @(motion.magneticField.accuracy), @"heading": @(Round(motion.heading, 2)), @"class": NSStringFromClass(motion.class)};
+             @"fieldAccuracy": @(motion.magneticField.accuracy), @"heading": @(Round(motion.heading, 2)), @"class": NSStringFromClass(motion.class),
+             @"sensorLocation": @(motion.sensorLocation)};
 }
 
 static NSDictionary *PedometerWords(CMPedometerData *data) {
@@ -94,8 +98,10 @@ static NSDictionary *PedometerWords(CMPedometerData *data) {
              @"class": NSStringFromClass(data.class)};
 }
 
-@interface Asker : NSObject
+@interface Asker : NSObject <CMHeadphoneMotionManagerDelegate>
 @property (nonatomic) CMMotionManager *pushed, *pulled;
+@property (nonatomic) CMHeadphoneMotionManager *headphones;
+@property (nonatomic) NSMutableArray *headphoneEvents;
 @property (nonatomic) CMPedometer *pedometer;
 @property (nonatomic) CMAltimeter *altimeter;
 @property (nonatomic) CMMotionActivityManager *activities;
@@ -108,13 +114,38 @@ static NSDictionary *PedometerWords(CMPedometerData *data) {
 @property (nonatomic) double peak;                  // the largest acceleration in the window, in g
 @end
 
-@implementation Asker
+@implementation Asker {
+    double _headPeak[3];                            // the largest rotation rate about each axis in the window
+}
 
 - (Tally *)tally:(NSString *)name {
     @synchronized (self.tallies) {
         if (!self.tallies[name]) self.tallies[name] = [Tally new];
         return self.tallies[name];
     }
+}
+
+- (void)headphoneMotionManagerDidConnect:(CMHeadphoneMotionManager *)manager {
+    @synchronized (self.headphoneEvents) {
+        [self.headphoneEvents addObject:@{@"event": @"connected", @"onQueue": @(NSOperationQueue.currentQueue == self.queue)}];
+    }
+}
+
+- (void)headphoneMotionManagerDidDisconnect:(CMHeadphoneMotionManager *)manager {
+    @synchronized (self.headphoneEvents) {
+        [self.headphoneEvents addObject:@{@"event": @"disconnected", @"onQueue": @(NSOperationQueue.currentQueue == self.queue)}];
+    }
+}
+
+- (void)startHeadphones {
+    [self.headphones startDeviceMotionUpdatesToQueue:self.queue withHandler:^(CMDeviceMotion *motion, NSError *error) {
+        if (motion) [[self tally:@"headphones"] took:motion queue:self.queue];
+        if (error) [self tally:@"headphones"].error = ErrorWords(error);
+        @synchronized (self) {
+            double rates[3] = {fabs(motion.rotationRate.x), fabs(motion.rotationRate.y), fabs(motion.rotationRate.z)};
+            for (int axis = 0; axis < 3; axis++) _headPeak[axis] = MAX(_headPeak[axis], rates[axis]);
+        }
+    }];
 }
 
 - (void)start {
@@ -186,6 +217,10 @@ static NSDictionary *PedometerWords(CMPedometerData *data) {
             self.activity = activity;
         }
     }];
+    self.headphoneEvents = [NSMutableArray array];
+    self.headphones = [CMHeadphoneMotionManager new];
+    self.headphones.delegate = self;
+    [self startHeadphones];
 }
 
 - (NSDictionary *)ask:(double)seconds {
@@ -193,6 +228,7 @@ static NSDictionary *PedometerWords(CMPedometerData *data) {
     @synchronized (self) {
         self.activityCount = 0;
         self.peak = 0;
+        for (int axis = 0; axis < 3; axis++) _headPeak[axis] = 0;
     }
     [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:seconds]];
     NSMutableDictionary *said = [NSMutableDictionary dictionary];
@@ -229,6 +265,17 @@ static NSDictionary *PedometerWords(CMPedometerData *data) {
         return @{@"altitude": @(Round(data.altitude, 2)), @"accuracy": @(data.accuracy), @"class": NSStringFromClass(data.class)};
     }];
     said[@"pedometer"] = [[self tally:@"pedometer"] said:^NSDictionary *(CMPedometerData *data) { return PedometerWords(data); }];
+    said[@"headphones"] = [[self tally:@"headphones"] said:^NSDictionary *(CMDeviceMotion *motion) { return DeviceMotionWords(motion); }];
+    @synchronized (self.headphoneEvents) {
+        said[@"headphoneEvents"] = self.headphoneEvents.copy;
+        [self.headphoneEvents removeAllObjects];
+    }
+    CMDeviceMotion *head = self.headphones.deviceMotion;
+    @synchronized (self) {
+        said[@"headphoneState"] = @{@"active": @(self.headphones.deviceMotionActive), @"connectionStatusActive": @(self.headphones.connectionStatusActive),
+                                    @"pulled": head ? DeviceMotionWords(head) : NSNull.null,
+                                    @"peakRotation": Vector(_headPeak[0], _headPeak[1], _headPeak[2])};
+    }
     @synchronized (self.events) {
         said[@"pedometerEvents"] = self.events.copy;
         [self.events removeAllObjects];
@@ -296,6 +343,14 @@ int main(int count, char **arguments) {
             double seconds = 0;
             if (!strncmp(line, "quit", 4)) break;
             if (sscanf(line, "ask %lf", &seconds) == 1) Print([asker ask:seconds]);
+            if (!strncmp(line, "headphones stop", 15)) {
+                [asker.headphones stopDeviceMotionUpdates];
+                Print(@{@"headphones": @"stopped"});
+            }
+            if (!strncmp(line, "headphones start", 16)) {
+                [asker startHeadphones];
+                Print(@{@"headphones": @"started"});
+            }
         }
     }
     return 0;
