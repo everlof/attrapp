@@ -44,8 +44,8 @@ apps in such devices without a word about it.
   Every `xcrun simctl create` makes one after `attrapp settings simctl.light empty`.
 - **Shared device.** One nearly empty device, booted once, behind every device an agent names. Each app
   keeps its own data, and several copies of one app run side by side. A device boots for real only
-  while `xcodebuild` tests in it. iPhone 18 Pro and 17 Pro so far. On with `attrapp simctl on` and
-  `attrapp settings simctl.route shared`.
+  while `xcodebuild` tests in it, or for a command that needs all of it, such as `privacy` or `push`.
+  iPhone 18 Pro and 17 Pro so far. On with `attrapp simctl on`.
 The first is what the lab's own Mac gives every agent today. The other is off until somebody turns
 it on.
 
@@ -93,7 +93,7 @@ These numbers, the ones above and the landing page's all come from [measurements
 ## What works in an attrapp device
 
 - `xcrun simctl` as it is, since it is a Simulator device: install, launch, screenshots, `openurl`,
-  `push`, `privacy`, `location`, `status_bar`.
+  `push`, `privacy`, `location`, `status_bar`, `addmedia`, and dark mode with `ui appearance`.
 - `xcodebuild test`, unit and UI tests. Another real app's 252 unit tests passed in one.
 - Taps and typing with the iOS keyboard, sheets, alerts, the share sheet, the photo and contact pickers.
 - Permission questions, shown as SpringBoard shows them for a UI test to tap. They wait for a tap, as in a
@@ -104,11 +104,16 @@ These numbers, the ones above and the landing page's all come from [measurements
   `appium:skipSyncUiDialogTranslation: true`: without it Appium restarts SpringBoard and akd, which an
   almost-empty device does not run, and the session fails as it starts.
 - The home button, switching to Settings and back, opening a URL.
+- Apps in the background are suspended as on a phone. With attrapp's libraries, an app that plays sound
+  is suspended once it is quiet, and a Bluetooth app is woken when its device has news.
+- Apps find each other over Bonjour and MultipeerConnectivity, between devices and between copies in the
+  shared device.
 
-Not there: the home screen's icons and widgets, and the app switcher. `simctl openurl` sometimes asks
-"Open in …?" first. The keychain, app groups and share extensions work; `simctl push` runs no notification
-service extension, as in a Simulator, and other kinds of extension have not been tried. The landing page has the whole
-comparison, with what was not tested.
+Not there: the home screen's icons and widgets, the app switcher, the lock screen, Notification Center,
+Control Center, going home with a swipe, and the keyboard's dictation key. `simctl openurl` sometimes asks
+"Open in …?" first. The keychain, app groups and share, action, keyboard and notification content
+extensions work; `simctl push` runs no notification service extension, as in a Simulator, and other kinds
+of extension have not been tried. The landing page has the whole comparison, with what was not tested.
 
 ### Agents that were told nothing
 
@@ -121,19 +126,39 @@ now.
 
 ## Things no Simulator has
 
-- **A camera.** An app finds a back and a front camera through AVFoundation, and the Mac decides what
-  they see: a test pattern, QR and bar codes, text, a picture, a film, or another Simulator's screen.
+The Mac stands in for them. Most stand-ins put a small library into the apps that a light device opens
+from then on, so the app is not changed or rebuilt.
+
+- **A camera.** A back and a front camera for AVFoundation, UIKit's camera picker and VisionKit: photos,
+  Live Photos, movies with sound, faces. The Mac decides what they see: a test pattern, QR and bar codes,
+  text, a picture, a film, or another Simulator's screen. `attrapp camera on DEVICE`, then
   `attrapp camera show qr:hello`
 - **Bluetooth.** A library in the app answers CoreBluetooth from peripherals that the Mac plays over
   TCP: a heart-rate strap from a few lines of JSON, or a watch whose own firmware runs on the Mac. The
   app is not changed. It has a folder and a README of its own, [bluetooth/](bluetooth/README.md), with
   [the protocol](bluetooth/PROTOCOL.md) and a checker, enough to write a peripheral in any language.
+- **The network.** Every request the app makes, kept as a HAR file from CFNetwork's own record. Answers
+  changed while the app runs, a bad network, or a recording played back. `attrapp network DEVICE on`
+- **Motion.** Tilt, turns, walking, steps, floors, a shake, AirPods' head motion and the compass, for
+  Core Motion and Core Location. `attrapp motion DEVICE walk`
+- **Sound.** What the microphone hears, what the app played, headphones, the volume and the silent
+  switch, and calls that interrupt. `attrapp audio DEVICE hear say hello`
+- **NFC.** Tags near the phone, which Core NFC's reader sessions read and write, without the sheet a
+  phone shows. `attrapp nfc DEVICE present text:hello`
+- **The phone's state and its clock.** A battery level, Low Power Mode, heat, a memory warning, a full
+  disk; the app's clock moved, sped up or stopped, and its time zone. `attrapp state DEVICE lowpower on`,
+  `attrapp clock DEVICE shift +1d`
+- **A flight recorder.** A session recorded, with its taps, typing, network and clock, and played back
+  into the app later. `attrapp flight DEVICE record BUNDLE`, then `stop FOLDER` and `play FOLDER`
 - **A notification studio.** A page on which a notification is edited and sent to the device as it is
   typed, with the banner as the device drew it. A Live Activity, on the Lock Screen and in the Dynamic
   Island, and a widget too, with the studio's library loaded. `attrapp studio DEVICE BUNDLE`
 
-The camera and Bluetooth work in the lab's own test runs so far: a device that `simctl create` makes
-does not have them yet.
+In a regular Simulator each command says how to load its library instead. The other stand-ins build
+themselves at their first use; the camera and the studio are built once by hand, with
+`python3 experiments/camera_device.py build 1` and `python3 experiments/studio_device.py build 1`.
+Bluetooth is turned on for an app with two variables at launch, as [bluetooth/README.md](bluetooth/README.md)
+says; under `xcodebuild test` it has run in the lab's own runs only so far.
 
 ## Quick start
 
@@ -166,6 +191,7 @@ Keeping it up to date and telling the project how it does are both off until you
 attrapp update                        # bring this copy up to date; the new one's unit tests run on this Mac first
 attrapp settings update.auto true     # do that by itself, once a day
 attrapp settings stats.send true      # send the project a weekly report: what `attrapp health --report` prints
+attrapp stats                         # how attrapp did on this Mac this week, drawn, and whether reports go
 ```
 
 A report holds counts and versions, no path, name or command line, and the collector it goes to keeps no IP address
@@ -187,6 +213,7 @@ attrapp health --bundle               # the same and everything behind it in one
 attrapp monitor                       # a page of what each running Simulator weighs, what runs in it, and when and why each process started
 attrapp processes --page procs.html   # what each process in a device or on the Mac is, and how it comes to run
 attrapp simctl calls                  # what was asked of simctl, by whom, and what became of it
+attrapp recorder                      # who made or booted each device, and why one went around attrapp
 attrapp light "Notes iPhone" off      # make one shut-down device a whole Simulator again
 attrapp simctl uninstall              # take the stand-in away
 ```
@@ -225,9 +252,12 @@ agent ─► xcrun simctl … ─► attrapp's stand-in ─┬─► a light dev
 | Path | What is there |
 | --- | --- |
 | [`bin/attrapp`](bin/attrapp) | The command. |
-| [`scripts/`](scripts) | The launcher, the simctl stand-in, light devices, the shared device, the journal, the monitor, the journeys that validate them, and the unit tests. |
+| [`scripts/`](scripts) | The launcher, the simctl stand-in, light devices, the shared device, the journal, the recorder, the monitor, health, updates and the unit tests. |
+| [`device/`](device) | The home-screen process that stands in for SpringBoard, and the tool that makes a device light. |
 | [`bluetooth/`](bluetooth/README.md) | Bluetooth for an app in a Simulator: the library, a host that plays peripherals, the protocol between them and a checker. |
-| [`experiments/`](experiments) | The home-screen process, the camera, the studio, `xcodebuild` in a light device, and the parity audit. |
+| [`experiments/`](experiments) | The stand-ins (camera, network, motion, sound, NFC, the phone's state and clock, the flight recorder), the studio, `xcodebuild` in a light device, and the parity audit. |
+| [`measurements/`](measurements/README.md) | Every number on the landing page and in this README, from recorded runs. |
+| [`collector/`](collector/README.md) | Where the weekly reports go, from a Mac whose owner turned them on. |
 | [`site/index.html`](site/index.html) | The landing page, with every measurement behind it. |
 
 ## The name

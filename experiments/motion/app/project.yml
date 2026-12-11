@@ -1,7 +1,8 @@
 # Moves, the lab's fixture for motion (TODO T50): an app written as any is that shows what CoreMotion tells it, the
 # accelerometer, the gyroscope, the magnetometer, the device's motion and attitude, the pedometer, the altimeter and
-# the activity, and counts the shakes that UIKit hands it. xcodegen makes the project from this;
-# experiments/xctest_device.py builds it, and experiments/motion_device.py runs it while it changes the motion.
+# the activity, counts the shakes that UIKit hands it, and shows CoreLocation's compass. xcodegen makes the project
+# from this; experiments/xctest_device.py builds it, and experiments/motion_device.py runs it while it changes the
+# motion.
 name: Moves
 options:
   bundleIdPrefix: dev.scratch.simulacrum
@@ -27,6 +28,7 @@ targets:
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
         NSMotionUsageDescription: Moves shows the steps, the floors and the activity that the phone counts, and how the head turns with AirPods.
+        NSLocationWhenInUseUsageDescription: Moves shows true north as well as magnetic north, which needs to know where the phone is.
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.scratch.simulacrum.moves

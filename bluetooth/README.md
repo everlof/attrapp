@@ -121,11 +121,25 @@ three things when it loads:
   CoreBluetooth's own initializers are never called, since they would ask the Simulator's `bluetoothd`.
 - `CBManager.authorization` answers "allowed always": a Simulator has nobody to show the question.
 
+An app may make several managers, and each is its own, as with CoreBluetooth: it is told of its own scan,
+its own connections, the answers to its own requests and the notifications it subscribed to. They share
+the process's one connection to the host, which is asked to scan for what any of them scans for and keeps
+a peripheral connected while any of them is. With one manager, the host is sent what it always was.
+`scripts/test_bluetooth_library.py` builds the library for the Mac and tries two managers against
+`peripherals.py`, with no device.
+
 The manager's state follows the host. It is unknown until the host has said hello, powered on after
 that, and powered off when the connection cannot be made or closes, with every connected peripheral
 disconnected. `ATTRAPP_BLUETOOTH=host:port` in the app's environment says where the host is;
 `127.0.0.1:5810` without it. There is no security: a host listens on `127.0.0.1` unless it is meant to
 be reached from elsewhere.
+
+In the background the app is frozen as on a phone. In attrapp's light device an app with
+`bluetooth-central` that iOS has suspended is woken when its host has something for it, and runs for
+about ten seconds, as `bluetoothd` wakes it on a phone: the device's home-screen process sees the bytes
+waiting in the app's connection and holds an assertion for it. The library waits for them with `poll()`
+and reads them only once the app runs, since a read that is waiting takes them even in a frozen app.
+An app without the mode gets its events when it next runs, where a phone keeps them for the front.
 
 ## What it has been through
 
@@ -137,6 +151,7 @@ be reached from elsewhere.
 | `watch-flow-2` | A shipping app paired with that watch, nothing of the app changed. The device was at 1.32 GB at its heaviest. |
 | `flight-bluetooth-1` | A flight of an app following the strap, recorded through a proxy between the app and its host, and played into new installations with the strap's host gone, and with another strap's host on its port: both replays were told the flight's rates in turn, within 0.015 s of its moments, by a host that answers from the recording ([flight_bluetooth.py](../experiments/flight_bluetooth.py)). |
 | `flight-bluetooth-2` | The same, with the app opened again half way by `simctl launch`, which says nothing of Bluetooth: the flight's library gave the new process the proxy's address, both processes' connections were kept, and each process of each replay was told what the flight's same process was, within 0.018 s. |
+| `lifecycle-audio-empty-9`, `-11` | A strap's measurements every 20 s for a frozen app with `bluetooth-central`: each of 8 woke it within 0.25 s, it ran 10.6 to 10.8 s and was frozen again. Before the library waited with `poll()`, 3 of 5 woke nothing (`-10`). |
 
 The runs are folders under `evidence/` on the Mac that made them.
 

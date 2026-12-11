@@ -124,13 +124,15 @@ def arguments(argv=None):
                                                     "(TODO T57): the catalog as JSON, or as a page")
     command.add_argument("--page", type=Path, help="Write the catalog to this page instead of printing it")
     command = commands.add_parser("camera", help="What attrapp's camera shows an app in a Simulator (TODO T42): serve it, or change it "
-                                                 "while apps look")
-    command.add_argument("action", choices=("serve", "show"),
+                                                 "while apps look, and give a light device's apps the camera")
+    command.add_argument("action", choices=("serve", "show", "on", "off"),
                          help="serve runs the camera host of the newest build/camera-* until it is stopped; show changes what a "
-                              "running host shows")
-    command.add_argument("source", nargs="?", default="pattern",
-                         help="pattern, qr:TEXT, ean13:DIGITS, code128:TEXT, aztec:TEXT, pdf417:TEXT, text:TEXT, image:PATH, "
-                              "video:PATH, screen:UDID (another Simulator's screen) or webcam (the Mac's camera; macOS asks first)")
+                              "running host shows; on DEVICE puts the camera into every app that light device opens from now on, and "
+                              "starts a host showing the pattern where none runs; off DEVICE takes it out again")
+    command.add_argument("source", nargs="?",
+                         help="serve and show: pattern (unless given), qr:TEXT, ean13:DIGITS, code128:TEXT, aztec:TEXT, pdf417:TEXT, "
+                              "text:TEXT, image:PATH, video:PATH, screen:UDID (another Simulator's screen) or webcam (the Mac's camera; "
+                              "macOS asks first). on and off: the UDID or name of a booted device")
     command.add_argument("--position", choices=("both", "back", "front"), default="both", help="show: which of the cameras")
     command.add_argument("--port", type=int, default=5820, help="Where the host serves on 127.0.0.1")
     command = commands.add_parser("health", help="How attrapp gets on, on this Mac, for whoever set it up: what the stand-in's journal and "
@@ -153,9 +155,12 @@ def arguments(argv=None):
     which.add_argument("--check", action="store_true", help="Only say whether a newer one is out and what it brings")
     which.add_argument("--back", action="store_true", help="Return to the commit this copy had before its last update")
     which.add_argument("--settle", action="store_true", help=argparse.SUPPRESS)          # run by an update as the new code
-    command = commands.add_parser("stats", help="The weekly report that goes to the project where `attrapp settings stats.send true` "
-                                                "was said: whether it goes, where to, and what the last one held")
+    command = commands.add_parser("stats", help="How attrapp did on this Mac in the last seven days, drawn at a terminal, and the weekly "
+                                                "report that goes to the project where `attrapp settings stats.send true` was said: "
+                                                "whether it goes, where to, and what the last one held")
     command.add_argument("--send", action="store_true", help="Send one now: what `attrapp health --report` prints")
+    command.add_argument("--json", action="store_true", help="The setting, the address and the last report as JSON, as an agent or a "
+                                                             "pipe gets them anyway")
     commands.add_parser("daily", help="What the daily job runs: an update where update.auto is on, the weekly report where "
                                       "stats.send is on, each only when it is due")
     command = commands.add_parser("recorder", help="Who made, booted, shut down and deleted each Simulator device on this Mac, and why it "
@@ -192,6 +197,12 @@ def arguments(argv=None):
                                                  "in it, which this puts into every app that an attrapp device opens from then on "
                                                  "(experiments/clock_device.py)")
     command.add_argument("--app", help="Only the app with this bundle identifier")
+    command = commands.add_parser("phone", help="A real phone as the camera, microphone, motion and position of the apps in a Simulator "
+                                                "device (TODO T54): a page for the phone's own browser, served over https on this Mac's "
+                                                "network until stopped (experiments/phone_device.py)")
+    command.add_argument("device", help="UDID or name of a Simulator device; the apps it opens from then on get the phone")
+    command.add_argument("--port", type=int, default=5891, help="Where the page is served, on the Mac's network")
+    command.add_argument("--address", help="The Mac's address as the phone reaches it; the one its traffic leaves by unless given")
     command = commands.add_parser("motion", help="The phone's motion for the apps in a Simulator device, which has no motion sensors "
                                                  "(TODO T50): tilted, turned, walking, steps, floors, height, a shake. Without WHAT, what "
                                                  "the device holds now")
@@ -371,6 +382,10 @@ def main():
         result = (update.check() if args.check else update.back() if args.back else update.settled() if args.settle else update.update())
     elif args.operation == "stats":
         import stats
+        if not (args.send or args.json) and sys.stdout.isatty():
+            import board
+            print(board.draw())                       # for a person at a terminal; an agent, a pipe and --json get JSON
+            return
         result = stats.send() if args.send else stats.status()
     elif args.operation == "daily":
         import daily
@@ -392,8 +407,16 @@ def main():
     elif args.operation == "camera":
         camera_device = stand_in("camera_device")
         if args.action == "serve":
-            return camera_device.serve_newest(args.source, args.port)
-        result = camera_device.show(args.source, args.position, args.port)
+            return camera_device.serve_newest(args.source or "pattern", args.port)
+        if args.action in ("on", "off"):
+            try:
+                if not args.source:
+                    raise ValueError(f"{args.action} takes the UDID or name of a booted device")
+                result = camera_device.turn(stand_in("state_device").booted(args.source), args.action == "on", args.port)
+            except (ValueError, RuntimeError, OSError) as error:
+                raise SystemExit(f"attrapp camera: {error}") from error
+        else:
+            result = camera_device.show(args.source or "pattern", args.position, args.port)
     elif args.operation == "studio":
         studio_device = stand_in("studio_device")
         return studio_device.serve_newest(args.device, args.bundle, args.port, args.window)
@@ -409,6 +432,12 @@ def main():
             result = clock_device.change(args.device, args.what, app=args.app)
         except (ValueError, RuntimeError) as error:
             raise SystemExit(f"attrapp clock: {error}") from error
+    elif args.operation == "phone":
+        phone_device = stand_in("phone_device")
+        try:
+            return phone_device.serve(args.device, args.port, address_given=args.address)
+        except (ValueError, RuntimeError, OSError, AssertionError) as error:
+            raise SystemExit(f"attrapp phone: {error}") from error
     elif args.operation == "motion":
         motion_device = stand_in("motion_device")
         try:
@@ -517,7 +546,7 @@ def main():
         # The camera's host is the Mac's: what it shows from now on goes into each flight whose app's camera asks it.
         import flight_device
         try:
-            flight_device.given_camera(args.port, dict(what=[args.source], position=args.position), began)
+            flight_device.given_camera(args.port, dict(what=[args.source or "pattern"], position=args.position), began)
         except (OSError, ValueError) as error:
             print(f"attrapp camera: shown, but a flight being recorded did not get it: {error}", file=sys.stderr)
     print(json.dumps(result, indent=2))

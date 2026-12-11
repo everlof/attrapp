@@ -260,7 +260,7 @@ class Relay:
     """A connection to the device's webinspectord, as a debugger: the applications and their pages as the relay
     reports them, and the pages attached to. Every message both ways is kept in `log`, with the time."""
 
-    def __init__(self, path, log=None, on_application=None, on_listing=None, on_gone=None):
+    def __init__(self, path, log=None, on_application=None, on_listing=None, on_gone=None, on_closed=None):
         self.socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.socket.connect(path)
         self.connection = str(uuid.uuid4()).upper()
@@ -269,8 +269,8 @@ class Relay:
         self.log, self.closed, self.lock = log, False, threading.Lock()
         # Told of each application as the relay reports it (relay, details), of each listing of pages (relay, app,
         # pages) and of an application that went away (relay, app); called on the reader's thread, so they must not wait
-        # for an answer.
-        self.on_application, self.on_listing, self.on_gone = on_application, on_listing, on_gone
+        # for an answer. `on_closed(relay)` is told once the connection has ended, from either side.
+        self.on_application, self.on_listing, self.on_gone, self.on_closed = on_application, on_listing, on_gone, on_closed
         self.began = time.time()
         threading.Thread(target=self.read, daemon=True).start()
         self.send(*report_identifier(self.connection))
@@ -301,6 +301,8 @@ class Relay:
         self.closed = True
         with self.changed:
             self.changed.notify_all()
+        if self.on_closed:
+            self.on_closed(self)
 
     def handle(self, selector, argument):
         data = argument.get("WIRMessageDataKey")
@@ -579,6 +581,7 @@ NOWHERE = "attrapp-nowhere.invalid"                  # a name no resolver knows 
 # 60 s): the inspector does not say what a web view's request allows. CFNetwork's own timeout (`held`) takes the request's.
 DEFAULT_TIMEOUT = 60.0
 FAILURES_KEPT, FAILURES_MAX = 600.0, 200            # seconds and number of the failures failed.json keeps
+BODY_WAIT = 30.0                                     # seconds a body asked for is waited for before its load is written down without it
 HOW = ("id", "kind", "after", "rate", "error", "archive", "others")
 DROPPED = ("content-encoding", "transfer-encoding", "content-length")
 
@@ -819,6 +822,8 @@ def har_entry(record, body=None, encoded=False, limit=net.BODY_LIMIT):
             entry["_error"].update(domain="InspectorNetworkAgent", code=0)
     if record.get("unfinished"):
         entry["_unfinished"] = True
+    if record.get("bodyMissing"):
+        entry["_bodyMissing"] = record["bodyMissing"]
     entry["_served"] = net.served(entry)
     return entry
 
@@ -1004,7 +1009,7 @@ class Host:
         self.lock, self.refreshing = threading.RLock(), threading.Lock()
         self.entries, self.records, self.decisions, self.timeline, self.problems = [], {}, [], [], []
         self.apps, self.sessions, self.set_up, self.ready, self.intercepting = {}, {}, {}, {}, {}
-        self.pending, self.bodies, self.trips, self.failed = set(), set(), [], []
+        self.pending, self.bodies, self.trips, self.failed = set(), {}, [], []
         self.archives, self.rules, self.stamp = Archives(), [], None
         self.done, self.began = threading.Event(), time.time()
         self.claim()
@@ -1014,8 +1019,10 @@ class Host:
         self.places = Failures() if errors == "network" else None
         self.read_rules()
         self.kinds = Kinds(udid, on_change=lambda name, value: self.refresh(f"kind {name} {value}"))
-        self.relay = Relay(path or socket_path(udid), log=self.log, on_application=self.application, on_listing=self.listing, on_gone=self.gone)
+        self.relay = Relay(path or socket_path(udid), log=self.log, on_application=self.application, on_listing=self.listing, on_gone=self.gone,
+                           on_closed=self.relay_closed)
         threading.Thread(target=self.follow_rules, daemon=True).start()
+        threading.Thread(target=self.follow_bodies, daemon=True).start()
 
     # Bookkeeping.
 
@@ -1170,18 +1177,25 @@ class Host:
             # A page that a navigation moves to another process is a new target: it waits until the host has set it up.
             self.send(session, "Target.setPauseOnStart", {"pauseOnStart": True}, False, track=False)
         with self.lock:
-            gone = [key for key in self.sessions if key[0] == app and key[1] not in pages]
-            for key in gone:
-                relay.sessions.pop(self.sessions.pop(key).sender, None)
+            gone = {self.sessions.pop(key).sender for key in [key for key in self.sessions if key[0] == app and key[1] not in pages]}
+            for sender in gone:
+                relay.sessions.pop(sender, None)
+        self.settle_bodies("the page went away before its body came", gone)
 
     def gone(self, relay, app):
         with self.lock:
             details = self.apps.pop(app, None)
-            for key in [key for key in self.sessions if key[0] == app]:
-                relay.sessions.pop(self.sessions.pop(key).sender, None)
+            senders = {self.sessions.pop(key).sender for key in [key for key in self.sessions if key[0] == app]}
+            for sender in senders:
+                relay.sessions.pop(sender, None)
+        self.settle_bodies("the app went away before its body came", senders)
         if details and details.get("pid"):
             (self.web / f"ready-{details['pid']}").unlink(missing_ok=True)
             self.note("gone", dict(app=app, pid=details.get("pid")))
+
+    def relay_closed(self, relay):
+        if not self.done.is_set():                   # when the host ends, close() settles them
+            self.settle_bodies("the connection to webinspectord ended before the body came")
 
     def target(self, session, info):
         target = info["targetId"]
@@ -1251,14 +1265,11 @@ class Host:
             if record.get("response") is None:
                 self.finish(record)
                 return
-            with self.lock:
-                self.bodies.add(id(record))
-
-            def body(answer, record=record):
-                with self.lock:
-                    self.bodies.discard(id(record))
-                self.finish(record, answer)
-            self.send(session, "Network.getResponseBody", {"requestId": params.get("requestId")}, target, then=body, track=False)
+            token = object()
+            with self.lock:                          # kept until its body comes, or it is settled without one
+                self.bodies[token] = dict(record=record, sender=session.sender, asked=time.monotonic())
+            self.send(session, "Network.getResponseBody", {"requestId": params.get("requestId")}, target,
+                      then=lambda answer, token=token: self.settle_body(token, answer), track=False)
         elif method == "Network.loadingFailed":
             with self.lock:
                 record = self.records.pop(key, None)
@@ -1323,6 +1334,35 @@ class Host:
         else:
             go()
 
+    def settle_body(self, token, answer=None, why=None):
+        """A load whose body was asked for, written down once: with the body when it came, else without it and why. An
+        answer that comes after the load was settled is passed over."""
+        with self.lock:
+            waiting = self.bodies.pop(token, None)
+        if waiting is None:
+            return
+        record, result = waiting["record"], (answer or {}).get("result")
+        if not (isinstance(result, dict) and result.get("body") is not None) and (record.get("decision") or {}).get("do") != "answer":
+            record["bodyMissing"] = why or str(((answer or {}).get("error") or {}).get("message") or "no body in the answer")
+        self.finish(record, answer)
+
+    def settle_bodies(self, why, senders=None):
+        """The loads still waiting for a body, of the pages of `senders` or of every page, written down without it: a page
+        or app that went away, or the connection's end, never answers, and the load was lost from the archive."""
+        with self.lock:
+            tokens = [token for token, waiting in self.bodies.items() if senders is None or waiting["sender"] in senders]
+        for token in tokens:
+            self.settle_body(token, why=why)
+
+    def follow_bodies(self):
+        """A body that is never answered, as when the inspector drops the command, is waited for BODY_WAIT seconds."""
+        while not self.done.wait(1.0):
+            now = time.monotonic()
+            with self.lock:
+                late = [token for token, waiting in self.bodies.items() if now - waiting["asked"] >= BODY_WAIT]
+            for token in late:
+                self.settle_body(token, why=f"no answer to Network.getResponseBody in {BODY_WAIT:g} s")
+
     def finish(self, record, answer=None):
         body, encoded = None, False
         result = (answer or {}).get("result")
@@ -1361,6 +1401,7 @@ class Host:
         self.kinds.close()
         if self.places:
             self.places.close()
+        self.settle_bodies("the host ended before the body came")
         with self.lock:
             leftovers, self.records = list(self.records.values()), {}
         for record in leftovers:

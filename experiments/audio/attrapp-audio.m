@@ -45,6 +45,8 @@
 //                                                                     microphone's format; a name is in the same folder;
 //                                                                     level is a gain; it plays from its start when it
 //                                                                     is read, and again after `gap` seconds of silence
+//     {"hear": {"kind": "live", "port": 5890, "level": 0}}            what a real phone's microphone hears as it hears it,
+//                                                                     which attrapp's phone host passes on (TODO T54)
 //     {"hear": {"kind": "silence"}}                                   and what is heard with no file
 // A sentence spoken is a file: audio_device.py has the Mac's `say` write it (say writes a file and plays nothing).
 //
@@ -74,7 +76,9 @@
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <os/lock.h>
+#include <netinet/in.h>
 #include <pthread.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -191,7 +195,7 @@ static void Said(const void *caller, const char *what, AudioObjectID object, con
 
 // What is heard. Read and played on the clock's thread only, so a sound file's samples need no lock.
 
-enum { Silence, Tone, Noise, Sound };
+enum { Silence, Tone, Noise, Sound, Live };
 enum { MostHeardSeconds = 600 };
 static struct { int kind; double frequency, amplitude; } Heard;
 static NSString *HeardFile;
@@ -244,6 +248,96 @@ static float *Load(NSString *path, UInt64 *frames, NSString **why) {
     return samples;
 }
 
+// A phone's microphone, as it hears (TODO T54): with {"kind": "live", "port": N}, the samples that attrapp's phone host
+// passes on (experiments/phone_device.py), read from 127.0.0.1:N after a first line that asks for the sound: 32-bit
+// floats at the microphone's rate, one channel. They wait in a ring of two seconds. The microphone begins to hear them
+// once a seventh of a second has come, so that the phone's pieces of a tenth of a second are there in time, waits so
+// again when they run out, and lets go of what is more than half a second behind.
+enum { RingFrames = 96000, LeadFrames = 7200, MostBehindFrames = 24000, KeptBehindFrames = 9600 };
+static float Ring[RingFrames];
+static UInt64 RingWritten, RingRead;
+static BOOL RingPlaying;
+static os_unfair_lock RingLock = OS_UNFAIR_LOCK_INIT;
+static int RingPort;                    // the port hear.json names; 0 for none
+static BOOL RingRunning;                // whether the thread that reads it runs
+
+static int RingAsked(void) {
+    os_unfair_lock_lock(&RingLock);
+    int port = RingPort;
+    if (!port) RingRunning = NO;
+    os_unfair_lock_unlock(&RingLock);
+    return port;
+}
+
+static void Fill(const char *bytes, size_t frames) {
+    os_unfair_lock_lock(&RingLock);
+    for (size_t frame = 0; frame < frames; frame++) {
+        float sample;
+        memcpy(&sample, bytes + frame * sizeof sample, sizeof sample);
+        Ring[RingWritten++ % RingFrames] = isfinite(sample) ? sample : 0;
+    }
+    if (RingWritten - RingRead > RingFrames) RingRead = RingWritten - RingFrames;
+    os_unfair_lock_unlock(&RingLock);
+}
+
+static void *ReadRing(void *unused) {
+    int port;
+    while ((port = RingAsked())) {
+        @autoreleasepool {
+            int link = socket(AF_INET, SOCK_STREAM, 0);
+            struct sockaddr_in address = {.sin_len = sizeof address, .sin_family = AF_INET, .sin_port = htons((uint16_t)port),
+                                          .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+            if (link >= 0 && connect(link, (struct sockaddr *)&address, sizeof address) == 0) {
+                int on = 1;
+                setsockopt(link, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
+                struct timeval wait = {1, 0};
+                setsockopt(link, SOL_SOCKET, SO_RCVTIMEO, &wait, sizeof wait);
+                NSMutableData *hello = [[NSJSONSerialization dataWithJSONObject:@{@"want": @"audio", @"pid": @(getpid()),
+                                                                                 @"app": NSBundle.mainBundle.bundleIdentifier ?: @"?"}
+                                                                       options:0 error:NULL] mutableCopy];
+                [hello appendBytes:"\n" length:1];
+                if (send(link, hello.bytes, hello.length, 0) == (ssize_t)hello.length) {
+                    fprintf(stderr, "attrapp-audio hears a phone's microphone from 127.0.0.1:%d\n", port);
+                    static char buffer[32768];
+                    size_t carried = 0;  // the bytes of a sample that the last read cut in two, at the buffer's start
+                    while (RingAsked() == port) {
+                        ssize_t got = recv(link, buffer + carried, sizeof buffer - carried, 0);
+                        if (got == 0 || (got < 0 && errno != EAGAIN && errno != EINTR)) break;
+                        if (got < 0) continue;
+                        size_t total = carried + (size_t)got, frames = total / sizeof(float);
+                        Fill(buffer, frames);
+                        carried = total % sizeof(float);
+                        memmove(buffer, buffer + frames * sizeof(float), carried);
+                    }
+                    fprintf(stderr, "attrapp-audio: the phone's microphone ended\n");
+                }
+            }
+            if (link >= 0) close(link);
+        }
+        if (RingAsked() == port) sleep(1);
+    }
+    return NULL;
+}
+
+// The port hear.json names, from the clock's thread; the thread that reads it is started when it is wanted.
+static void WantRing(int port) {
+    os_unfair_lock_lock(&RingLock);
+    BOOL start = port && !RingRunning;
+    if (start) RingRunning = YES;
+    if (port != RingPort) RingRead = RingWritten, RingPlaying = NO;
+    RingPort = port;
+    os_unfair_lock_unlock(&RingLock);
+    if (!start) return;
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, ReadRing, NULL) == 0) {
+        pthread_detach(thread);
+    } else {
+        os_unfair_lock_lock(&RingLock);
+        RingRunning = NO;
+        os_unfair_lock_unlock(&RingLock);
+    }
+}
+
 static void ReadHeard(void) {
     struct stat status;
     if (!HeardFile || stat(HeardFile.fileSystemRepresentation, &status) != 0) {
@@ -260,8 +354,8 @@ static void ReadHeard(void) {
     NSDictionary *hear = [file isKindOfClass:NSDictionary.class] ? file[@"hear"] : nil;
     if (![hear isKindOfClass:NSDictionary.class]) hear = @{};
     NSString *kind = [hear[@"kind"] isKindOfClass:NSString.class] ? hear[@"kind"] : @"silence";
-    BOOL sound = [kind isEqualToString:@"file"];
-    double level = [hear[@"level"] isKindOfClass:NSNumber.class] ? [hear[@"level"] doubleValue] : sound ? 0 : -12;
+    BOOL sound = [kind isEqualToString:@"file"], live = [kind isEqualToString:@"live"];
+    double level = [hear[@"level"] isKindOfClass:NSNumber.class] ? [hear[@"level"] doubleValue] : sound || live ? 0 : -12;
     double frequency = [hear[@"frequency"] isKindOfClass:NSNumber.class] ? [hear[@"frequency"] doubleValue] : 440;
     float *samples = NULL;
     UInt64 frames = 0;
@@ -278,10 +372,11 @@ static void ReadHeard(void) {
     }
     float *before = SoundSamples;
     os_unfair_lock_lock(&Lock);
-    Heard.kind = sound ? Sound : [kind isEqualToString:@"tone"] ? Tone : [kind isEqualToString:@"noise"] ? Noise : Silence;
+    Heard.kind = sound ? Sound : live ? Live : [kind isEqualToString:@"tone"] ? Tone : [kind isEqualToString:@"noise"] ? Noise : Silence;
     Heard.frequency = MIN(MAX(frequency, 1), Rate / 2 - 1);
-    Heard.amplitude = sound ? MIN(pow(10, MIN(level, 40) / 20), 100) : MIN(pow(10, MIN(level, 0) / 20), 1);
+    Heard.amplitude = sound || live ? MIN(pow(10, MIN(level, 40) / 20), 100) : MIN(pow(10, MIN(level, 0) / 20), 1);
     os_unfair_lock_unlock(&Lock);
+    WantRing(live && [hear[@"port"] isKindOfClass:NSNumber.class] ? [hear[@"port"] intValue] : 0);
     SoundSamples = samples, SoundFrames = frames, SoundAt = 0;
     SoundLoops = ![hear[@"loop"] isKindOfClass:NSNumber.class] || [hear[@"loop"] boolValue];
     SoundGap = [hear[@"gap"] isKindOfClass:NSNumber.class] ? (UInt64)(MIN(MAX([hear[@"gap"] doubleValue], 0), 60) * Rate) : 0;
@@ -305,6 +400,19 @@ static void Listen(float *samples, UInt32 frames) {
             SoundAt++;
             samples[frame] = MIN(MAX(sample, -1.0f), 1.0f);
         }
+    } else if (kind == Live) {
+        os_unfair_lock_lock(&RingLock);
+        UInt64 waiting = RingWritten - RingRead;
+        if (waiting > MostBehindFrames) RingRead = RingWritten - KeptBehindFrames, waiting = KeptBehindFrames;
+        if (!RingPlaying && waiting >= LeadFrames) RingPlaying = YES;
+        UInt32 frame = 0;
+        if (RingPlaying) {
+            for (; frame < frames && RingRead < RingWritten; frame++, RingRead++)
+                samples[frame] = MIN(MAX((float)(Ring[RingRead % RingFrames] * amplitude), -1.0f), 1.0f);
+            if (frame < frames) RingPlaying = NO;
+        }
+        os_unfair_lock_unlock(&RingLock);
+        for (; frame < frames; frame++) samples[frame] = 0;
     } else if (kind == Tone) {
         double step = 2 * M_PI * frequency / Rate;
         for (UInt32 frame = 0; frame < frames; frame++, phase += step) samples[frame] = (float)(amplitude * sin(phase));
@@ -490,22 +598,81 @@ static AudioObjectID OwnerOf(AudioObjectID stream) {
 }
 static BOOL IsStream(AudioObjectID object) { return OwnerOf(object) != kAudioObjectUnknown; }
 
+// RunningBoard's assertions of the audio server's domain on the app's own process, MediaPlayback while it plays and
+// AudioRecording while it records, as the runtime's CoreAudio holds them in the library's place (HALRBSAssertionGlue in
+// the runtime's CoreAudio, read: its strings; measured: an app playing through it holds both, lifecycle-audio-empty-2)
+// and a phone's audio server holds them for an app. They keep an app with the audio background mode running in the
+// background; once they are gone RunningBoard suspends it, where the lab's home-screen process carries that out (TODO
+// T76). The runtime's CoreAudio holds them while the Mac's audio hardware runs for the process, and AudioToolbox keeps
+// that running once the app has played, after it has stopped (measured: 55 s and more, lifecycle-audio-empty-3 and -4),
+// so the app never stops. A phone's server holds them while the app plays. The library holds them while one of its I/O
+// units, AVAudioEngine's among them, or one of its audio queues is started, which it sees (Units, Queues, Hardware
+// below), and for SoundSeconds after the last sound the app played that was not silence, whatever played it: that covers
+// AVPlayer, whose queue it does not see. The clock's thread calls this under Lock; RunningBoard is asked on a queue of
+// its own, in the same order.
+@interface NSObject (AttrappRunningBoard)
++ (id)attributeWithDomain:(NSString *)domain name:(NSString *)name;
++ (id)targetWithPid:(int)pid;
+- (instancetype)initWithExplanation:(NSString *)explanation target:(id)target attributes:(NSArray *)attributes;
+- (BOOL)acquireWithError:(NSError **)error;
+@end
+
+enum { Plays = 1, Records = 2 };
+static const double SoundSeconds = 3;
+enum { MostUnits = 16, MostQueues = 32 };
+static AudioUnit Units[MostUnits];      // the I/O units started and not stopped, as AudioOutputUnitStart was called
+static AudioQueueRef Queues[MostQueues];  // the audio queues started and not paused, stopped or disposed of
+static NSHashTable *Hardware;           // the AUAudioUnits whose hardware was started and not stopped, held weakly
+
+static void HoldRunning(int running) {
+    static int held;
+    static dispatch_queue_t queue;
+    if (running == held) return;
+    held = running;
+    if (!queue) queue = dispatch_queue_create("attrapp.audio.runningboard", DISPATCH_QUEUE_SERIAL);
+    dispatch_async(queue, ^{
+        static id assertions[2];
+        NSString *names[2] = {@"MediaPlayback", @"AudioRecording"};
+        for (int i = 0; i < 2; i++) {
+            BOOL wanted = (running & (i == 0 ? Plays : Records)) != 0;
+            if (!wanted && assertions[i]) {
+                ((void (*)(id, SEL))objc_msgSend)(assertions[i], sel_registerName("invalidate"));
+                assertions[i] = nil;
+            } else if (wanted && !assertions[i]) {
+                id attribute = [NSClassFromString(@"RBSDomainAttribute") attributeWithDomain:@"com.apple.mediaexperience" name:names[i]];
+                id target = [NSClassFromString(@"RBSTarget") targetWithPid:getpid()];
+                id assertion = [[NSClassFromString(@"RBSAssertion") alloc] initWithExplanation:[@"attrapp audio: " stringByAppendingString:names[i]]
+                                                                                        target:target attributes:attribute ? @[attribute] : @[]];
+                if ([assertion acquireWithError:NULL]) assertions[i] = assertion;
+            }
+        }
+    });
+}
+
 static void *Clock(void *unused) {
     pthread_setname_np("attrapp audio hardware");
     static float input[MostFrames * InputChannels], output[MostFrames * OutputChannels], mixed[MostFrames * OutputChannels];
     uint64_t cycle = 0;
+    static uint64_t sounded;                     // when the app last played something other than silence
     for (;;) {
+        BOOL started = NO;                       // one of the app's I/O units or audio queues is started
+        if (cycle % 4 == 0 && Hardware) @autoreleasepool { @synchronized(Hardware) { started = Hardware.allObjects.count > 0; } }
         os_unfair_lock_lock(&Lock);
         UInt32 frames = Frames;
         Procedure now[MostProcedures];
-        int count = 0;
+        int count = 0, running = 0;
         for (int i = 0; i < MostProcedures; i++)
             if (Procedures[i].used && Procedures[i].running) now[count++] = Procedures[i];
+        for (int i = 0; i < count; i++) running |= (HasOutput(now[i].device) ? Plays : 0) | (HasInput(now[i].device) ? Records : 0);
+        for (int i = 0; i < MostUnits; i++) started = started || Units[i];
+        for (int i = 0; i < MostQueues; i++) started = started || Queues[i];
         if (!count) {
             Running = NO;
+            HoldRunning(0);
             os_unfair_lock_unlock(&Lock);
             break;
         }
+        if (cycle % 4 == 0) HoldRunning(started || mach_absolute_time() - sounded < Ticks(SoundSeconds) ? running : 0);
         Float64 sample = SampleNow;
         os_unfair_lock_unlock(&Lock);
         if (cycle++ % 4 == 0) ReadHeard();         // a stat every 43 ms: a change is heard that soon
@@ -533,6 +700,11 @@ static void *Clock(void *unused) {
                 for (UInt32 j = 0; j < frames * OutputChannels; j++) mixed[j] += output[j];
             }
         }
+        for (UInt32 j = 0; j < frames * OutputChannels && speaks; j++)
+            if (mixed[j] != 0) {
+                sounded = host;
+                break;
+            }
         if (speaks) {
             const Float32 loudness = Loudness;
             if (loudness != 1)
@@ -1103,10 +1275,6 @@ static OSStatus Unload(void) { return 0; }
 static NSString *SessionFile;
 static struct timespec SessionWritten;
 static BOOL Interrupted;                // told that an interruption began, and not yet that it ended
-enum { MostUnits = 16, MostQueues = 32 };
-static AudioUnit Units[MostUnits];      // the I/O units started and not stopped, as AudioOutputUnitStart was called
-static AudioQueueRef Queues[MostQueues];  // the audio queues started and not paused, stopped or disposed of
-static NSHashTable *Hardware;           // the AUAudioUnits whose hardware was started and not stopped, held weakly
 static BOOL (*StartHardware)(id, SEL, NSError **);
 static void (*StopHardware)(id, SEL);
 
@@ -1374,13 +1542,41 @@ static void WatchActivation(void) {
 // process has asked the hardware something. For an observer that asks for the old value, outputVolume says the old one
 // until it has been told that it will change, on the thread that tells it only: read on another thread at that moment,
 // a global old value had the app read the volume go back for an instant (audio-32).
+// The volume it says is the settings' own percent. The runtime's session rounds it to twentieths: the device at 37, 81
+// and 56 read as 0.35, 0.80 and 0.55, while what the app played was at 0.37, 0.81 and 0.56 (volumekeys-5). A phone's
+// says the volume itself, 0.375 after six presses of the key, and an app that reads the volume and puts it back, as one
+// that rings for a watch does, would move it here by up to 0.02.
 static float (*OutputVolume)(id, SEL);
 static __thread float Shown = NAN;      // what outputVolume says on this thread while the observers are told it will change
 static float LastVolume = NAN;
+static float DeviceVolume(void);
+
+// The settings' volume, read again only when the file has changed since it was last read.
+static float SettingsVolume(void) {
+    static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+    static struct timespec read;
+    static float volume = NAN;
+    const char *settings = getenv("SIMULATOR_AUDIO_SETTINGS_PATH");
+    struct stat status;
+    if (!settings || stat(settings, &status) != 0) return NAN;
+    os_unfair_lock_lock(&lock);
+    if (status.st_mtimespec.tv_sec != read.tv_sec || status.st_mtimespec.tv_nsec != read.tv_nsec) {
+        read = status.st_mtimespec;
+        volume = DeviceVolume();
+    }
+    const float now = volume;
+    os_unfair_lock_unlock(&lock);
+    return now;
+}
+
+static float SaidVolume(id session, SEL selector) {
+    const float settings = SettingsVolume();
+    return isnan(settings) ? OutputVolume(session, selector) : settings;
+}
 
 static float ShownVolume(id session, SEL selector) {
     const float shown = Shown;
-    return isnan(shown) ? OutputVolume(session, selector) : shown;
+    return isnan(shown) ? SaidVolume(session, selector) : shown;
 }
 
 static void WatchVolume(void) {
@@ -1392,7 +1588,7 @@ static void WatchVolume(void) {
 static void TellVolume(void) {
     if (!Asked || !OutputVolume) return;
     id session = [objc_getClass("AVAudioSession") sharedInstance];
-    const float now = OutputVolume(session, sel_registerName("outputVolume"));
+    const float now = SaidVolume(session, sel_registerName("outputVolume"));
     if (!isnan(LastVolume) && now != LastVolume) {
         Shown = LastVolume;
         [session willChangeValueForKey:@"outputVolume"];

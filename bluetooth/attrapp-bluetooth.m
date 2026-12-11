@@ -14,6 +14,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <netdb.h>
+#include <poll.h>
 #include <stdatomic.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -129,20 +130,76 @@ static int Connect(NSString *where) {
 
 // The process's one connection to the host. A manager is kept for the life of the process, as an app keeps its
 // own: what CoreBluetooth would tear down at its end was never set up.
+//
+// To the host the process is one central (PROTOCOL.md); to the app each of its managers is one of its own, as with
+// CoreBluetooth, which gives each manager a peripheral object of its own. So the link scans for what any of them scans
+// for and stops when none does, and tells a manager only of what it asked for: a connection it made, an answer to its
+// own request, a notification it subscribed to. A manager that connects to a peripheral another one is connected to is
+// connected at once, and one that leaves while another stays is told it left, the connection kept for the other.
+// With one manager in the process, every line to the host is what it was before there could be two.
 @interface ATBLink : NSObject
 @property (readonly) BOOL up;                        // the connection is open
 @property (readonly) BOOL ready;                     // and the host has said hello in this version
 + (instancetype)shared;
-- (void)send:(NSDictionary *)message;
 - (void)keep:(ATBCentralManager *)manager;
+- (void)scan:(ATBCentralManager *)manager services:(NSArray<NSString *> *)services duplicates:(BOOL)duplicates;
+- (void)stopScan:(ATBCentralManager *)manager;
+- (void)connect:(NSString *)peripheral by:(ATBCentralManager *)manager;
+- (void)cancel:(NSString *)peripheral by:(ATBCentralManager *)manager;
+- (void)request:(NSDictionary *)message by:(ATBCentralManager *)manager;
 @end
+
+// One peripheral as the link has it, under the link's lock: which managers wait to be connected to it, are connected,
+// or wait for the host's word that they left; who subscribed to which handle; and the requests not yet answered, in the
+// order they went, each as its answer's event, handle, the manager that asked (NSNull for the link's own) and its number
+// among all the link has sent (settle:).
+@interface ATBWire : NSObject
+@property (nonatomic) BOOL connected;
+@property (nonatomic, readonly) NSMutableArray<ATBCentralManager *> *waiting, *held, *leaving;
+@property (nonatomic, readonly) NSMutableDictionary<NSNumber *, NSMutableArray<ATBCentralManager *> *> *subscribed;
+@property (nonatomic, readonly) NSMutableArray<NSArray *> *asked;
+@end
+
+@implementation ATBWire
+- (instancetype)init {
+    if (!(self = [super init])) return nil;
+    _waiting = [NSMutableArray array];
+    _held = [NSMutableArray array];
+    _leaving = [NSMutableArray array];
+    _subscribed = [NSMutableDictionary dictionary];
+    _asked = [NSMutableArray array];
+    return self;
+}
+
+// The connection is gone: nothing asked of it will be answered and nobody is subscribed.
+- (void)reset {
+    _connected = NO;
+    [_subscribed removeAllObjects];
+    [_asked removeAllObjects];
+}
+@end
+
+static void Drop(NSMutableArray *managers, id manager) {
+    NSUInteger at = [managers indexOfObjectIdenticalTo:manager];
+    if (at != NSNotFound) [managers removeObjectAtIndex:at];
+}
+
+static void Add(NSMutableArray *managers, id manager) {
+    if ([managers indexOfObjectIdenticalTo:manager] == NSNotFound) [managers addObject:manager];
+}
 
 @implementation ATBLink {
     int _socket;
     atomic_bool _isUp, _isReady;                     // written by the reader, read by any thread of the app's
     BOOL _stopped;                                   // the writes' own: no line goes out after it, on the writes' queue
     dispatch_queue_t _writes;
+    // Under @synchronized (self). A line to the host goes out under it too, so the order of what was asked is the order
+    // of the answers (PROTOCOL.md, "Order"), and so is what each manager is told.
     NSMutableArray<ATBCentralManager *> *_managers;
+    NSMapTable<ATBCentralManager *, NSDictionary *> *_scans;   // each scanning manager's services and duplicates
+    NSDictionary *_scanned;                                    // the last scan or stop the host was sent
+    NSMutableDictionary<NSString *, ATBWire *> *_wires;
+    unsigned long long _requests;                              // how many requests that wait for an answer were sent
 }
 
 + (instancetype)shared {
@@ -156,6 +213,9 @@ static int Connect(NSString *where) {
     if (!(self = [super init])) return nil;
     _writes = dispatch_queue_create("dev.scratch.attrapp.bluetooth.writes", DISPATCH_QUEUE_SERIAL);
     _managers = [NSMutableArray array];
+    _scans = [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsStrongMemory | NSPointerFunctionsObjectPointerPersonality
+                                   valueOptions:NSPointerFunctionsStrongMemory];
+    _wires = [NSMutableDictionary dictionary];
     NSString *where = NSProcessInfo.processInfo.environment[@"ATTRAPP_BLUETOOTH"] ?: @"127.0.0.1:5810";
     _socket = Connect(where);
     atomic_init(&_isUp, _socket >= 0);
@@ -180,6 +240,14 @@ static const NSUInteger Longest = 8 << 20;
     NSData *newline = [NSData dataWithBytes:"\n" length:1];
     char buffer[65536];
     for (;;) {
+        // Waits for bytes without taking them. A thread blocked in recv() takes what comes even while its app is frozen,
+        // as the kernel finishes the call before the thread stops; waited for so, the bytes stay in the socket, where a
+        // light device's home-screen process sees them and wakes the app, as bluetoothd sends only to an app that runs.
+        struct pollfd ready = {.fd = _socket, .events = POLLIN};
+        if (poll(&ready, 1, -1) < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
         ssize_t got = recv(_socket, buffer, sizeof buffer, 0);
         if (got < 0 && errno == EINTR) continue;     // a signal, not the host's end
         if (got <= 0) break;
@@ -198,6 +266,7 @@ static const NSUInteger Longest = 8 << 20;
                     Say(@"host said hello", event);
                 } else if ([event[@"event"] isEqual:@"problem"]) {
                     Say(@"host had a problem", event);
+                    [self settle:event];
                     continue;
                 }
                 [self deliver:event];
@@ -221,9 +290,103 @@ static const NSUInteger Longest = 8 << 20;
 }
 
 - (void)deliver:(NSDictionary *)event {
-    NSArray *managers;
-    @synchronized (self) { managers = _managers.copy; }
-    for (ATBCentralManager *manager in managers) [manager atbHandle:event];
+    @synchronized (self) {
+        NSArray *to = [self to:event];
+        // One manager hears all, as before there could be two: a host's line nobody asked for among it.
+        for (ATBCentralManager *manager in _managers.count == 1 ? _managers : to) [manager atbHandle:event];
+    }
+}
+
+// A problem the host had with a request is that request's answer: the manager that asked is told of it as an error,
+// and the request waits no longer. It had waited until the peripheral disconnected, and the next answer for the same
+// handle went to the manager whose request had had the problem (third review, 10 December). The host answers the
+// requests about one peripheral in order and names the request's peripheral and handle (PROTOCOL.md), so the request is
+// the oldest waiting for that answer about them, as an answer is matched. Of a host that names no peripheral it is the
+// oldest waiting for that answer about any, by the order the link sent them in.
+- (void)settle:(NSDictionary *)problem {
+    NSString *op = problem[@"op"];
+    NSString *kind = [op isKindOfClass:NSString.class] ?
+        @{@"discover": @"services", @"read": @"value", @"write": @"written", @"notify": @"notifying", @"rssi": @"rssi"}[op] : nil;
+    if (!kind || ([op isEqual:@"write"] && !Truth(problem[@"response"], YES))) return;   // nothing waits for it
+    NSString *named = [problem[@"peripheral"] isKindOfClass:NSString.class] ? problem[@"peripheral"] : nil;
+    NSNumber *handle = [problem[@"handle"] isKindOfClass:NSNumber.class] ? problem[@"handle"] : nil;
+    @synchronized (self) {
+        NSArray *oldest;
+        NSString *about;
+        for (NSString *peripheral in named ? @[named] : _wires.allKeys) {
+            for (NSArray *asked in _wires[peripheral].asked) {
+                if (![asked[0] isEqual:kind] || (handle && ![asked[1] isEqual:handle])) continue;
+                if (!oldest || [asked[3] compare:oldest[3]] == NSOrderedAscending) {
+                    oldest = asked;
+                    about = peripheral;
+                }
+                break;                               // a wire's first is its oldest
+            }
+        }
+        if (!oldest) return;
+        // Given as the answer it stands for, through to(), which takes the request off the wire and finds who asked.
+        NSMutableDictionary *answer = [NSMutableDictionary dictionaryWithDictionary:@{@"event": kind, @"peripheral": about,
+                                                                                    @"handle": oldest[1], @"problem": problem}];
+        if ([kind isEqual:@"notifying"]) answer[@"on"] = @NO;
+        [self deliver:answer];
+    }
+}
+
+- (ATBWire *)wire:(NSString *)peripheral {
+    ATBWire *wire = _wires[peripheral];
+    if (!wire) _wires[peripheral] = wire = [ATBWire new];
+    return wire;
+}
+
+// Under the lock: the managers a host's event is for, with what it changes of the peripheral's wire.
+- (NSArray<ATBCentralManager *> *)to:(NSDictionary *)event {
+    NSString *kind = event[@"event"], *identifier = event[@"peripheral"];
+    if ([kind isEqual:@"down"]) {
+        [_scans removeAllObjects];
+        [_wires removeAllObjects];
+    }
+    if ([kind isEqual:@"hello"] || [kind isEqual:@"down"] || [kind isEqual:@"advertisement"]) return _managers.copy;
+    if (![identifier isKindOfClass:NSString.class]) return @[];
+    ATBWire *wire = [self wire:identifier];
+    NSArray *to;
+    if ([kind isEqual:@"connected"]) {
+        wire.connected = YES;
+        to = wire.waiting.copy;
+        for (ATBCentralManager *manager in to) Add(wire.held, manager);
+        [wire.waiting removeAllObjects];
+    } else if ([kind isEqual:@"failed"]) {
+        to = wire.waiting.copy;
+        [wire.waiting removeAllObjects];
+        if (!wire.held.count) [wire reset];
+    } else if ([kind isEqual:@"disconnected"] && !event[@"error"] && wire.leaving.count) {
+        to = wire.leaving.copy;                      // the answer to the link's disconnect: whoever waits again starts anew
+        [wire.leaving removeAllObjects];
+        [wire reset];
+    } else if ([kind isEqual:@"disconnected"]) {
+        to = [[wire.leaving arrayByAddingObjectsFromArray:wire.waiting] arrayByAddingObjectsFromArray:wire.held];
+        [wire.leaving removeAllObjects];
+        [wire.waiting removeAllObjects];
+        [wire.held removeAllObjects];
+        [wire reset];
+    } else if ([kind isEqual:@"value"] && Truth(event[@"notification"], NO)) {
+        // To the managers that subscribed; one the host sends of a handle nobody subscribed to, to all connected.
+        NSArray *subscribed = [event[@"handle"] isKindOfClass:NSNumber.class] ? wire.subscribed[event[@"handle"]] : nil;
+        to = (subscribed ?: wire.held).copy;
+    } else {
+        to = wire.held.copy;                         // an answer nobody is waiting for
+        NSNumber *handle = [event[@"handle"] isKindOfClass:NSNumber.class] ? event[@"handle"] : @0;
+        NSUInteger at = [wire.asked indexOfObjectPassingTest:^BOOL(NSArray *asked, NSUInteger index, BOOL *stop) {
+            return [asked[0] isEqual:kind] && ([kind isEqual:@"services"] || [kind isEqual:@"rssi"] || [asked[1] isEqual:handle]);
+        }];
+        if (at != NSNotFound) {
+            id asker = wire.asked[at][2];
+            [wire.asked removeObjectAtIndex:at];
+            to = asker == NSNull.null ? @[] : @[asker];
+            if ([kind isEqual:@"notifying"] && (event[@"error"] || !Truth(event[@"on"], NO)) && to.count)
+                Drop(wire.subscribed[handle], asker);    // the host would not, or did not, turn them on
+        }
+    }
+    return to;
 }
 
 - (void)send:(NSDictionary *)message {
@@ -253,6 +416,96 @@ static const NSUInteger Longest = 8 << 20;
 
 - (void)keep:(ATBCentralManager *)manager {
     @synchronized (self) { [_managers addObject:manager]; }
+}
+
+// Under the lock: the scan the host is asked for, for every manager that scans: every peripheral when one scans for
+// all, and each advertisement when one wants duplicates. Each manager keeps to what it asked for (atbApply).
+- (NSDictionary *)scanning {
+    NSMutableArray *services = [NSMutableArray array];
+    BOOL all = NO, duplicates = NO;
+    for (ATBCentralManager *manager in _managers) {
+        NSDictionary *scan = [_scans objectForKey:manager];
+        if (!scan) continue;
+        all = all || ![scan[@"services"] count];
+        duplicates = duplicates || [scan[@"duplicates"] boolValue];
+        for (NSString *uuid in scan[@"services"]) if (![services containsObject:uuid]) [services addObject:uuid];
+    }
+    return @{@"op": @"scan", @"services": all ? @[] : services, @"duplicates": @(duplicates)};
+}
+
+- (void)scan:(ATBCentralManager *)manager services:(NSArray<NSString *> *)services duplicates:(BOOL)duplicates {
+    @synchronized (self) {
+        [_scans setObject:@{@"services": services, @"duplicates": @(duplicates)} forKey:manager];
+        [self send:_scanned = [self scanning]];       // again each time: the host advertises anew for the new scan
+    }
+}
+
+- (void)stopScan:(ATBCentralManager *)manager {
+    @synchronized (self) {
+        [_scans removeObjectForKey:manager];
+        NSDictionary *next = _scans.count ? [self scanning] : @{@"op": @"stop"};
+        if (!_scans.count || ![next isEqual:_scanned]) [self send:_scanned = next];
+    }
+}
+
+- (void)connect:(NSString *)peripheral by:(ATBCentralManager *)manager {
+    @synchronized (self) {
+        ATBWire *wire = [self wire:peripheral];
+        if (wire.connected && wire.held.count && [wire.held indexOfObjectIdenticalTo:manager] == NSNotFound) {
+            Add(wire.held, manager);                 // another manager's connection is up: this one has it too
+            [manager atbHandle:@{@"event": @"connected", @"peripheral": peripheral}];
+            return;
+        }
+        Add(wire.waiting, manager);
+        [self send:@{@"op": @"connect", @"peripheral": peripheral}];
+    }
+}
+
+- (void)cancel:(NSString *)peripheral by:(ATBCentralManager *)manager {
+    @synchronized (self) {
+        ATBWire *wire = [self wire:peripheral];
+        Drop(wire.waiting, manager);
+        Drop(wire.held, manager);
+        if (!wire.waiting.count && !wire.held.count) {
+            Add(wire.leaving, manager);
+            [self send:@{@"op": @"disconnect", @"peripheral": peripheral}];
+            return;
+        }
+        // Others stay connected: this manager is told it left, and what only it subscribed to is turned off.
+        [wire.subscribed enumerateKeysAndObjectsUsingBlock:^(NSNumber *handle, NSMutableArray *subscribed, BOOL *stop) {
+            if ([subscribed indexOfObjectIdenticalTo:manager] == NSNotFound) return;
+            Drop(subscribed, manager);
+            if (subscribed.count) return;
+            [wire.asked addObject:@[@"notifying", handle, NSNull.null, @(++self->_requests)]];
+            [self send:@{@"op": @"notify", @"peripheral": peripheral, @"handle": handle, @"on": @NO}];
+        }];
+        [manager atbHandle:@{@"event": @"disconnected", @"peripheral": peripheral}];
+    }
+}
+
+// A request of a manager's peripheral, with the answer it waits for kept to give it back to that manager.
+- (void)request:(NSDictionary *)message by:(ATBCentralManager *)manager {
+    NSString *op = message[@"op"], *peripheral = message[@"peripheral"];
+    NSString *answer = @{@"discover": @"services", @"read": @"value", @"notify": @"notifying", @"rssi": @"rssi"}[op];
+    if ([op isEqual:@"write"] && [message[@"response"] boolValue]) answer = @"written";
+    NSNumber *handle = message[@"handle"] ?: @0;
+    @synchronized (self) {
+        ATBWire *wire = [self wire:peripheral];
+        if ([op isEqual:@"notify"]) {
+            NSMutableArray *subscribed = wire.subscribed[handle] ?: (wire.subscribed[handle] = [NSMutableArray array]);
+            if ([message[@"on"] boolValue]) {
+                Add(subscribed, manager);
+            } else {
+                Drop(subscribed, manager);
+                if (subscribed.count) {               // another manager still wants them: the host goes on sending
+                    [manager atbHandle:@{@"event": @"notifying", @"peripheral": peripheral, @"handle": handle, @"on": @NO}];
+                    return;
+                }
+            }
+        }
+        if (answer) [wire.asked addObject:@[answer, handle, manager, @(++_requests)]];
+        [self send:message];
+    }
 }
 @end
 
@@ -356,11 +609,11 @@ static CBCharacteristicProperties Properties(NSArray *names) {
     message[@"op"] = op;
     message[@"peripheral"] = _atbIdentifier;
     message[@"handle"] = @(((ATBCharacteristic *)characteristic).atbHandle);
-    [ATBLink.shared send:message];
+    [ATBLink.shared request:message by:_atbManager];
 }
 
 - (void)readRSSI {
-    [ATBLink.shared send:@{@"op": @"rssi", @"peripheral": _atbIdentifier}];
+    [ATBLink.shared request:@{@"op": @"rssi", @"peripheral": _atbIdentifier} by:_atbManager];
 }
 
 // What was asked for and found is kept on the manager's queue, where the host's events change it too.
@@ -369,7 +622,7 @@ static CBCharacteristicProperties Properties(NSArray *names) {
     dispatch_async(_atbQueue, ^{
         [self->_atbAsked addObject:uuids];
         if (self->_atbAll) [self answerDiscoveries];
-        else [ATBLink.shared send:@{@"op": @"discover", @"peripheral": self->_atbIdentifier}];
+        else [ATBLink.shared request:@{@"op": @"discover", @"peripheral": self->_atbIdentifier} by:self->_atbManager];
     });
 }
 
@@ -454,6 +707,17 @@ static NSArray *Listed(id value) {
 - (void)atbApply:(NSDictionary *)event {
     NSString *kind = event[@"event"];
     id<CBPeripheralDelegate> delegate = _atbDelegate;
+    // A request the host could not take (ATBLink settle:): an error of CoreBluetooth's, with the host's code or none.
+    NSError *problem = [event[@"problem"] isKindOfClass:NSDictionary.class] ? ConnectionFailure(event[@"problem"], CBErrorUnknown) : nil;
+    if ([kind isEqual:@"services"] && problem) {        // each discovery that waits is told; the table is asked for again
+        for (NSUInteger left = _atbAsked.count; left; left--) {
+            [self later:^(id<CBPeripheralDelegate> delegate) {
+                if ([delegate respondsToSelector:@selector(peripheral:didDiscoverServices:)]) [delegate peripheral:self didDiscoverServices:problem];
+            }];
+        }
+        [_atbAsked removeAllObjects];
+        return;
+    }
     if ([kind isEqual:@"services"] && _atbAll) {           // asked twice before the first answer: the table is the same
         [self answerDiscoveries];
         return;
@@ -494,13 +758,13 @@ static NSArray *Listed(id value) {
         return;
     }
     if ([kind isEqual:@"rssi"]) {
-        NSNumber *rssi = [event[@"rssi"] isKindOfClass:NSNumber.class] ? event[@"rssi"] : @(-60);
-        if ([delegate respondsToSelector:@selector(peripheral:didReadRSSI:error:)]) [delegate peripheral:self didReadRSSI:rssi error:nil];
+        NSNumber *rssi = [event[@"rssi"] isKindOfClass:NSNumber.class] ? event[@"rssi"] : @(problem ? 127 : -60);   // 127: none
+        if ([delegate respondsToSelector:@selector(peripheral:didReadRSSI:error:)]) [delegate peripheral:self didReadRSSI:rssi error:problem];
         return;
     }
     ATBCharacteristic *characteristic = [event[@"handle"] isKindOfClass:NSNumber.class] ? _atbHandles[event[@"handle"]] : nil;
     if (!characteristic) return;
-    NSError *error = ATTFailure(event);
+    NSError *error = problem ?: ATTFailure(event);
     if ([kind isEqual:@"value"]) {
         if (!error) characteristic.atbValue = Bytes(event[@"value"]);
         if ([delegate respondsToSelector:@selector(peripheral:didUpdateValueForCharacteristic:error:)])
@@ -589,26 +853,26 @@ static NSArray *Listed(id value) {
     }
     NSMutableArray *strings = [NSMutableArray array];
     for (CBUUID *uuid in serviceUUIDs) [strings addObject:uuid.UUIDString];
-    [ATBLink.shared send:@{@"op": @"scan", @"services": strings, @"duplicates": @(duplicates)}];
+    [ATBLink.shared scan:self services:strings duplicates:duplicates];
 }
 
 - (void)stopScan {
     @synchronized (self) { _atbScanning = NO; }
-    [ATBLink.shared send:@{@"op": @"stop"}];
+    [ATBLink.shared stopScan:self];
 }
 
 - (void)connectPeripheral:(CBPeripheral *)peripheral options:(NSDictionary<NSString *, id> *)options {
     ATBPeripheral *ours = (ATBPeripheral *)peripheral;
     if (![ours isKindOfClass:ATBPeripheral.class]) return;
     ours.atbState = CBPeripheralStateConnecting;
-    [ATBLink.shared send:@{@"op": @"connect", @"peripheral": ours.atbIdentifier}];
+    [ATBLink.shared connect:ours.atbIdentifier by:self];
 }
 
 - (void)cancelPeripheralConnection:(CBPeripheral *)peripheral {
     ATBPeripheral *ours = (ATBPeripheral *)peripheral;
     if (![ours isKindOfClass:ATBPeripheral.class]) return;
     ours.atbState = CBPeripheralStateDisconnecting;
-    [ATBLink.shared send:@{@"op": @"disconnect", @"peripheral": ours.atbIdentifier}];
+    [ATBLink.shared cancel:ours.atbIdentifier by:self];
 }
 
 - (NSArray<ATBPeripheral *> *)atbKnown {

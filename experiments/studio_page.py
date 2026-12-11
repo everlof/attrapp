@@ -43,6 +43,7 @@ import time
 import urllib.parse
 
 import empty_device                                  # Surface: a device's surface opened on the Mac by its number
+import processes                                     # in_script: JSON fit to stand in a <script> element
 import shared_device                                 # how the home-screen process of an almost-empty device is asked
 
 SIMCTL = ["/usr/bin/xcrun", "simctl"]
@@ -527,8 +528,9 @@ def serve(tool_path, device, bundle, port=8767, activities=None, ready=None):
     activity = Activity(live.home, events, lock, app) if activities else None
     shelf = Live(udid, folder, layer="widget:systemSmall", drawn=lambda milliseconds: events.tell("drawn", what="widget", milliseconds=milliseconds)) if activities else None
     widget = Widget(live.home, events, shelf) if activities else None
-    page = (PAGE.replace("__DEVICE__", json.dumps(name)).replace("__BUNDLE__", json.dumps(bundle))
-            .replace("__FEATURES__", json.dumps(dict(activities=bool(activities), app=LEVERANS))))
+    # A device's name is whatever its maker chose, and one holding </script> would end the element.
+    page = (PAGE.replace("__DEVICE__", processes.in_script(name)).replace("__BUNDLE__", processes.in_script(bundle))
+            .replace("__FEATURES__", processes.in_script(dict(activities=bool(activities), app=LEVERANS))))
 
     def settings(request):
         answer = tool.ask(request)

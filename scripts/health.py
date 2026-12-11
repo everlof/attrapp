@@ -68,7 +68,7 @@ OTHER = "other"
 # attrapp's own commands, which a report counts by name (stats.py); the preview's are the lab's.
 ATTRAPP = ("setup", "settings", "light", "simctl", "monitor", "processes", "camera", "health", "update", "stats", "recorder", "studio", "state", "clock", "motion", "nfc",
            "audio", "network", "flight", "inspect", "prepare", "convert", "run", "command", "status", "stop", "presentation", "rotate", "capture",
-           "input", "keyboard", "notify")
+           "input", "keyboard", "notify", "phone")
 # A value of a setting that is a word; any other text a setting holds is not repeated.
 SETTINGS = ("off", "slim", "empty", "preview", "shared", "ask", "allow", "deny")
 # What else a report's text may be: a version, an Apple model, a runtime, a commit, its date or the installation's

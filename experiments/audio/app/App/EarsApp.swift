@@ -15,12 +15,14 @@ import SwiftUI
 // PlayAndRecord or, as a game's sounds are, Ambient, with AVAudioPlayer or, as a video or podcast app does, AVPlayer;
 // while it plays it reads the device's volume as it changes, and is told when the route changes, pausing when the
 // headphones it played to are gone, as music apps do. And it rings as an app that finds a phone from a watch does,
-// turning the device's volume up with MPVolumeView's slider, in the background too (.ring). Each step comes by button
-// or by a Darwin notification posted in the device (dev.scratch.simulacrum.ears .listen, .long, .play, .music,
-// .ambient, .stream, .quiet, .ring), or
+// turning the device's volume up with MPVolumeView's slider, in the background too (.ring), where a background task it
+// begins before it goes there (.stay) keeps it running as long as a phone gives one, and the ring ends the task. Each
+// step comes by button or by a Darwin notification posted in the device (dev.scratch.simulacrum.ears .listen, .long,
+// .play, .music, .ambient, .stream, .quiet, .ring, .stay), or
 // opened with -music YES, which plays music at once instead of listening, as a flight of it does (flight_device.py
-// audio); everything goes into Documents/audio.json, which experiments/audio_device.py reads, with when each line of
-// what the music was told came, in seconds of the uptime clock, which a flight's lines are timed by.
+// audio), in the category Ambient with -ambient YES as well; everything goes into Documents/audio.json, which
+// experiments/audio_device.py reads, with when each line of what the music was told came, in seconds of the uptime
+// clock, which a flight's lines are timed by.
 //
 // It listens only with attrapp's audio library in it: without the library, a recording in a Simulator is the Mac's own
 // microphone, and the Mac asks on its own screen.
@@ -177,6 +179,7 @@ final class Ears: ObservableObject {
     private let volumeView = MPVolumeView()
     private var ringer: AVAudioPlayer?
     private var ringerDelegate: Ringer?
+    private var stay: UIBackgroundTaskIdentifier = .invalid
     private var rang: [String: Any] = [:]
 
     @Published var status = "starting"
@@ -207,7 +210,8 @@ final class Ears: ObservableObject {
         }
         state["state"] = "asking"
         write()
-        for (name, step) in [("listen", 0), ("long", 1), ("play", 2), ("music", 3), ("quiet", 4), ("ambient", 5), ("stream", 6), ("ring", 7)] {
+        for (name, step) in [("listen", 0), ("long", 1), ("play", 2), ("music", 3), ("quiet", 4), ("ambient", 5), ("stream", 6), ("ring", 7),
+                             ("stay", 8)] {
             var token: Int32 = 0
             notify_register_dispatch("dev.scratch.simulacrum.ears.\(name)", &token, DispatchQueue.main) { _ in
                 Task { @MainActor in
@@ -219,6 +223,7 @@ final class Ears: ObservableObject {
                     case 5: Ears.shared.playMusic(ambient: true)
                     case 6: Ears.shared.playMusic(stream: true)
                     case 7: Ears.shared.ring()
+                    case 8: Ears.shared.stayAwhile()
                     default: Ears.shared.quiet()
                     }
                 }
@@ -260,7 +265,7 @@ final class Ears: ObservableObject {
         }
         ready = true
         if UserDefaults.standard.bool(forKey: "music") {
-            playMusic()
+            playMusic(ambient: UserDefaults.standard.bool(forKey: "ambient"))
             return
         }
         await listen()
@@ -558,6 +563,7 @@ final class Ears: ObservableObject {
                 toldAt = []
                 tell("started \(player.play())")
             }
+            takeRemoteCommands()
             startedOut = AVAudioSession.sharedInstance().currentRoute.outputs.map(\.portType.rawValue).joined(separator: "+")
             status = stream ? "playing music with AVPlayer" : ambient ? "playing music, ambient" : "playing music"
             volumeRead = -1
@@ -574,6 +580,45 @@ final class Ears: ObservableObject {
             toldAt = []
             tell("failed: \(error)")
         }
+        writeMusic()
+    }
+
+    // The remote's commands, as a music app takes them: a Bluetooth remote's or a watch's media keys, headphones'
+    // presses and Control Center reach the app that plays through MediaRemote. Each is told; play and pause act on the
+    // music.
+    private var remoteTaken = false
+
+    private func takeRemoteCommands() {
+        guard !remoteTaken else { return }
+        remoteTaken = true
+        let center = MPRemoteCommandCenter.shared()
+        let commands: [(String, MPRemoteCommand)] = [("togglePlayPause", center.togglePlayPauseCommand), ("play", center.playCommand),
+                                                     ("pause", center.pauseCommand), ("nextTrack", center.nextTrackCommand),
+                                                     ("previousTrack", center.previousTrackCommand), ("seekForward", center.seekForwardCommand),
+                                                     ("seekBackward", center.seekBackwardCommand)]
+        for (name, command) in commands {
+            command.isEnabled = true
+            command.addTarget { event in
+                // A seek begins while a key is held and ends when it is let go.
+                let told = (event as? MPSeekCommandEvent).map { "\(name) \($0.type == .beginSeeking ? "begin" : "end")" } ?? name
+                Task { @MainActor in Ears.shared.remote(told) }
+                return .success
+            }
+        }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = [MPMediaItemPropertyTitle: "Ears", MPNowPlayingInfoPropertyPlaybackRate: 1.0]
+    }
+
+    private func remote(_ name: String) {
+        guard playsMusic else { return }
+        let pause = name == "pause" || (name == "togglePlayPause" && musicPlays)
+        if pause {
+            music?.pause()
+            stream?.pause()
+        } else if name == "play" || name == "togglePlayPause" {
+            music?.play()
+            stream?.play()
+        }
+        tell("remote \(name)")
         writeMusic()
     }
 
@@ -703,7 +748,31 @@ final class Ears: ObservableObject {
             await self.pause(1.0)
             self.rang["volumeAfter"] = AVAudioSession.sharedInstance().outputVolume
             self.writeRing()
+            self.endStay("rung")
         }
+    }
+
+    // A background task, begun as an app that has something to finish begins one before it goes to the background: on
+    // a phone it runs on there for some 30 s, and is suspended once the task ends or its time is up.
+    func stayAwhile() {
+        guard stay == .invalid else { return }
+        stay = UIApplication.shared.beginBackgroundTask(withName: "ears") {
+            MainActor.assumeIsolated { Ears.shared.endStay("expired") }
+        }
+        state["stay"] = ["began": stay != .invalid, "at": ProcessInfo.processInfo.systemUptime]
+        write()
+    }
+
+    func endStay(_ why: String) {
+        guard stay != .invalid else { return }
+        let ended = stay
+        stay = .invalid
+        var told = state["stay"] as? [String: Any] ?? [:]
+        told["ended"] = why
+        told["endedAt"] = ProcessInfo.processInfo.systemUptime
+        state["stay"] = told
+        write()
+        UIApplication.shared.endBackgroundTask(ended)
     }
 
     private func writeRing() {

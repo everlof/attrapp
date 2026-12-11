@@ -176,6 +176,7 @@ export default {
   "pbpaste",
   "pbsync",
   "personalization",
+  "phone",
   "plutil",
   "prepare",
   "presentation",

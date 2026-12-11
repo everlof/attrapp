@@ -1,0 +1,71 @@
+# The lab's test app for an app's life (TODO T76): every callback of its life it gets, from the app and from its scene,
+# goes into Documents/life.ndjson with the time, and a heartbeat every 100 ms shows when it was frozen: a beat that
+# comes late writes down the gap. What it does when it goes to the background, a background task and a refresh
+# asked of BGTaskScheduler, is read from Documents/plan.json then, which the Mac writes; Darwin notifications sent with
+# `notifyutil -p` in the device have it ask for location or notifications, or play. `experiments/xctest_device.py build
+# LABEL experiments/lifecycle --scheme=Lifecycle` builds it, and LifecycleAudio beside it: the same app with the audio
+# and bluetooth-central background modes (App/Sound.swift); experiments/lifecycle_device.py runs them.
+name: Lifecycle
+options:
+  bundleIdPrefix: dev.scratch.simulacrum
+  deploymentTarget:
+    iOS: "17.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    CODE_SIGN_IDENTITY: "-"
+    DEVELOPMENT_TEAM: ""
+    TARGETED_DEVICE_FAMILY: "1"
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  Lifecycle:
+    type: application
+    platform: iOS
+    sources: [App]
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: Lifecycle
+        UILaunchScreen: {}
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UIBackgroundModes: [fetch, processing, remote-notification]
+        BGTaskSchedulerPermittedIdentifiers: [dev.scratch.simulacrum.lifecycle.refresh]
+        NSUserActivityTypes: [dev.scratch.simulacrum.lifecycle.restore]
+        CFBundleURLTypes:
+          - CFBundleURLName: dev.scratch.simulacrum.lifecycle
+            CFBundleURLSchemes: [lifecycle]
+        NSLocationWhenInUseUsageDescription: "Lifecycle asks so that the question covers it."
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.scratch.simulacrum.lifecycle
+        GENERATE_INFOPLIST_FILE: NO
+  LifecycleAudio:
+    type: application
+    platform: iOS
+    sources:
+      - path: App
+        excludes: [Info.plist]                       # Lifecycle's, which xcodegen writes there
+    info:
+      path: Audio/Info.plist
+      properties:
+        CFBundleDisplayName: Lifecycle Audio
+        UILaunchScreen: {}
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UIBackgroundModes: [audio, bluetooth-central, fetch, processing, remote-notification]
+        BGTaskSchedulerPermittedIdentifiers: [dev.scratch.simulacrum.lifecycle.refresh]
+        NSUserActivityTypes: [dev.scratch.simulacrum.lifecycle.restore]
+        NSLocationWhenInUseUsageDescription: "Lifecycle asks so that the question covers it."
+        NSBluetoothAlwaysUsageDescription: "Lifecycle listens to a heart-rate strap in the background."
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.scratch.simulacrum.lifecycle.audio
+        GENERATE_INFOPLIST_FILE: NO
+schemes:
+  Lifecycle:
+    build:
+      targets:
+        Lifecycle: all
+        LifecycleAudio: all

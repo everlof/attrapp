@@ -141,7 +141,8 @@ played into a new installation so that what happened happens again (TODO T55).
                                             host of the flight's own. Whether each replay's app was told what the
                                             flight's was, in turn, each rate within a second of the flight's moment, and
                                             asked what the flight's asked
-    flight_device.py audio LABEL FIXTURE    the eighth: the audio's fixture Ears (a build of experiments/audio/app)
+    flight_device.py audio LABEL FIXTURE [--ambient]
+                                            the eighth: the audio's fixture Ears (a build of experiments/audio/app)
                                             plays music from its start, begun with wired headphones in and the volume at
                                             half; during the flight its audio is interrupted and resumed, the volume
                                             turned down and the headphones taken out, with `attrapp audio`. Between
@@ -149,7 +150,51 @@ played into a new installation so that what happened happens again (TODO T55).
                                             interruption and no audio library, and the flight is played into a new
                                             installation. Whether the replay's app began with the flight's headphones and
                                             volume, was told what the flight's was, each line within a second of the
+                                            flight's moment, and `end` gave the device its own back. With --ambient its
+                                            music is in the category Ambient, as a game's, begun on the speaker with the
+                                            switch off; the silent switch is put on and off again, which tells an app
+                                            nothing and is timed by what the audio's library kept of the music, and
+                                            Bluetooth headphones are connected and taken away. Between flight and replay
+                                            the device is given Bluetooth headphones, a louder volume and the switch on
+    flight_device.py nfc LABEL FIXTURE      the tenth: the fixture opened with the poster near, which the session it
+                                            begins once active reads; during the flight `attrapp nfc clear` takes the tag
+                                            away, `seconds 5` makes the sessions begun after it end after five seconds,
+                                            and Read is tapped twice: the first session ends after its five seconds with
+                                            no tag near, the second at `attrapp nfc cancel`, as at a tap on the sheet's
+                                            Cancel. Between flight and replay the device is given no tag, sessions of 30
+                                            seconds and no NFC library. Whether the replay's app read the poster and its
+                                            sessions ended as the flight's, with the same codes, each within a second of
+                                            the flight's moment, and `end` gave the device its own NFC back
+    flight_device.py clock LABEL FIXTURE    the eleventh: the clock's fixture Clock (a build of experiments/clock/app),
+                                            given the clock's own tour during its flight, each for the whole device, as
+                                            `attrapp clock DEVICE` is typed: New York's zone and a moment before summer
+                                            time begins, which it then does by itself, Stockholm's and a moment before
+                                            midnight, which comes by itself, a day on, sixty times as fast for twelve
+                                            seconds and as fast as the Mac's again, and the Mac's clock again with
+                                            `reset`. Between flight and replay the device is given Sydney's zone and
+                                            three days on, and the flight is played into a new installation. Whether
+                                            the replay's app began on the flight's clock, showed each step in turn within
+                                            a second and a half of the flight's moment, after `reset` the time the
+                                            flight's app saw, and `end` gave the device its own clock back
+    flight_device.py motion LABEL FIXTURE   the ninth: the motion's fixture Moves (a build of experiments/motion/app),
+                                            its flight begun lying flat, given motion's words that no flight had
+                                            tried, with `attrapp motion` as a person gives them: tilted forward and to
+                                            the side, turning and still again, pointed 290 degrees from magnetic
+                                            north, two floors up the stairs, a lift to 10 m, a car, a recording played
+                                            from a file, and AirPods put on, the head turned and taken off. Between
+                                            flight and replay the device is given no motion and no motion library, and
+                                            the flight is played into a new installation. Whether the replay's app
+                                            began lying flat, read each in turn within a second and a half of the
                                             flight's moment, and `end` gave the device its own back
+    flight_device.py photos LABEL FIXTURE   the twelfth: the fixture opened with -photos YES and no answer for the
+                                            photo library; during the flight `xcrun simctl privacy` allows the
+                                            library, which ends the app, `simctl launch` opens it again, and `simctl
+                                            addmedia` adds a picture and then two. Between flight and replay the device
+                                            is given a yes for the library. Whether the replay's app began with no
+                                            answer, was ended and opened again allowed and told of the three pictures,
+                                            as the flight's; whether the end, the opening and each picture in the
+                                            device's library came within a second of the flight's moment, and `end` gave
+                                            the device its own answer back
 
 Real first. A touch is played as a finger on the screen sends it, to the compositor, which finds what is under it as it
 always does (flightplay.m); the app is given it by UIKit as any other. What is played is what the device's HID event
@@ -195,11 +240,13 @@ import shutil
 import signal
 import socket
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import zlib
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -853,7 +900,9 @@ def given(device, operation, said, began):
             kept = f"{len(list((home / 'given').iterdir())) + 1}-{source.name}"
             shutil.copy2(source, home / "given" / kept)
             what[index] = (f"{kind}:" if kind else "") + KEPT + kept
-    line = dict(flight=flight["id"], uptime=round(began, 4), operation=operation, **dict(said, what=what))
+    # The Mac's wall time as well, which a reset of the clock gave the app and its replay gives it again (`real_time_then`).
+    wall = time.time() - (time.clock_gettime(time.CLOCK_UPTIME_RAW) - began)
+    line = dict(flight=flight["id"], uptime=round(began, 4), wall=round(wall, 3), operation=operation, **dict(said, what=what))
     with open(home / "given.ndjson", "a") as out:
         out.write(json.dumps(line) + "\n")
     return line
@@ -941,7 +990,7 @@ def give(udid, each, flight_folder):
     if operation == "state":
         return state_device.change(udid, what)
     if operation == "clock":
-        return clock.change(udid, what, app=each.get("app"))
+        return clock.change(udid, real_time_then(what, each) if each.get("everyApp") else what, app=each.get("app"))
     if operation == "motion":
         return motion.change(udid, what)
     if operation == "nfc":
@@ -964,6 +1013,9 @@ def giving(udid, steps, due, flight_folder, done):
     """A flight's commands given again, each when DUE says (timeline), while the player sends the touches; what became
     of each goes into DONE."""
     for each in steps:
+        if each.get("notGiven"):
+            done.append(dict(at=each["at"], operation=each["operation"], what=each.get("what", []), error=f"not given: {each['notGiven']}"))
+            continue
         moment = due(each["at"])
         if moment is None:
             done.append(dict(at=each["at"], operation=each["operation"], what=each.get("what", []),
@@ -975,7 +1027,7 @@ def giving(udid, steps, due, flight_folder, done):
         began = time.clock_gettime(time.CLOCK_UPTIME_RAW)
         line = dict(at=each["at"], operation=each["operation"], what=each.get("what", []), late=round(max(0.0, began - moment) * 1000))
         try:
-            give(udid, each, flight_folder)
+            give(udid, dict(each, due=moment), flight_folder)
         except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as error:
             line["error"] = f"{type(error).__name__}: {error}"
         line["took"] = round(time.clock_gettime(time.CLOCK_UPTIME_RAW) - began, 2)
@@ -1508,7 +1560,8 @@ def set_audio_state(udid, wanted):
     """The device's audio made as WANTED says (audio_state()), each part only where it differs, since the apps that run
     in the device are told of each change: the volume and the silent switch only where WANTED has them, as SpringBoard
     sets them in the running device. An interruption is made one or none, with no reason and no resuming: an app opened
-    during one is not told of it. What the device had before."""
+    during one is not told of it. What the device had before. The volume and the switch are waited for up to a minute
+    each, since an app reads them as it opens and CoreSimulatorBridge writes them late on a busy Mac (audio.md, "Traps")."""
     import audio_device as audio
     home, was = audio.folder(udid), audio_state(udid)
     if wanted.get("headphones") != was["headphones"]:
@@ -1516,10 +1569,10 @@ def set_audio_state(udid, wanted):
     if bool(wanted.get("interrupted")) != was["interrupted"]:
         audio.interrupt(home, dict(interrupted=bool(wanted.get("interrupted"))))
     if "volume" in wanted and wanted["volume"] != was.get("volume"):
-        audio.as_springboard(udid, audio.VOLUME_STATE, wanted["volume"], lambda now: now.get("sim_volume") == wanted["volume"])
+        audio.as_springboard(udid, audio.VOLUME_STATE, wanted["volume"], lambda now: now.get("sim_volume") == wanted["volume"], limit=60)
     if "silent" in wanted and wanted["silent"] != was.get("silent"):
         ringer = 0 if wanted["silent"] else 1
-        audio.as_springboard(udid, audio.RINGER_STATE, ringer, lambda now: now.get("sim_ringer_state") == ringer)
+        audio.as_springboard(udid, audio.RINGER_STATE, ringer, lambda now: now.get("sim_ringer_state") == ringer, limit=60)
     return was
 
 
@@ -1758,17 +1811,24 @@ def set_nfc(udid, wanted):
     session that runs is not cancelled by it."""
     import nfc_device as nfc
     home = nfc.folder(udid)
-    was, field = nfc_held(udid), nfc.read_field(home)
-    following = int(field.get("next", 1))
-    tags = [dict(tag, presented=following + index) for index, tag in enumerate(wanted.get("tags", []))]
-    nfc.keep_field(home, dict({key: field[key] for key in ("serial", "cancel") if key in field}, tags=tags, next=following + len(tags),
-                              **({"sessionSeconds": wanted["sessionSeconds"]} if "sessionSeconds" in wanted else {})))
-    if wanted.get("memory"):
-        temporary = home / "memory.json.new"         # in one move, as the library reads it when a tag comes near
-        temporary.write_text(json.dumps(wanted["memory"], indent=1) + "\n")
-        os.replace(temporary, home / "memory.json")
-    else:
-        (home / "memory.json").unlink(missing_ok=True)
+    with nfc.changing(home):                         # the lock a command of nfc_device.py and the library's Remember take
+        was, field = nfc_held(udid), nfc.read_field(home)
+        following = int(field.get("next", 1))
+        tags = [dict(tag, presented=following + index) for index, tag in enumerate(wanted.get("tags", []))]
+        nfc.keep_field(home, dict({key: field[key] for key in ("serial", "cancel") if key in field}, tags=tags, next=following + len(tags),
+                                  **({"sessionSeconds": wanted["sessionSeconds"]} if "sessionSeconds" in wanted else {})))
+        if wanted.get("memory"):
+            # In one move, as the library reads it when a tag comes near, through a file of its own name.
+            descriptor, temporary = tempfile.mkstemp(dir=home, prefix="memory.json.", suffix=".new")
+            try:
+                with os.fdopen(descriptor, "w") as file:
+                    file.write(json.dumps(wanted["memory"], indent=1) + "\n")
+                os.chmod(temporary, 0o644)
+                os.replace(temporary, home / "memory.json")
+            finally:
+                pathlib.Path(temporary).unlink(missing_ok=True)
+        else:
+            (home / "memory.json").unlink(missing_ok=True)
     return was
 
 
@@ -1824,10 +1884,55 @@ def put_back(udid, names, aside):
 
 
 def seen_clock(udid, bundle):
-    """The time the app sees now, as a moment with its offset, and the time zone it was given if any."""
+    """The time the app sees now, as a moment with its offset, the time zone it was given if any, and whether it has a
+    clock of its own (`attrapp clock --app`) rather than the device's."""
     state = clock.held(udid, bundle)
     moment = datetime.datetime.fromtimestamp(clock.moved(state, time.time()), datetime.timezone.utc)
-    return dict(time=moment.isoformat(timespec="seconds").replace("+00:00", "Z"), zone=state["zone"], moved=state["set"])
+    return dict(time=moment.isoformat(timespec="seconds").replace("+00:00", "Z"), zone=state["zone"], rate=state["rate"], moved=state["set"],
+                own=state["perApp"])
+
+
+def started_clock(wanted):
+    """The words of `attrapp clock --app` that give a replay's app the clock its flight's app saw as it began: its time,
+    pace and zone, the Mac's zone where it had none of its own. All three are given, since an app's new clock starts
+    from the device's (clock_device.held), which may run at another pace or in another zone (`flight-clock-2` began in
+    the device's Sydney)."""
+    return ["now", wanted["time"], "rate", f"{wanted.get('rate', 1.0):g}", "zone", wanted.get("zone") or "mac"]
+
+
+def for_own_clock(steps, bundle, own=False):
+    """A flight's commands as its replay gives them, the replay's app on a clock of its own from the flight's (`play`),
+    which a change for every app does not reach: one that the flight's app saw is given to the app alone, and one it
+    did not see, for it had a clock of its own then (OWN as the flight began), and one of another app's clock, are not
+    given. A reset of every app's clock is given as the clock it gave the app (`real_time_then`)."""
+    replayed = []
+    for each in steps:
+        if each.get("operation") != "clock":
+            replayed.append(each)
+        elif each.get("app") == bundle:
+            replayed.append(each)
+            # Its own clock until a reset with nothing after it gives it the device's again.
+            words = [what for what, _ in clock.parse(each.get("what") or [])]
+            own = "reset" not in words or words[-1] != "reset"
+        elif each.get("app"):
+            replayed.append(dict(each, notGiven="it was another app's clock"))
+        elif own:
+            replayed.append(dict(each, notGiven="the app had a clock of its own in the flight, which this did not change"))
+        else:
+            replayed.append(dict(each, app=bundle, everyApp=True))
+    return replayed
+
+
+def real_time_then(words, each):
+    """A reset among the WORDS of a command for every app's clock as the clock it gave the flight's app: the Mac's real
+    time then, at its pace and in its zone. EACH has when the command began in the flight on the Mac's wall clock
+    (`wall`) and when the replay was due to give it on the uptime clock (`due`), so that a command given late gives the
+    time as late. A flight from before `wall` was kept gives the reset as it was."""
+    if "reset" not in words or each.get("wall") is None or each.get("due") is None:
+        return list(words)
+    then = each["wall"] + max(0.0, time.clock_gettime(time.CLOCK_UPTIME_RAW) - each["due"])
+    stamp = datetime.datetime.fromtimestamp(then, datetime.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    return [part for word in words for part in (["now", stamp, "rate", "1", "zone", "mac"] if word == "reset" else [word])]
 
 
 def stand_ins(udid):
@@ -2165,7 +2270,8 @@ def play(device, flight_folder, fresh=False, real_clock=False):
     left = dict(rules=[rule["id"]], clock=not real_clock)
     if not real_clock:
         wanted = flight.get("clock") or {}
-        clock.change(udid, ["now", wanted["time"], *(["zone", wanted["zone"]] if wanted.get("zone") else [])], app=bundle)
+        clock.change(udid, started_clock(wanted), app=bundle)
+        given_steps = for_own_clock(given_steps, bundle, wanted.get("own", False))
     if "libraries" in flight:                        # the stand-ins the flight's app had, where the device lacks them
         left["libraries"] = put_libraries(udid, flight["libraries"])
         # and those it had not set aside, so that the replay's app is opened with the flight's alone
@@ -3930,6 +4036,10 @@ def camera_journey(label, fixture, port=CAMERA_PORT, film=False):
             assert made.returncode == 0, f"ffmpeg exited {made.returncode}: {made.stderr.strip()[:300]}"
             shows = f"video:{pictures / 'two.mp4'}"
         assert xctest.insert(udid, libraries[-1]), "the device has no folder of libraries for its apps"
+        # The camera allowed before the flight, as a person who had answered the device's question: the question is
+        # the device's tccd's, which with `alerts="ask"` waits for a tap. The flight keeps the answer, and `play` gives
+        # it back.
+        access(udid, bundle, "kTCCServiceCamera", "allow")
         result["recording"] = record(udid, bundle, arguments=["-camera", "YES"], environment={"ATTRAPP_CAMERA": f"127.0.0.1:{port}"})
         assert result["recording"]["active"], result["recording"]
         assert until(lambda: [code for _, code in codes_told(shown(udid, bundle))] == [CODES[0]], 60), "the fixture did not read the first code"
@@ -4237,6 +4347,62 @@ AUDIO_BETWEEN = dict(headphones=None, interrupted=True, volume=80)
 # What is given during that flight with `attrapp audio`, each with the line of what the music is told that it waits for.
 AUDIO_GIVEN = [(["interrupt"], "began, reason 0"), (["interrupt", "end", "--resume"], "played again true"),
                (["volume", "25"], "volume read 0.25"), (["headphones", "off"], "paused: the headphones went")]
+# Its second round (--ambient): the music in the category Ambient, as a game's, begun on the speaker at half the volume
+# with the switch off; between flight and replay Bluetooth headphones, louder and the switch on. During it the switch
+# is put on and off again, which tells an app nothing (no line: it is waited for in what the audio's library kept), and
+# Bluetooth headphones are connected and taken away.
+AMBIENT_BEFORE = dict(headphones=None, interrupted=False, volume=50, silent=False)
+AMBIENT_BETWEEN = dict(headphones=dict(kind="bluetooth", name="AirPods"), interrupted=False, volume=80, silent=True)
+AMBIENT_GIVEN = [(["silent", "on"], None), (["silent", "off"], None),
+                 (["headphones", "bluetooth"], "route changed, reason 1, out BluetoothA2DPOutput, was Speaker"),
+                 (["headphones", "off"], "paused: the headphones went")]
+
+
+def born(path):
+    """When a file was made, on the Mac's clock."""
+    return path.stat().st_birthtime
+
+
+def kept_files(udid, program, since, before=None):
+    """The files in which the audio's library kept what the processes of PROGRAM played (audio_device.py: played-PROGRAM-
+    DATE-TIME-PID-N.wav), made from SINCE and before BEFORE on the Mac's clock: {pid: [path, …]} in the order each
+    process made them."""
+    import audio_device as audio
+    found = {}
+    for path in audio.recordings(audio.folder(udid)):
+        parts = path.stem.split("-")
+        if len(parts) < 6 or "-".join(parts[1:-4]) != program or not (parts[-2].isdigit() and parts[-1].isdigit()):
+            continue
+        if since <= born(path) and (before is None or born(path) < before):
+            found.setdefault(int(parts[-2]), []).append(path)
+    return {pid: sorted(paths, key=lambda path: int(path.stem.rsplit("-", 1)[1])) for pid, paths in found.items()}
+
+
+def newest_process(files):
+    """Of kept_files()'s FILES, the files of the process that made the newest, or []."""
+    return max(files.values(), key=lambda paths: born(paths[-1])) if files else []
+
+
+def kept_stretches(paths, active):
+    """When each file of PATHS sounded, in seconds after ACTIVE on the Mac's clock, from its first 10 ms louder than
+    silence to its last: [(from, to)]. A file begins with the first buffer that has sound, and the library writes on
+    until a second of silence has passed (attrapp-audio.m); one that never sounded is left out."""
+    import audio_device as audio
+    stretches = []
+    for path in paths:
+        rate, samples = audio.samples_of(path)
+        block = max(rate // 100, 1)
+        loud = [index for index in range(0, len(samples), block)
+                if audio.decibels(math.sqrt(sum(v * v for v in samples[index:index + block]) / len(samples[index:index + block]))) > audio.QUIET]
+        if loud:
+            start = born(path) - active
+            stretches.append((round(start + loud[0] / rate, 2), round(start + min(loud[-1] + block, len(samples)) / rate, 2)))
+    return stretches
+
+
+def closed(path, after=1.0):
+    """Whether the library has stopped writing PATH: it writes each buffer while a file is open."""
+    return time.time() - path.stat().st_mtime >= after
 
 
 def told_lines(said):
@@ -4245,6 +4411,15 @@ def told_lines(said):
     after the app's observer is told (audio-6, audio-8)."""
     music = (said or {}).get("music") or {}
     return [(at, re.sub(r", playing (true|false)$", "", line)) for at, line in zip(music.get("toldAt") or [], music.get("told") or [])]
+
+
+def by_the_bridge(told, wrote):
+    """TOLD, [(seconds after the app became active, line)], with the lines of the volume told after CoreSimulatorBridge
+    wrote it timed from that write, WROTE seconds after the app became active (None: as they are). The bridge writes late
+    on a busy Mac, in one run and not the other (audio.md, "Traps"), and the app hears of the volume only then."""
+    if wrote is None:
+        return told
+    return [(round(at - wrote, 3), line) if line.startswith("volume ") and at >= wrote else (at, line) for at, line in told]
 
 
 def told_apart(flown, again):
@@ -4258,28 +4433,69 @@ def told_apart(flown, again):
     return pairs
 
 
-def audio_journey(label, fixture):
+def ambient_checks(result, kept, flown, again, sounded, flight_lines, replay_lines, given, library):
+    """The audio journey's second round's checks (AMBIENT_GIVEN), by what its fixture was told and what the audio's
+    library kept of its music: SOUNDED, [(from, to)] for the flight's process and the replay's (kept_stretches)."""
+    at = [each["at"] for each in given]              # the flight's moments of its commands, as the replay gave them
+    music = [(said or {}).get("music") or {} for said in (flown, again)]
+    lines = {line for _, line in AMBIENT_GIVEN if line}
+    flight_kept, replay_kept = sounded["flight"], sounded["replay"]
+    apart = [abs(one - other) for flight_stretch, replay_stretch in zip(flight_kept, replay_kept)
+             for one, other in zip(flight_stretch, replay_stretch)]
+    result["keptApart"] = round(max(apart), 2) if apart and len(flight_kept) == len(replay_kept) else None
+    told_ambient = "AVAudioSessionCategoryAmbient"
+    return {
+        "the flight began with the fixture's music in Ambient on the speaker, at half the volume, with the switch off": {
+            key: result["before"].get(key) for key in AMBIENT_BEFORE} == AMBIENT_BEFORE and kept.get("audioState") == result["before"]
+            and music[0].get("startedOut") == "Speaker" and music[0].get("category") == told_ambient
+            and flight_lines[:2] == ["started true", "volume read 0.50"],
+        "the switch silenced the flight's music within a second and let it play again within a second": len(at) == len(AMBIENT_GIVEN)
+            and len(flight_kept) == 2 and -0.2 <= flight_kept[0][1] - at[0] <= 1.0 and -0.2 <= flight_kept[1][0] - at[1] <= 1.0,
+        "the flight's app was told of the Bluetooth headphones coming and going, and paused": lines <= set(flight_lines)
+            and "route changed, reason 2, out Speaker, was BluetoothA2DPOutput" in flight_lines,
+        "the flight holds the four commands, and the replay gave each again": result["stopped"]["given"] == len(AMBIENT_GIVEN)
+            and not result["stopped"]["notGiven"] and len(given) == len(AMBIENT_GIVEN)
+            and all(each.get("operation") == "audio" and "error" not in each for each in given),
+        "`play` gave the device the flight's speaker, volume and switch, over its own, and the audio's library":
+            {key: result["between"].get(key) for key in AMBIENT_BETWEEN} == AMBIENT_BETWEEN
+            and (result["played"].get("audioState") or {}).get("before") == result["between"]
+            and library in (result["played"].get("libraries") or []),
+        "the replay's app began in Ambient on the speaker at half the volume, as the flight's": music[1].get("startedOut") == "Speaker"
+            and music[1].get("category") == told_ambient and replay_lines[:2] == ["started true", "volume read 0.50"],
+        "the replay's app was told what the flight's was": sorted(replay_lines) == sorted(flight_lines),
+        "each line came within a second of the flight's moment": result["toldApart"] is not None and result["toldApart"] <= 1.0,
+        "the replay's music was silenced and played again as the flight's, each within a second": len(replay_kept) == 2
+            and result["keptApart"] is not None and result["keptApart"] <= 1.0,
+        "`end` gave the device its own audio back": result["afterEnd"] == result["between"],
+    }
+
+
+def audio_journey(label, fixture, ambient=False):
     """A flight of the audio fixture playing music from its start, begun with wired headphones in and the volume at
     half, during which its audio is interrupted and resumed, the volume turned down and the headphones taken out, each
     with `attrapp audio`, as a person gives them. Between flight and replay the device is given no headphones, a louder
     volume, an interruption and no audio library, and the flight is played into a new installation. Whether the
     replay's app began with the flight's headphones and volume and was told what the flight's was, each line within a
-    second of the flight's moment, and whether `end` gave the device its own back."""
+    second of the flight's moment, and whether `end` gave the device its own back. AMBIENT is the second round
+    (AMBIENT_GIVEN): the silent switch and Bluetooth headphones, and the music silenced and playing again as the
+    flight's, by what the audio's library kept."""
     import audio_device as audio
     out = ROOT / "evidence" / label
     out.mkdir(parents=True)                          # a label is used once
     app = audio.fixture_app(fixture)
-    bundle = plistlib.loads((app / "Info.plist").read_bytes())["CFBundleIdentifier"]
+    info = plistlib.loads((app / "Info.plist").read_bytes())
+    bundle, program = info["CFBundleIdentifier"], info["CFBundleExecutable"]
+    before, between, given_words = (AMBIENT_BEFORE, AMBIENT_BETWEEN, AMBIENT_GIVEN) if ambient else (AUDIO_BEFORE, AUDIO_BETWEEN, AUDIO_GIVEN)
     udid, state = xctest.device(DEVICE)
     assert state == "Shutdown", f"{DEVICE} is {state}; shut it down first"
     insert = xctest.SIMULATORS / udid / "data/Library/attrapp/insert"
     linked_before = {each.name for each in insert.iterdir()} if insert.is_dir() else set()
     result = dict(label=label, fixture=fixture, app=bundle, device=dict(name=DEVICE, udid=udid), build=str(newest().relative_to(ROOT)),
-                  audio=str(audio.newest().relative_to(ROOT)), checks={})
+                  audio=str(audio.newest().relative_to(ROOT)), round="ambient" if ambient else "wired", checks={})
     if held(udid):                                   # a run that stopped half way leaves its flight in the lab's device
         result["leftByAnEarlierRun"] = held(udid)["id"]
         hold(udid, None)
-    began, slept, found = time.time(), asleep(), None
+    began, slept, found, volumes = time.time(), asleep(), None, None
 
     def attrapp_audio(*words):
         """`attrapp audio DEVICE WORDS …` as a person gives it, which goes into the flight being recorded, if one is."""
@@ -4289,6 +4505,13 @@ def audio_journey(label, fixture):
 
     def told_now():
         return [line for _, line in told_lines(audio.said(udid, bundle))]
+
+    def settled(wanted):
+        """The device's audio as WANTED, once CoreSimulatorBridge has written the volume and the switch, which it does
+        late on a busy Mac (`flight-audio-10` read the volume before it was written)."""
+        assert until(lambda: {key: audio_state(udid).get(key) for key in wanted} == wanted, 60), \
+            f"the device's audio did not become {wanted}: {audio_state(udid)}"
+        return audio_state(udid)
     try:
         xctest.boot_empty(udid, list(xctest.TEST_JOBS), out, keyboard=True, lazy="services", alerts="ask", notifications="ask")
         found = dict(audio_state(udid), hearing=audio.held(audio.folder(udid)))
@@ -4302,59 +4525,91 @@ def audio_journey(label, fixture):
         # The device as the flight begins, which also puts the audio's library where its home screen gives it the apps.
         attrapp_audio("hear", "silence")
         attrapp_audio("interrupt", "end")
-        attrapp_audio("headphones", "wired")
-        attrapp_audio("volume", str(AUDIO_BEFORE["volume"]))
-        result["before"] = audio_state(udid)
-        result["recording"] = record(udid, bundle, arguments=["-music", "YES"])
+        attrapp_audio("headphones", "off" if ambient else "wired")
+        if ambient:
+            attrapp_audio("silent", "off")
+        attrapp_audio("volume", str(before["volume"]))
+        result["before"] = settled(before)
+        volumes = None if ambient else Volumes(udid)  # what the bridge wrote of the volume, through flight and replay
+        flight_since = time.time()
+        result["recording"] = record(udid, bundle, arguments=["-music", "YES"] + (["-ambient", "YES"] if ambient else []))
         assert result["recording"]["active"], result["recording"]
         assert until(lambda: "started true" in told_now(), 60), "the fixture's music did not start"
         time.sleep(2.0)                              # a moment of music first, not a wait for a condition
-        for words, line in AUDIO_GIVEN:
+        for words, line in given_words:
             attrapp_audio(*words)
-            assert until(lambda: line in told_now(), 30), f"the fixture was not told of `attrapp audio {' '.join(words)}`"
+            if line:
+                assert until(lambda: line in told_now(), 30), f"the fixture was not told of `attrapp audio {' '.join(words)}`"
+            elif words == ["silent", "on"]:          # the music kept no more: its file closed after a second of silence
+                assert until(lambda: (lambda paths: len(paths) == 1 and closed(paths[-1]))(
+                    newest_process(kept_files(udid, program, flight_since))), 30), "the switch did not silence the fixture's music"
+            else:                                    # and kept again in a file of its own
+                assert until(lambda: len(newest_process(kept_files(udid, program, flight_since))) == 2, 30), \
+                    "the fixture's music did not play again when the switch went off"
             time.sleep(1.0)                          # and a moment after each
         flown = result["recorded"] = audio.said(udid, bundle)
         result["stopped"] = stop(udid, out / "flight")
         kept = json.loads((out / "flight" / "flight.json").read_text())
         # The device made otherwise for the replay, and the audio's library taken away, which `play` is to put back.
-        attrapp_audio("volume", str(AUDIO_BETWEEN["volume"]))
-        attrapp_audio("interrupt")
+        if ambient:
+            attrapp_audio("headphones", "bluetooth")
+            attrapp_audio("silent", "on")
+        attrapp_audio("volume", str(between["volume"]))
+        if not ambient:
+            attrapp_audio("interrupt")
         audio.unlink_library(udid)
-        result["between"] = audio_state(udid)
+        result["between"] = settled(between)
+        replay_since = time.time()
         result["played"] = played = play(udid, out / "flight", fresh=True)
-        assert until(lambda: AUDIO_GIVEN[-1][1] in told_now(), 60), "the replay's app was not told that the headphones went"
+        assert until(lambda: given_words[-1][1] in told_now(), 60), "the replay's app was not told that the headphones went"
         time.sleep(1.0)                              # anything told after the last
         again = result["replayed"] = audio.said(udid, bundle)
         replay_active = next((each["uptime"] for each in written(udid, played["played"]) if each.get("event") == "active"), None)
+        if ambient:                                  # what was kept of the replay's music, once its last file is closed
+            until(lambda: (lambda paths: bool(paths) and closed(paths[-1]))(newest_process(kept_files(udid, program, replay_since))), 30)
+            offset = time.time() - time.clock_gettime(time.CLOCK_UPTIME_RAW)
+            sounded = result["keptSound"] = dict(
+                flight=kept_stretches(newest_process(kept_files(udid, program, flight_since, replay_since)), kept["activeUptime"] + offset),
+                replay=kept_stretches(newest_process(kept_files(udid, program, replay_since)), replay_active + offset))
         result["ended"] = end(udid, bundle)
         result["afterEnd"] = audio_state(udid)
         told = result["told"] = dict(flight=[(round(at - kept["activeUptime"], 3), line) for at, line in told_lines(flown)],
                                      replay=[(round(at - replay_active, 3), line) for at, line in told_lines(again)])
+        if volumes:                                  # the volume's lines timed from when the bridge wrote it, in each
+            writes, volumes = volumes.stop(), None
+            lowered = int(next(words for words, _ in given_words if words[0] == "volume")[1])
+            wrote = result["bridgeWrote"] = {name: next((round(at - active, 3) for at, volume in writes if volume == lowered and at > active), None)
+                                             for name, active in (("flight", kept["activeUptime"]), ("replay", replay_active))}
+            told = dict(flight=by_the_bridge(told["flight"], wrote["flight"]), replay=by_the_bridge(told["replay"], wrote["replay"]))
         pairs = told_apart(told["flight"], told["replay"])
         result["toldApart"] = round(max(abs(one - other) for _, one, other in pairs), 3) if pairs and all(
             other is not None for _, _, other in pairs) else None
         flight_lines, replay_lines = ([line for _, line in told[name]] for name in ("flight", "replay"))
         given = played["given"]["done"]
-        result["checks"] = {
-            "the flight began with the fixture's music on wired headphones, at half the volume": {
-                key: result["before"].get(key) for key in AUDIO_BEFORE} == AUDIO_BEFORE and kept.get("audioState") == result["before"]
-                and (flown.get("music") or {}).get("startedOut") == "Headphones" and flight_lines[:2] == ["started true", "volume read 0.50"],
-            "the flight's app was told of each command: interrupted, resumed, turned down, the headphones gone, and paused":
-                all(line in flight_lines for _, line in AUDIO_GIVEN)
-                and "route changed, reason 2, out Speaker, was Headphones" in flight_lines,
-            "the flight holds the four commands, and the replay gave each again": result["stopped"]["given"] == len(AUDIO_GIVEN)
-                and not result["stopped"]["notGiven"] and len(given) == len(AUDIO_GIVEN) and all(each.get("operation") == "audio"
-                                                                                               and "error" not in each for each in given),
-            "`play` gave the device the flight's headphones, volume and no interruption, over its own, and the audio's library":
-                {key: result["between"].get(key) for key in AUDIO_BETWEEN} == AUDIO_BETWEEN
-                and (played.get("audioState") or {}).get("before") == result["between"]
-                and audio.LIBRARY in ((played.get("libraries") or [])),
-            "the replay's app began on wired headphones at half the volume, as the flight's": (again.get("music") or {}).get("startedOut")
-                == "Headphones" and replay_lines[:2] == ["started true", "volume read 0.50"],
-            "the replay's app was told what the flight's was": sorted(replay_lines) == sorted(flight_lines),
-            "each line came within a second of the flight's moment": result["toldApart"] is not None and result["toldApart"] <= 1.0,
-            "`end` gave the device its own audio back": result["afterEnd"] == result["between"],
-        }
+        if ambient:
+            result["checks"] = ambient_checks(result, kept, flown, again, sounded, flight_lines, replay_lines, given, audio.LIBRARY)
+        else:
+            result["checks"] = {
+                "the flight began with the fixture's music on wired headphones, at half the volume": {
+                    key: result["before"].get(key) for key in AUDIO_BEFORE} == AUDIO_BEFORE and kept.get("audioState") == result["before"]
+                    and (flown.get("music") or {}).get("startedOut") == "Headphones" and flight_lines[:2] == ["started true", "volume read 0.50"],
+                "the flight's app was told of each command: interrupted, resumed, turned down, the headphones gone, and paused":
+                    all(line in flight_lines for _, line in AUDIO_GIVEN)
+                    and "route changed, reason 2, out Speaker, was Headphones" in flight_lines,
+                "the flight holds the four commands, and the replay gave each again": result["stopped"]["given"] == len(AUDIO_GIVEN)
+                    and not result["stopped"]["notGiven"] and len(given) == len(AUDIO_GIVEN) and all(each.get("operation") == "audio"
+                                                                                                   and "error" not in each for each in given),
+                "`play` gave the device the flight's headphones, volume and no interruption, over its own, and the audio's library":
+                    {key: result["between"].get(key) for key in AUDIO_BETWEEN} == AUDIO_BETWEEN
+                    and (played.get("audioState") or {}).get("before") == result["between"]
+                    and audio.LIBRARY in ((played.get("libraries") or [])),
+                "the replay's app began on wired headphones at half the volume, as the flight's": (again.get("music") or {}).get("startedOut")
+                    == "Headphones" and replay_lines[:2] == ["started true", "volume read 0.50"],
+                "the replay's app was told what the flight's was": sorted(replay_lines) == sorted(flight_lines),
+                "each line came within a second of the flight's moment, the volume's of the bridge's write":
+                    result["toldApart"] is not None and result["toldApart"] <= 1.0 and None not in result["bridgeWrote"].values(),
+                "`end` gave the device its own audio back": result["afterEnd"] == result["between"],
+            }
         result["sameOrder"] = replay_lines == flight_lines
         say(f"told the replay's app {len(replay_lines)} lines, the flight's {len(flight_lines)}, {result['toldApart']} s apart at most; "
             f"in the same order: {result['sameOrder']}")
@@ -4362,6 +4617,8 @@ def audio_journey(label, fixture):
         result["stoppedBy"] = f"{type(error).__name__}: {error}"
         say("stopped:", result["stoppedBy"])
     finally:
+        if volumes:
+            volumes.stop()
         if held(udid):
             hold(udid, None)
         if xctest.device(DEVICE)[1] == "Booted":
@@ -4373,6 +4630,742 @@ def audio_journey(label, fixture):
                     audio.keep(audio.folder(udid), found["hearing"])
                 except (subprocess.SubprocessError, OSError, RuntimeError, ValueError) as error:
                     result.setdefault("notPutBack", {})["audio"] = f"{type(error).__name__}: {error}"
+        try:
+            xctest.simctl("shutdown", udid, limit=300)
+        except subprocess.TimeoutExpired:
+            result["shutdown"] = "timed out"
+        xctest.leave_empty(udid)
+        for name in ({each.name for each in insert.iterdir()} if insert.is_dir() else set()) - linked_before:
+            (insert / name).unlink(missing_ok=True)  # the libraries this journey put there, not the device's
+        result["secondsUp"] = round(time.time() - began, 1)
+        result["macSlept"] = slept_since(slept)
+        result["stateAtTheEnd"] = xctest.device(DEVICE)[1]
+        result["passed"] = bool(result["checks"]) and all(result["checks"].values()) and "stoppedBy" not in result
+        (out / "result.json").write_text(json.dumps(result, indent=1, default=str) + "\n")
+        for name, ok in result["checks"].items():
+            say("ok  " if ok else "FAIL", name)
+        say(f"{DEVICE} is {result['stateAtTheEnd']} after {result['secondsUp']} s; {'passed' if result['passed'] else 'not passed'}; "
+            f"evidence/{label}/result.json{slept_words(result['macSlept'])}")
+    return result
+
+
+class Snapshots:
+    """What an app writes again and again into one file of its own, each time anew, read from a thread until stopped;
+    the file is looked for again every two seconds, as a new installation has another container. Each is told apart from
+    the last by STAMP, by default its "uptime"."""
+
+    def __init__(self, udid, bundle, name, stamp=lambda said: said.get("uptime")):
+        self.udid, self.bundle, self.name, self.stamp = udid, bundle, name, stamp
+        self.found, self.done, self.path, self.looked = [], threading.Event(), None, 0.0
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.thread.start()
+
+    def read(self):
+        if time.time() - self.looked > 2.0:
+            self.looked = time.time()
+            found = xctest.simctl("get_app_container", self.udid, self.bundle, "data", limit=60)
+            self.path = pathlib.Path(found.stdout.strip()) / "Documents" / self.name if found.returncode == 0 else None
+        try:
+            return json.loads(self.path.read_text()) if self.path else None
+        except (OSError, ValueError):
+            return None
+
+    def run(self):
+        last = None
+        while not self.done.is_set():
+            now = self.read()
+            if isinstance(now, dict) and self.stamp(now) != last:
+                last = self.stamp(now)
+                self.found.append(now)
+            self.done.wait(0.1)
+
+    def stop(self):
+        self.done.set()
+        self.thread.join(30)
+        return self.found
+
+
+class Volumes(Snapshots):
+    """Each volume CoreSimulatorBridge writes into the device's audio settings, as (seconds of uptime, percent), read
+    from a thread until stopped: an app hears of the volume only once the bridge has written it."""
+
+    def __init__(self, udid):
+        import audio_device as audio
+        self.settings = lambda: audio.settings(udid)
+        super().__init__(udid, None, None)
+
+    def run(self):
+        last = None
+        while not self.done.is_set():
+            volume = (self.settings() or {}).get("sim_volume")
+            if volume is not None and volume != last:
+                last = volume
+                self.found.append((round(time.clock_gettime(time.CLOCK_UPTIME_RAW), 3), volume))
+            self.done.wait(0.1)
+
+
+def moments(snapshots, steps, active):
+    """For each step in turn, the seconds after ACTIVE of the first snapshot written after ACTIVE and after the last
+    step's in which its test holds; None where none does, and the steps after it are looked for after the last found."""
+    found, after = [], active
+    for _, _, test in steps:
+        moment = next((each["uptime"] for each in snapshots if each.get("uptime", 0) > after and test(each)), None)
+        found.append(None if moment is None else round(moment - active, 2))
+        after = moment if moment is not None else after
+    return found
+
+
+# What the motion journey gives during the flight: the words of the motion's own tour (motion_device.tour) that no
+# flight had tried, after the flat it begins with; walking, running and a shake are the first journey's.
+MOTION_TRIED = (["flat"], ["shake"], ["walk"], ["run"], ["none"])
+
+
+def motion_journey(label, fixture):
+    """A flight of the motion's fixture Moves begun lying flat, given each of motion's words that no flight had tried
+    with `attrapp motion` as a person gives them, and Moves's reading of each waited for. Between flight and replay the
+    device is given no motion and no motion library, and the flight is played into a new installation. Whether the
+    replay's app began lying flat and read each in turn within a second and a half of the flight's moment, Moves
+    writing what it reads twice a second, and whether `end` gave the device its own motion back."""
+    out = ROOT / "evidence" / label
+    out.mkdir(parents=True)                          # a label is used once
+    app = motion.fixture_app(fixture)
+    bundle = plistlib.loads((app / "Info.plist").read_bytes())["CFBundleIdentifier"]
+    udid, state = xctest.device(DEVICE)
+    assert state == "Shutdown", f"{DEVICE} is {state}; shut it down first"
+    insert = xctest.SIMULATORS / udid / "data/Library/attrapp/insert"
+    linked_before = {each.name for each in insert.iterdir()} if insert.is_dir() else set()
+    tour = motion.tour(out)                          # writes the recording that `play` is given, into the evidence
+    flat = tour[0]
+    steps = [step for step in tour if step[0] not in MOTION_TRIED]
+    result = dict(label=label, fixture=fixture, app=bundle, device=dict(name=DEVICE, udid=udid), build=str(newest().relative_to(ROOT)),
+                  motion=str(motion.newest().relative_to(ROOT)), given=[" ".join(words) for words, _, _ in steps], checks={})
+    if held(udid):                                   # a run that stopped half way leaves its flight in the lab's device
+        result["leftByAnEarlierRun"] = held(udid)["id"]
+        hold(udid, None)
+    began, slept, found, collecting = time.time(), asleep(), None, None
+
+    def attrapp_motion(*words):
+        """`attrapp motion DEVICE WORDS …` as a person gives it, which goes into the flight being recorded, if one is."""
+        done = subprocess.run([sys.executable, str(ROOT / "bin" / "attrapp"), "motion", udid, *words], capture_output=True, text=True,
+                              timeout=300)
+        assert done.returncode == 0, f"attrapp motion {' '.join(words)} exited {done.returncode}: {(done.stderr or done.stdout).strip()[:300]}"
+
+    def reads(test):
+        return test(motion.said(udid, bundle) or {})
+    try:
+        xctest.boot_empty(udid, list(xctest.TEST_JOBS), out, keyboard=True, lazy="services", alerts="ask", notifications="ask")
+        found = motion.held(motion.folder(udid))
+        result["motionFound"] = found
+        xctest.simctl("uninstall", udid, bundle, limit=300)
+        done = xctest.simctl("install", udid, str(app), limit=300)
+        assert done.returncode == 0, f"install exited {done.returncode}: {done.stderr.strip()[:300]}"
+        net.clear(net.folder(udid))
+        net.command(udid, "off")                     # as a journey that stopped half way may have left it on
+        result["permissionsBefore"] = set_permissions(udid, bundle, {"motion": "grant"})
+        # The device as the flight begins, which also puts the motion's library where its home screen gives it the apps.
+        attrapp_motion("flat")
+        collecting = Snapshots(udid, bundle, "moves.json")
+        result["recording"] = record(udid, bundle)
+        assert result["recording"]["active"], result["recording"]
+        assert until(lambda: reads(flat[2]), 60), "the fixture did not read the phone lying flat"
+        time.sleep(1.0)                              # a moment lying flat first, not a wait for a condition
+        for words, meaning, test in steps:
+            attrapp_motion(*words)
+            assert until(lambda: reads(test), 60), f"the fixture did not read `attrapp motion {' '.join(words)}`: {meaning}"
+            time.sleep(1.0)                          # and a moment after each
+        flown = collecting.stop()
+        result["stopped"] = stop(udid, out / "flight")
+        kept = json.loads((out / "flight" / "flight.json").read_text())
+        # The device given no motion for the replay, and the motion's library taken away, which `play` is to put back.
+        attrapp_motion("none")
+        motion.unlink_library(udid)
+        result["between"] = motion.held(motion.folder(udid))
+        collecting = Snapshots(udid, bundle, "moves.json")
+        result["played"] = played = play(udid, out / "flight", fresh=True)
+        until(lambda: reads(steps[-1][2]), 60)
+        time.sleep(1.0)                              # anything written after the last
+        again = collecting.stop()
+        collecting = None
+        replay_active = next((each["uptime"] for each in written(udid, played["played"]) if each.get("event") == "active"), None)
+        result["ended"] = end(udid, bundle)
+        result["afterEnd"] = motion.held(motion.folder(udid))
+        result["snapshots"] = dict(flight=len(flown), replay=len(again))
+        result["moments"] = dict(flight=moments(flown, steps, kept["activeUptime"]), replay=moments(again, steps, replay_active))
+        first_replayed = next((each for each in again if each.get("uptime", 0) > (replay_active or 0) and each.get("gravity")), {})
+        result["replayBeganWith"] = {key: first_replayed.get(key) for key in ("gravity", "attitude", "available")}
+        pairs = list(zip(result["moments"]["flight"], result["moments"]["replay"]))
+        result["apart"] = round(max(abs(one - other) for one, other in pairs), 2) if pairs and all(
+            one is not None and other is not None for one, other in pairs) else None
+        given = played["given"]["done"]
+        result["checks"] = {
+            "the flight's app read each command in turn": all(each is not None for each in result["moments"]["flight"]),
+            "the flight holds the commands, and the replay gave each again": result["stopped"]["given"] == len(steps)
+                and not result["stopped"]["notGiven"] and len(given) == len(steps)
+                and all(each.get("operation") == "motion" and "error" not in each for each in given),
+            "`play` gave the device the flight's motion and the motion's library, though it had neither":
+                result["between"] is None and motion.LIBRARY in (played.get("libraries") or []),
+            "the replay's app began lying flat, as the flight's": bool(first_replayed) and flat[2](first_replayed),
+            "the replay's app read each in turn": all(each is not None for each in result["moments"]["replay"]),
+            "each within a second and a half of the flight's moment": result["apart"] is not None and result["apart"] <= 1.5,
+            "`end` gave the device its own motion back": result["afterEnd"] == result["between"],
+        }
+        say(f"read {sum(each is not None for each in result['moments']['replay'])} of {len(steps)} in the replay, "
+            f"{result['apart']} s from the flight's moments at most")
+    except (AssertionError, subprocess.SubprocessError, OSError, RuntimeError, TypeError, ValueError, KeyError, StopIteration) as error:
+        result["stoppedBy"] = f"{type(error).__name__}: {error}"
+        say("stopped:", result["stoppedBy"])
+    finally:
+        if collecting:
+            collecting.stop()
+        if held(udid):
+            hold(udid, None)
+        if xctest.device(DEVICE)[1] == "Booted":
+            if failed := as_found(udid, bundle, result):
+                result["notPutBack"] = failed        # the lab's device left as the journey found it
+            if found is not None:                    # and its motion as it was
+                motion.keep(motion.folder(udid), found)
+        try:
+            xctest.simctl("shutdown", udid, limit=300)
+        except subprocess.TimeoutExpired:
+            result["shutdown"] = "timed out"
+        xctest.leave_empty(udid)
+        for name in ({each.name for each in insert.iterdir()} if insert.is_dir() else set()) - linked_before:
+            (insert / name).unlink(missing_ok=True)  # the libraries this journey put there, not the device's
+        result["secondsUp"] = round(time.time() - began, 1)
+        result["macSlept"] = slept_since(slept)
+        result["stateAtTheEnd"] = xctest.device(DEVICE)[1]
+        result["passed"] = bool(result["checks"]) and all(result["checks"].values()) and "stoppedBy" not in result
+        (out / "result.json").write_text(json.dumps(result, indent=1, default=str) + "\n")
+        for name, ok in result["checks"].items():
+            say("ok  " if ok else "FAIL", name)
+        say(f"{DEVICE} is {result['stateAtTheEnd']} after {result['secondsUp']} s; {'passed' if result['passed'] else 'not passed'}; "
+            f"evidence/{label}/result.json{slept_words(result['macSlept'])}")
+    return result
+
+
+def clock_steps(mac_zone):
+    """The clock journey's steps: the clock's own tour (clock_device.tour) given to the whole device, without its
+    fetches, and the Mac's clock and zone given back with `reset` at the end, after which the app is to show the real
+    time the flight's app saw at that moment ("real")."""
+    return [each for each in clock.tour(mac_zone) if not each.get("fetch")] + [dict(words=["reset"], expect=dict(zone=mac_zone), real=True)]
+
+
+def clock_seen(said, active):
+    """Seconds after ACTIVE at which the clock's fixture wrote SAID, by the uptime among the clocks it reads."""
+    return said["readers"]["systemUptime"] - active
+
+
+def clock_moments(snapshots, steps, active, frame):
+    """For each of STEPS in turn, seconds after ACTIVE of the first snapshot after the last step's in which the app
+    showed what the step expects (clock_device.checked), its counts grown since that snapshot's; for a step that is
+    "real", with the Mac's time of the flight: FRAME, when the flight's app became active on the Mac's clock, on by as
+    long as the app has been active, within three seconds. None where none did, and the next looked for after the last
+    found."""
+    found, after = [], 0.0
+    # The process that became active at ACTIVE alone, by when it says it was launched: a replay's snapshots begin with
+    # what the flight's app, which runs until `play` ends it, wrote meanwhile (`flight-clock-1`).
+    first = next((said for said in snapshots if clock_seen(said, active) > 0), None)
+    snapshots = [said for said in snapshots if first is not None and said.get("launched") == first.get("launched")]
+    before = (snapshots[0].get("counts") if snapshots else None) or {}
+    for planned in steps:
+        def shows(said):
+            seen = clock_seen(said, active)
+            return seen > after and clock.checked(said, planned["expect"], before) and (
+                not planned.get("real") or abs(said["readers"]["Date()"] - (frame + seen)) < 3)
+        hit = next((said for said in snapshots if shows(said)), None)
+        found.append(None if hit is None else round(clock_seen(hit, active), 2))
+        if hit:
+            after, before = clock_seen(hit, active), hit.get("counts") or {}
+    return found
+
+
+def clock_journey(label, fixture):
+    """A flight of the clock's fixture Clock given the clock's own tour for the whole device, as `attrapp clock DEVICE`
+    is typed, and the Mac's clock again with `reset`; each step waited for in what the app shows. Between flight and
+    replay the device is given Sydney's zone and three days on, and the flight is played into a new installation.
+    Whether the replay's app began on the flight's clock and showed each step in turn within a second and a half of the
+    flight's moment, the Mac's time of the flight after `reset`, and whether `end` gave the device its own clock back."""
+    out = ROOT / "evidence" / label
+    out.mkdir(parents=True)                          # a label is used once
+    app = clock.fixture_app(fixture)
+    bundle = plistlib.loads((app / "Info.plist").read_bytes())["CFBundleIdentifier"]
+    udid, state = xctest.device(DEVICE)
+    assert state == "Shutdown", f"{DEVICE} is {state}; shut it down first"
+    insert = xctest.SIMULATORS / udid / "data/Library/attrapp/insert"
+    linked_before = {each.name for each in insert.iterdir()} if insert.is_dir() else set()
+    result = dict(label=label, fixture=fixture, app=bundle, device=dict(name=DEVICE, udid=udid), build=str(newest().relative_to(ROOT)),
+                  clock=str(clock.newest().relative_to(ROOT)), checks={})
+    if held(udid):                                   # a run that stopped half way leaves its flight in the lab's device
+        result["leftByAnEarlierRun"] = held(udid)["id"]
+        hold(udid, None)
+    began, slept, found, collecting = time.time(), asleep(), None, None
+    stamp = lambda said: (said.get("readers") or {}).get("systemUptime")
+
+    def attrapp_clock(*words):
+        """`attrapp clock DEVICE WORDS …` as a person gives it, which goes into the flight being recorded, if one is."""
+        done = subprocess.run([sys.executable, str(ROOT / "bin" / "attrapp"), "clock", udid, *words], capture_output=True, text=True,
+                              timeout=300)
+        assert done.returncode == 0, f"attrapp clock {' '.join(words)} exited {done.returncode}: {(done.stderr or done.stdout).strip()[:300]}"
+    try:
+        xctest.boot_empty(udid, list(xctest.TEST_JOBS), out, keyboard=True, lazy="services", alerts="ask", notifications="ask")
+        found = clock.held(udid)
+        result["clockFound"] = found
+        xctest.simctl("uninstall", udid, bundle, limit=300)
+        done = xctest.simctl("install", udid, str(app), limit=300)
+        assert done.returncode == 0, f"install exited {done.returncode}: {done.stderr.strip()[:300]}"
+        net.clear(net.folder(udid))
+        net.command(udid, "off")                     # as a journey that stopped half way may have left it on
+        # The Mac's clock as the flight begins, which also puts the clock's library where its home screen gives it the apps.
+        attrapp_clock("reset")
+        collecting = Snapshots(udid, bundle, "clock.json", stamp=stamp)
+        result["recording"] = record(udid, bundle)
+        assert result["recording"]["active"], result["recording"]
+        assert until(lambda: clock.said(udid, bundle), 60), "the fixture wrote nothing of its clock"
+        mac_zone = clock.said(udid, bundle)["timeZone"]["identifier"]
+        steps = result["steps"] = clock_steps(mac_zone)
+        time.sleep(1.0)                              # a moment first, not a wait for a condition
+        for planned in steps:
+            before = (clock.said(udid, bundle) or {}).get("counts", {})
+            if planned.get("words"):
+                attrapp_clock(*planned["words"])
+            assert until(lambda: clock.checked(clock.said(udid, bundle), planned["expect"], before), 40), \
+                f"the fixture did not show {' '.join(planned.get('words', [])) or 'what was to come by itself'}: {planned['expect']}"
+            time.sleep(planned.get("then") or 1.0)   # the clock left to run, or a moment after each
+        flown = collecting.stop()
+        result["stopped"] = stop(udid, out / "flight")
+        kept = json.loads((out / "flight" / "flight.json").read_text())
+        frame = kept["activeUptime"] + time.time() - time.clock_gettime(time.CLOCK_UPTIME_RAW)
+        flight_moments = clock_moments(flown, steps, kept["activeUptime"], frame)
+        last = max([each for each in flight_moments if each is not None] or [30.0])
+        # The device's clock made otherwise for the replay: what `play` gives the replay's app is to be the flight's.
+        attrapp_clock("zone", "Australia/Sydney", "shift", "+3d")
+        result["between"] = clock.held(udid)
+        collecting = Snapshots(udid, bundle, "clock.json", stamp=stamp)
+        result["played"] = played = play(udid, out / "flight", fresh=True)
+        replay_active = next((each["uptime"] for each in written(udid, played["played"]) if each.get("event") == "active"), None)
+        # Until the replay's app has written what it shows three seconds after the flight's last step.
+        until(lambda: (lambda said: bool(said) and clock_seen(said, replay_active) > last + 3)(clock.said(udid, bundle)), 60)
+        again = collecting.stop()
+        collecting = None
+        result["ended"] = end(udid, bundle)
+        result["afterEnd"] = clock.held(udid)
+        result["snapshots"] = dict(flight=len(flown), replay=len(again))
+        (out / "snapshots.json").write_text(json.dumps(dict(flight=flown, replay=again)) + "\n")
+        moments = result["moments"] = dict(flight=flight_moments, replay=clock_moments(again, steps, replay_active, frame))
+        firsts = [next((said for said in snapshots if clock_seen(said, active) > 0), None)
+                  for snapshots, active in ((flown, kept["activeUptime"]), (again, replay_active))]
+        result["began"] = [None if said is None else dict(zone=said["timeZone"]["identifier"], seen=round(clock_seen(said, active), 2),
+                                                          late=round(said["readers"]["Date()"] - frame - clock_seen(said, active), 2))
+                           for said, active in zip(firsts, (kept["activeUptime"], replay_active))]
+        pairs = list(zip(moments["flight"], moments["replay"]))
+        result["apart"] = round(max(abs(one - other) for one, other in pairs), 2) if pairs and all(
+            one is not None and other is not None for one, other in pairs) else None
+        given = played["given"]["done"]
+        result["checks"] = {
+            "the flight's app showed each step in turn": all(each is not None for each in moments["flight"]),
+            "the flight holds the commands, and the replay gave each again": result["stopped"]["given"] == sum(1 for each in steps if each.get("words"))
+                and not result["stopped"]["notGiven"] and len(given) == result["stopped"]["given"]
+                and all(each.get("operation") == "clock" and "error" not in each for each in given),
+            "the replay's app began on the flight's clock, in the flight's zone": None not in result["began"]
+                and result["began"][1]["zone"] == result["began"][0]["zone"] and abs(result["began"][1]["late"] - result["began"][0]["late"]) < 3,
+            "the replay's app showed each step in turn": all(each is not None for each in moments["replay"]),
+            "each within a second and a half of the flight's moment": result["apart"] is not None and result["apart"] <= 1.5,
+            "`end` gave the device its own clock back": result["afterEnd"] == result["between"],
+        }
+        say(f"showed {sum(each is not None for each in moments['replay'])} of {len(steps)} steps in the replay, "
+            f"{result['apart']} s from the flight's moments at most")
+    except (AssertionError, subprocess.SubprocessError, OSError, RuntimeError, TypeError, ValueError, KeyError, StopIteration) as error:
+        result["stoppedBy"] = f"{type(error).__name__}: {error}"
+        say("stopped:", result["stoppedBy"])
+    finally:
+        if collecting:
+            collecting.stop()
+        if held(udid):
+            hold(udid, None)
+        if xctest.device(DEVICE)[1] == "Booted":
+            if failed := as_found(udid, bundle, result):
+                result["notPutBack"] = failed        # the lab's device left as the journey found it
+            try:                                     # and its clock the Mac's, as the lab's devices have it
+                clock.change(udid, ["reset"], place=False)
+            except (subprocess.SubprocessError, OSError, RuntimeError, ValueError) as error:
+                result.setdefault("notPutBack", {})["clock"] = f"{type(error).__name__}: {error}"
+        try:
+            xctest.simctl("shutdown", udid, limit=300)
+        except subprocess.TimeoutExpired:
+            result["shutdown"] = "timed out"
+        xctest.leave_empty(udid)
+        for name in ({each.name for each in insert.iterdir()} if insert.is_dir() else set()) - linked_before:
+            (insert / name).unlink(missing_ok=True)  # the libraries this journey put there, not the device's
+        result["secondsUp"] = round(time.time() - began, 1)
+        result["macSlept"] = slept_since(slept)
+        result["stateAtTheEnd"] = xctest.device(DEVICE)[1]
+        result["passed"] = bool(result["checks"]) and all(result["checks"].values()) and "stoppedBy" not in result
+        (out / "result.json").write_text(json.dumps(result, indent=1, default=str) + "\n")
+        for name, ok in result["checks"].items():
+            say("ok  " if ok else "FAIL", name)
+        say(f"{DEVICE} is {result['stateAtTheEnd']} after {result['secondsUp']} s; {'passed' if result['passed'] else 'not passed'}; "
+            f"evidence/{label}/result.json{slept_words(result['macSlept'])}")
+    return result
+
+
+# The NFC journey's commands during its flight, after the poster was read: the field cleared, sessions made to end after
+# NFC_SECONDS, Read tapped, Read tapped again, and that session cancelled. Between flight and replay sessions last
+# NFC_BETWEEN seconds. CoreNFC's codes: 204, the first tag read; 201, the session's time up; 200, cancelled by the person.
+NFC_SECONDS, NFC_BETWEEN = 5, 30
+NFC_ENDS = [204, 201, 200]
+
+
+def session_ends(said, active):
+    """How each of the fixture's NFC sessions ended, in turn: [(seconds after ACTIVE, NFCError's code)]."""
+    return [(round(at - active, 3), code) for at, code in (said or {}).get("sessionEnds") or []]
+
+
+def nfc_journey(label, fixture):
+    """A flight of the fixture opened with the poster near, which the session it begins once active reads, during which
+    `attrapp nfc clear` takes the tag away, `seconds 5` makes the sessions begun after it end after five seconds, and
+    Read is tapped twice: the first session ends after its time with no tag near, the second at `attrapp nfc cancel`.
+    Between flight and replay the device is given no tag, sessions of 30 seconds and no NFC library, and the flight is
+    played into a new installation. Whether the replay's app read the poster and its sessions ended as the flight's,
+    with the same codes, each within a second of the flight's moment, and whether `end` gave the device its own NFC
+    back."""
+    import nfc_device as nfc
+    out = ROOT / "evidence" / label
+    out.mkdir(parents=True)                          # a label is used once
+    app = fixture_app(fixture)
+    bundle = plistlib.loads((app / "Info.plist").read_bytes())["CFBundleIdentifier"]
+    udid, state = xctest.device(DEVICE)
+    assert state == "Shutdown", f"{DEVICE} is {state}; shut it down first"
+    insert = xctest.SIMULATORS / udid / "data/Library/attrapp/insert"
+    linked_before = {each.name for each in insert.iterdir()} if insert.is_dir() else set()
+    result = dict(label=label, fixture=fixture, app=bundle, device=dict(name=DEVICE, udid=udid), build=str(newest().relative_to(ROOT)), checks={})
+    if held(udid):                                   # a run that stopped half way leaves its flight in the lab's device
+        result["leftByAnEarlierRun"] = held(udid)["id"]
+        hold(udid, None)
+    began, slept, found = time.time(), asleep(), None
+
+    def attrapp_nfc(*words):
+        """`attrapp nfc DEVICE WORDS …` as a person gives it, which goes into the flight being recorded, if one is."""
+        done = subprocess.run([sys.executable, str(ROOT / "bin" / "attrapp"), "nfc", udid, *words], capture_output=True, text=True, timeout=300)
+        assert done.returncode == 0, f"attrapp nfc {' '.join(words)} exited {done.returncode}: {(done.stderr or done.stdout).strip()[:300]}"
+
+    def ended(count, limit):
+        return until(lambda: len((shown(udid, bundle) or {}).get("sessionEnds") or []) >= count, limit)
+
+    def read_tapped(name):
+        x, y = centre(shown(udid, bundle)["frames"]["read"])
+        fingers(udid, out, name, tap(0, (x, y)))
+    try:
+        xctest.boot_empty(udid, list(xctest.TEST_JOBS), out, keyboard=True, lazy="services", alerts="ask", notifications="ask")
+        found = nfc_held(udid)
+        result["nfcFound"] = nfc_words(found)
+        xctest.simctl("uninstall", udid, bundle, limit=300)
+        done = xctest.simctl("install", udid, str(app), limit=300)
+        assert done.returncode == 0, f"install exited {done.returncode}: {done.stderr.strip()[:300]}"
+        net.clear(net.folder(udid))
+        net.command(udid, "off")                     # as a journey that stopped half way may have left it on
+        # The device as the flight begins, which also puts NFC's library where its home screen gives it the apps.
+        attrapp_nfc("clear")
+        attrapp_nfc("seconds", "60")
+        attrapp_nfc("present", "poster")
+        result["before"] = nfc_words(nfc_held(udid))
+        result["recording"] = record(udid, bundle)
+        assert result["recording"]["active"], result["recording"]
+        assert ended(1, 60), "the fixture's first session did not end"
+        time.sleep(1.0)                              # a moment first, not a wait for a condition
+        attrapp_nfc("clear")
+        time.sleep(1.0)                              # nothing tells the app: a moment after each
+        attrapp_nfc("seconds", str(NFC_SECONDS))
+        time.sleep(1.0)
+        read_tapped("read-1")
+        assert ended(2, NFC_SECONDS + 30), "the session Read began did not end"
+        time.sleep(1.0)
+        read_tapped("read-2")
+        time.sleep(1.0)                              # the session waits for a tag, which never comes
+        attrapp_nfc("cancel")
+        assert ended(3, 30), "the session Read began again was not cancelled"
+        time.sleep(1.0)
+        flown = result["recorded"] = shown(udid, bundle)
+        result["stopped"] = stop(udid, out / "flight")
+        kept = json.loads((out / "flight" / "flight.json").read_text())
+        taps = [step["at"] for step in json.loads((out / "flight" / "touches.json").read_text()) if step["phase"] == "ended"]
+        # The device made otherwise for the replay, and NFC's library taken away, which `play` is to put back.
+        attrapp_nfc("seconds", str(NFC_BETWEEN))
+        nfc.unlink_library(udid)
+        result["between"] = nfc_words(nfc_held(udid))
+        result["played"] = played = play(udid, out / "flight", fresh=True)
+        ended(3, 60)
+        time.sleep(1.0)                              # anything written after the last
+        again = result["replayed"] = shown(udid, bundle)
+        replay_active = next((each["uptime"] for each in written(udid, played["played"]) if each.get("event") == "active"), None)
+        result["ended"] = end(udid, bundle)
+        result["afterEnd"] = nfc_words(nfc_held(udid))
+        ends = result["sessionEnds"] = dict(flight=session_ends(flown, kept["activeUptime"]), replay=session_ends(again, replay_active))
+        given = played["given"]["done"]
+        # The flight's own record of each command, which has its action: what the replay gave says its words alone.
+        commands = [" ".join([each.get("action", ""), *each["what"]]) for each in json.loads((out / "flight" / "given.json").read_text())]
+        at = {command: each["at"] for command, each in zip(commands, given)}
+        apart = [abs(one[0] - other[0]) for one, other in zip(ends["flight"], ends["replay"])]
+        result["apart"] = round(max(apart), 3) if apart and len(ends["flight"]) == len(ends["replay"]) else None
+        result["taps"] = taps
+        flight_codes, replay_codes = ([code for _, code in ends[name]] for name in ("flight", "replay"))
+        result["checks"] = {
+            "the flight's app read the poster as it opened": (flown.get("read") or {}).get("records") == POSTER and flight_codes[:1] == [204],
+            "the flight's sessions ended as the commands said: with no tag after five seconds, then at the cancel":
+                flight_codes == NFC_ENDS and len(taps) == 2 and NFC_SECONDS - 0.5 <= ends["flight"][1][0] - taps[0] <= NFC_SECONDS + 1.5
+                and "cancel" in at and -0.2 <= ends["flight"][2][0] - at["cancel"] <= 1.0,
+            "the flight holds the three commands, and the replay gave each again": result["stopped"]["given"] == 3
+                and not result["stopped"]["notGiven"] and commands == ["clear", f"seconds {NFC_SECONDS}", "cancel"] and len(given) == 3
+                and all(each.get("operation") == "nfc" and "error" not in each for each in given),
+            "`play` gave the device the flight's poster and sessions of a minute, over its own, and NFC's library":
+                result["between"] == dict(near=[], written=[], sessionSeconds=NFC_BETWEEN)
+                and (played.get("nfc") or {}).get("flight") == result["before"] and (played.get("nfc") or {}).get("before") == result["between"]
+                and nfc.LIBRARY in (played.get("libraries") or []),
+            "the replay's app read the poster as it opened, as the flight's": (again.get("read") or {}).get("records") == POSTER,
+            "the replay's sessions ended as the flight's, with the same codes": replay_codes == flight_codes,
+            "each within a second of the flight's moment": result["apart"] is not None and result["apart"] <= 1.0,
+            "`end` gave the device its own NFC back": result["afterEnd"] == result["between"],
+        }
+        say(f"sessions ended {flight_codes} in the flight and {replay_codes} in the replay, {result['apart']} s apart at most")
+    except (AssertionError, subprocess.SubprocessError, OSError, RuntimeError, TypeError, ValueError, KeyError, StopIteration) as error:
+        result["stoppedBy"] = f"{type(error).__name__}: {error}"
+        say("stopped:", result["stoppedBy"])
+    finally:
+        if held(udid):
+            hold(udid, None)
+        if xctest.device(DEVICE)[1] == "Booted":
+            if failed := as_found(udid, bundle, result):
+                result["notPutBack"] = failed        # the lab's device left as the journey found it
+            if found is not None:                    # and its NFC as it was
+                try:
+                    set_nfc(udid, found)
+                except (OSError, ValueError) as error:
+                    result.setdefault("notPutBack", {})["nfc"] = f"{type(error).__name__}: {error}"
+        try:
+            xctest.simctl("shutdown", udid, limit=300)
+        except subprocess.TimeoutExpired:
+            result["shutdown"] = "timed out"
+        xctest.leave_empty(udid)
+        for name in ({each.name for each in insert.iterdir()} if insert.is_dir() else set()) - linked_before:
+            (insert / name).unlink(missing_ok=True)  # the libraries this journey put there, not the device's
+        result["secondsUp"] = round(time.time() - began, 1)
+        result["macSlept"] = slept_since(slept)
+        result["stateAtTheEnd"] = xctest.device(DEVICE)[1]
+        result["passed"] = bool(result["checks"]) and all(result["checks"].values()) and "stoppedBy" not in result
+        (out / "result.json").write_text(json.dumps(result, indent=1, default=str) + "\n")
+        for name, ok in result["checks"].items():
+            say("ok  " if ok else "FAIL", name)
+        say(f"{DEVICE} is {result['stateAtTheEnd']} after {result['secondsUp']} s; {'passed' if result['passed'] else 'not passed'}; "
+            f"evidence/{label}/result.json{slept_words(result['macSlept'])}")
+    return result
+
+
+# The photos journey's commands come with `xcrun simctl`, as anybody gives them: the photo library allowed, which ends
+# the app (simctl-photos-1), the app opened again, a picture added and then two more. PhotoKit told the fixture of a
+# picture 0.05 to 4 s after the device's library had it on a quiet Mac (simctl-photos-2 to -4), and 29 s and not
+# within 30 s in flight-photos-1, so each picture comes PHOTOS_AFTER seconds after the app was told of the one before,
+# the journey waits up to PHOTOS_TOLD for PhotoKit, and the replay is timed by the library's own record of each
+# picture. A replay's pictures come at the flight's moments, and PhotoKit may tell of two at once there.
+PHOTOS_AFTER = 5.0
+PHOTOS_TOLD = 90
+# The device's photo library, which assetsd keeps: ZASSET's ZADDEDDATE is when it added each picture, in seconds since
+# 2001 as Core Data keeps a date.
+PHOTO_LIBRARY = "data/Media/PhotoData/Photos.sqlite"
+
+
+def png(path, seed):
+    """A picture of 64 by 64 pixels whose colours SEED makes, written to PATH as a PNG."""
+    raw = b"".join(b"\x00" + b"".join(bytes(((x * 7 + y * 13 + seed * 31) % 256, (x * seed + y) % 256, (y * 3 + seed * 17) % 256))
+                                     for x in range(64)) for y in range(64))
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 64, 64, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw))
+                     + chunk(b"IEND", b""))
+    return path
+
+
+def photo_lines(udid, bundle):
+    """What each process of the fixture opened with -photos YES wrote of the photo library, each in its own file
+    (Documents/flight-PID.json): [(seconds of uptime, pid, PHAuthorizationStatus, how many pictures it may see or -1)],
+    in turn."""
+    container = xctest.simctl("get_app_container", udid, bundle, "data", limit=60).stdout.strip()
+    found = []
+    for path in sorted((pathlib.Path(container) / "Documents").glob("flight-*.json")) if container else []:
+        try:
+            said = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        found += [(line[0], said.get("pid"), line[1], line[2]) for line in said.get("photos") or [] if isinstance(line, list) and len(line) == 3]
+    return sorted(found)
+
+
+def pictures_told(lines, active):
+    """Each time a process of the app saw more pictures than it had, in LINES (photo_lines): [(seconds after ACTIVE, how
+    many more)]."""
+    told, last = [], {}
+    for uptime, pid, _, count in lines:
+        if count >= 0 and last.get(pid, -1) >= 0 and count > last[pid]:
+            told.append((round(uptime - active, 3), count - last[pid]))
+        last[pid] = count
+    return told
+
+
+def library_added(udid, since, active):
+    """The pictures the device's photo library added from SINCE (the Unix clock's) on, as its own database says:
+    [(seconds after ACTIVE, the uptime clock's, the name it gave the file)], in turn; none where it has no library."""
+    path = xctest.SIMULATORS / udid / PHOTO_LIBRARY
+    if not path.exists():
+        return []
+    try:
+        with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+            rows = db.execute("select ZADDEDDATE, ZFILENAME from ZASSET where ZADDEDDATE >= ? order by ZADDEDDATE", (since - REFERENCE_DATE,)).fetchall()
+    except sqlite3.Error:
+        return []
+    offset = time.time() - time.clock_gettime(time.CLOCK_UPTIME_RAW)
+    return [(round(added + REFERENCE_DATE - offset - active, 3), name) for added, name in rows]
+
+
+def photos_seen(lines, ends, added, active):
+    """What a run of the photos journey saw, in seconds after ACTIVE, from its processes' LINES (photo_lines), their
+    ENDS (process_ends) and the pictures the library ADDED (library_added): how the first process began and ended, when
+    the second began and how, when the app was told of more pictures and how many, each how long after the library had
+    the last of them, and when the library added each."""
+    pids = list(dict.fromkeys(pid for _, pid, _, _ in lines))
+    first, second = ([line for line in lines if line[1] == pid] for pid in (pids + [None, None])[:2])
+    ended = ends.get(pids[0]) if pids else None
+    told = pictures_told(lines, active)
+    moments = [at for at, _ in added]
+    return dict(processes=len(pids), began=list(first[0][2:]) if first else None, endedAt=ended["at"] if ended else None,
+                how=ended["how"] if ended else None, reopenedAt=round(second[0][0] - active, 3) if second else None,
+                reopened=list(second[0][2:]) if second else None, told=told,
+                heardAfter=[round(at - max(moment for moment in moments if moment <= at), 3) if any(moment <= at for moment in moments) else None
+                            for at, _ in told],
+                added=moments)
+
+
+def photos_journey(label, fixture):
+    """A flight of the fixture opened with -photos YES and no answer for the photo library, during which `xcrun simctl
+    privacy` allows the library, which ends the app, `simctl launch` opens it again, and `simctl addmedia` adds a
+    picture and then two, as anybody gives them; the flight takes them from the simctl stand-in's journal. Between
+    flight and replay the device is given a yes for the library, which keeps the flight's pictures, and the flight is
+    played into a new installation. Whether the replay's app began with no answer, was ended by the grant and opened
+    again allowed, and was told of the three pictures, as the flight's was; whether the grant's end, the opening and
+    each picture in the library came within a second of the flight's moment; and whether `end` gave the device its own
+    answer back. The device boots with the copies of the frameworks' daemons a light device has, assetsd among
+    them (empty_device.lazy_copies), without which `simctl addmedia` fails (simctl-photos-1)."""
+    out = ROOT / "evidence" / label
+    out.mkdir(parents=True)                          # a label is used once
+    app = fixture_app(fixture)
+    bundle = plistlib.loads((app / "Info.plist").read_bytes())["CFBundleIdentifier"]
+    udid, state = xctest.device(DEVICE)
+    assert state == "Shutdown", f"{DEVICE} is {state}; shut it down first"
+    insert = xctest.SIMULATORS / udid / "data/Library/attrapp/insert"
+    linked_before = {each.name for each in insert.iterdir()} if insert.is_dir() else set()
+    result = dict(label=label, fixture=fixture, app=bundle, device=dict(name=DEVICE, udid=udid), build=str(newest().relative_to(ROOT)), checks={})
+    if held(udid):                                   # a run that stopped half way leaves its flight in the lab's device
+        result["leftByAnEarlierRun"] = held(udid)["id"]
+        hold(udid, None)
+    began, slept, found = time.time(), asleep(), None
+    (out / "pictures").mkdir()
+    pictures = [png(out / "pictures" / f"{name}.png", seed) for seed, name in enumerate(("one", "two", "three"), 1)]
+
+    def as_anybody(*words):
+        """`xcrun simctl WORDS …` through the simctl stand-in on PATH, whose journal the flight takes it from."""
+        done = subprocess.run(["xcrun", "simctl", *words], capture_output=True, text=True, timeout=300)
+        assert done.returncode == 0, f"simctl {words[0]} exited {done.returncode}: {(done.stderr or done.stdout).strip()[:300]}"
+
+    def told(count):
+        result.setdefault("loads", []).append(round(os.getloadavg()[0]))
+        return until(lambda: sum(more for _, more in pictures_told(photo_lines(udid, bundle), 0)) >= count, PHOTOS_TOLD)
+    try:
+        xctest.boot_empty(udid, list(xctest.TEST_JOBS), out, keyboard=True, lazy="copies", alerts="ask", notifications="ask")
+        xctest.simctl("uninstall", udid, bundle, limit=300)
+        done = xctest.simctl("install", udid, str(app), limit=300)
+        assert done.returncode == 0, f"install exited {done.returncode}: {done.stderr.strip()[:300]}"
+        net.clear(net.folder(udid))
+        net.command(udid, "off")                     # as a journey that stopped half way may have left it on
+        found = permissions(udid, bundle)
+        xctest.simctl("privacy", udid, "reset", "photos", bundle, limit=300)
+        result["before"] = permissions(udid, bundle)
+        result["recording"] = record(udid, bundle, arguments=["-photos", "YES"])
+        assert result["recording"]["active"], result["recording"]
+        assert until(lambda: photo_lines(udid, bundle), 60), "the app wrote nothing of the photo library"
+        first = photo_lines(udid, bundle)[0][1]
+        time.sleep(1.0)                              # a moment first, not a wait for a condition
+        as_anybody("privacy", udid, "grant", "photos", bundle)
+        assert until(lambda: first in process_ends(udid, bundle, began, 0), 30), "the grant did not end the app"
+        time.sleep(1.0)
+        as_anybody("launch", udid, bundle, "-photos", "YES")
+        assert until(lambda: any(status == 3 for _, _, status, _ in photo_lines(udid, bundle)), 60), "the app opened again was not allowed"
+        time.sleep(2.0)
+        as_anybody("addmedia", udid, str(pictures[0]))
+        assert told(1), "the app was not told of the picture"
+        time.sleep(PHOTOS_AFTER)
+        as_anybody("addmedia", udid, *map(str, pictures[1:]))
+        assert told(3), "the app was not told of the two pictures"
+        time.sleep(1.0)                              # anything written after the last
+        flown = result["recorded"] = photo_lines(udid, bundle)
+        result["stopped"] = stop(udid, out / "flight")
+        kept = json.loads((out / "flight" / "flight.json").read_text())
+        flight_seen = photos_seen(flown, process_ends(udid, bundle, began, kept["activeUptime"]), library_added(udid, began, kept["activeUptime"]),
+                                  kept["activeUptime"])
+        # The device given a yes for the library, which `play` is to take away, as the flight began with none.
+        xctest.simctl("privacy", udid, "grant", "photos", bundle, limit=300)
+        result["between"] = permissions(udid, bundle)
+        replay_since = time.time()
+        result["played"] = played = play(udid, out / "flight", fresh=True)
+        told(3)
+        time.sleep(1.0)                              # anything written after the last
+        again = result["replayed"] = photo_lines(udid, bundle)
+        replay_active = next((each["uptime"] for each in written(udid, played["played"]) if each.get("event") == "active"), None)
+        replay_pids = {pid for _, pid, _, _ in again}
+        replay_ends = {pid: each for pid, each in process_ends(udid, bundle, replay_since, replay_active).items() if pid in replay_pids}
+        replay_seen = photos_seen(again, replay_ends, library_added(udid, replay_since, replay_active), replay_active)
+        result["seen"] = dict(flight=flight_seen, replay=replay_seen)
+        result["ended"] = end(udid, bundle)
+        result["afterEnd"] = permissions(udid, bundle)
+        moments = [[seen["endedAt"], seen["reopenedAt"], *seen["added"]] for seen in (flight_seen, replay_seen)]
+        apart = [abs(one - other) for one, other in zip(*moments) if one is not None and other is not None]
+        result["apart"] = round(max(apart), 3) if len(apart) == 5 and len(moments[0]) == len(moments[1]) else None
+        given = played["given"]["done"]
+        commands = [each.get("command") for each in json.loads((out / "flight" / "given.json").read_text())]
+        kept_pictures = sorted(path.name for path in (out / "flight" / "given").iterdir()) if (out / "flight" / "given").is_dir() else []
+        increments = [[more for _, more in seen["told"]] for seen in (flight_seen, replay_seen)]
+        tcc = "OS_REASON_TCC | Access to service kTCCServicePhotos changed"
+        result["checks"] = {
+            "the flight's app began with no answer for the photo library, and the grant ended it":
+                flight_seen["began"] == [0, -1] and tcc in (flight_seen["how"] or ""),
+            "opened again with `simctl launch`, it was allowed and told of one picture and then two":
+                flight_seen["processes"] == 2 and (flight_seen["reopened"] or [None])[0] == 3 and increments[0] == [1, 2],
+            "the flight holds its four commands and three pictures, and the replay gave each again": result["stopped"]["given"] == 4
+                and not result["stopped"]["notGiven"] and commands == ["privacy", "launch", "addmedia", "addmedia"] and len(kept_pictures) == 3
+                and len(given) == 4 and all(each.get("operation") == "simctl" and "error" not in each for each in given),
+            "`play` took the device's yes for the library away, as the flight began with none":
+                result["between"].get("photos") == "grant" and replay_seen["began"] == [0, -1],
+            "the replay's app was ended by the grant and opened again allowed, as the flight's":
+                replay_seen["processes"] == 2 and replay_seen["how"] == flight_seen["how"] and (replay_seen["reopened"] or [None])[0] == 3,
+            "the replay's app was told of the three pictures, as the flight's": sum(increments[1]) == sum(increments[0]) == 3,
+            "the grant's end, the opening and each picture in the library came within a second of the flight's moment":
+                result["apart"] is not None and result["apart"] <= 1.0,
+            "`end` gave the device its own answer back": result["afterEnd"] == result["between"],
+        }
+        say(f"told of {increments[0]} pictures in the flight and {increments[1]} in the replay, {result['apart']} s apart at most; "
+            f"PhotoKit told the app {flight_seen['heardAfter']} and {replay_seen['heardAfter']} s after the library had them, at a "
+            f"load of {result['loads']}")
+    except (AssertionError, subprocess.SubprocessError, OSError, RuntimeError, TypeError, ValueError, KeyError, StopIteration) as error:
+        result["stoppedBy"] = f"{type(error).__name__}: {error}"
+        say("stopped:", result["stoppedBy"])
+    finally:
+        if held(udid):
+            hold(udid, None)
+        if xctest.device(DEVICE)[1] == "Booted":
+            if failed := as_found(udid, bundle, result):
+                result["notPutBack"] = failed        # the lab's device left as the journey found it
+            if found is not None:                    # and the app's answers as they were
+                try:
+                    set_permissions(udid, bundle, found)
+                except (subprocess.SubprocessError, OSError, RuntimeError) as error:
+                    result.setdefault("notPutBack", {})["permissions"] = f"{type(error).__name__}: {error}"
         try:
             xctest.simctl("shutdown", udid, limit=300)
         except subprocess.TimeoutExpired:
@@ -4422,8 +5415,16 @@ def main():
         if arguments[:1] == ["bluetooth"] and len(arguments) in (3, 4):
             port = next((int(each.split("=", 1)[1]) for each in arguments[3:] if each.startswith("--port=")), BLUETOOTH_PORT)
             raise SystemExit(0 if bluetooth_journey(arguments[1], arguments[2], port)["passed"] else 1)
-        if arguments[:1] == ["audio"] and len(arguments) == 3:
-            raise SystemExit(0 if audio_journey(arguments[1], arguments[2])["passed"] else 1)
+        if arguments[:1] == ["audio"] and len(arguments) in (3, 4) and set(arguments[3:]) <= {"--ambient"}:
+            raise SystemExit(0 if audio_journey(arguments[1], arguments[2], ambient="--ambient" in arguments[3:])["passed"] else 1)
+        if arguments[:1] == ["motion"] and len(arguments) == 3:
+            raise SystemExit(0 if motion_journey(arguments[1], arguments[2])["passed"] else 1)
+        if arguments[:1] == ["nfc"] and len(arguments) == 3:
+            raise SystemExit(0 if nfc_journey(arguments[1], arguments[2])["passed"] else 1)
+        if arguments[:1] == ["clock"] and len(arguments) == 3:
+            raise SystemExit(0 if clock_journey(arguments[1], arguments[2])["passed"] else 1)
+        if arguments[:1] == ["photos"] and len(arguments) == 3:
+            raise SystemExit(0 if photos_journey(arguments[1], arguments[2])["passed"] else 1)
         if arguments[:1] in (["record"], ["stop"], ["play"], ["end"]) and len(arguments) >= 3:
             print(json.dumps(command(arguments[1], arguments[0], arguments[2:]), indent=1, default=str))
             return

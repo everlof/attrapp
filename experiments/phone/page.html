@@ -1,0 +1,321 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>attrapp phone</title>
+<style>
+  :root {
+    --background: #ffffff; --text: #16181d; --muted: #5d636f; --line: #e3e5ea; --field: #f4f5f7;
+    --accent: #1f5fd1; --accent-text: #ffffff; --good: #1d7a3e; --bad: #b3261e;
+    color-scheme: light dark;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --background: #111317; --text: #eceef2; --muted: #9aa1ad; --line: #2a2e36; --field: #1b1e24;
+      --accent: #5b8ff0; --accent-text: #0b0d10; --good: #5ccf86; --bad: #f2867f;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 20px 16px calc(24px + env(safe-area-inset-bottom)); background: var(--background); color: var(--text);
+    font: 16px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; -webkit-text-size-adjust: 100%;
+  }
+  main { max-width: 520px; margin: 0 auto; }
+  h1 { font-size: 22px; margin: 0 0 4px; letter-spacing: -0.01em; }
+  .lead { color: var(--muted); margin: 0 0 18px; }
+  .sensor { display: grid; grid-template-columns: 1fr auto; gap: 2px 12px; align-items: center; padding: 14px 0; border-top: 1px solid var(--line); }
+  .sensor:last-of-type { border-bottom: 1px solid var(--line); }
+  .sensor label { display: flex; align-items: center; gap: 10px; font-weight: 600; }
+  .sensor input[type=checkbox] { width: 22px; height: 22px; accent-color: var(--accent); margin: 0; }
+  .sensor select { font: inherit; padding: 4px 8px; border-radius: 8px; border: 1px solid var(--line); background: var(--field); color: var(--text); }
+  .status { grid-column: 1 / -1; color: var(--muted); font-size: 14px; font-variant-numeric: tabular-nums; min-height: 1.45em; overflow-wrap: anywhere; }
+  .status b { color: var(--good); font-weight: 600; }
+  button {
+    display: block; width: 100%; margin: 20px 0 12px; padding: 15px; border: 0; border-radius: 14px; font: 600 17px/1 inherit;
+    background: var(--accent); color: var(--accent-text); cursor: pointer;
+  }
+  button.running { background: var(--field); color: var(--text); border: 1px solid var(--line); }
+  video { display: block; width: 100%; max-height: 50vh; object-fit: contain; border-radius: 14px; background: #000; }
+  .problem { color: var(--bad); font-size: 15px; min-height: 1.45em; }
+  .meter { display: inline-block; width: 80px; height: 8px; border-radius: 4px; background: var(--line); vertical-align: middle; overflow: hidden; }
+  .meter span { display: block; height: 100%; width: 0; background: var(--good); }
+</style>
+</head>
+<body>
+<main>
+  <h1>attrapp phone</h1>
+  <p class="lead">This phone's camera, microphone, motion and position, for the apps in <strong id="device">a Simulator</strong> on the Mac.</p>
+
+  <div class="sensor">
+    <label><input type="checkbox" id="camera" checked> Camera</label>
+    <select id="facing" aria-label="Which camera"><option value="environment">Back</option><option value="user">Front</option></select>
+    <div class="status" id="camera-status"></div>
+  </div>
+  <div class="sensor">
+    <label><input type="checkbox" id="microphone" checked> Microphone</label>
+    <span class="meter" aria-hidden="true"><span id="level"></span></span>
+    <div class="status" id="microphone-status"></div>
+  </div>
+  <div class="sensor">
+    <label><input type="checkbox" id="motion" checked> Motion</label>
+    <span></span>
+    <div class="status" id="motion-status"></div>
+  </div>
+  <div class="sensor">
+    <label><input type="checkbox" id="position" checked> Position</label>
+    <span></span>
+    <div class="status" id="position-status"></div>
+  </div>
+
+  <button id="start">Start</button>
+  <p class="problem" id="problem" role="status"></p>
+  <video id="video" playsinline muted hidden></video>
+</main>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const key = new URLSearchParams(location.hash.slice(1)).get("k") || "";
+const ios = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+const state = {running: false, camera: null, audio: null, motion: null, position: null, wake: null,
+               sent: {camera: 0, audio: 0, motion: 0, position: 0}, taking: {}, cameraPictures: 0, last: {}};
+const sleep = ms => new Promise(done => setTimeout(done, ms));
+
+function problem(error) { $("problem").textContent = error ? String(error.message || error) : ""; }
+
+async function send(path, body, type) {
+  const response = await fetch(path, {method: "POST", headers: {"X-Attrapp-Key": key, "Content-Type": type}, body});
+  const answer = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(answer.problem || `The Mac answered ${response.status}.`);
+  heard(answer);
+  return answer;
+}
+
+function heard(answer) {
+  if (answer.device) $("device").textContent = answer.device;
+  if (answer.taking) state.taking = answer.taking;
+  if (typeof answer.cameraPictures === "number") state.cameraPictures = answer.cameraPictures;
+}
+
+// The camera: up to fifteen pictures a second, as JPEGs, one at a time.
+async function startCamera() {
+  const facing = $("facing").value;
+  const stream = await navigator.mediaDevices.getUserMedia({video: {facingMode: facing, width: {ideal: 1280}, height: {ideal: 1280}}, audio: false});
+  if (!state.running || state.camera) return stream.getTracks().forEach(track => track.stop());  // stopped, or restarted, meanwhile
+  const video = $("video");
+  video.srcObject = stream;
+  video.hidden = false;
+  await video.play();
+  const camera = state.camera = {stream, stop: false};
+  const canvas = document.createElement("canvas"), context = canvas.getContext("2d");
+  const position = facing === "user" ? "front" : "back";
+  while (!camera.stop) {
+    const began = performance.now();
+    if (video.videoWidth) {
+      const scale = Math.min(1, 1280 / Math.max(video.videoWidth, video.videoHeight));
+      canvas.width = Math.round(video.videoWidth * scale);
+      canvas.height = Math.round(video.videoHeight * scale);
+      context.drawImage(video, 0, 0, canvas.width, canvas.height);
+      const picture = await new Promise(done => canvas.toBlob(done, "image/jpeg", 0.8));
+      if (picture && !camera.stop) {
+        try {
+          await send("/camera?position=" + position, picture, "image/jpeg");
+          state.sent.camera++;
+          state.last.camera = `${canvas.width}×${canvas.height}`;
+        } catch (error) {
+          problem(error);
+          await sleep(1000);
+        }
+      }
+    }
+    await sleep(Math.max(0, 1000 / 15 - (performance.now() - began)));
+  }
+}
+
+// The microphone: the worklet's pieces of a tenth of a second, sent in order, more at once when the network lags.
+async function startMicrophone(context) {
+  const stream = await navigator.mediaDevices.getUserMedia({audio: {echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1}, video: false});
+  await context.audioWorklet.addModule("worklet.js");
+  if (!state.running) {                                        // stopped while the browser asked
+    stream.getTracks().forEach(track => track.stop());
+    return context.close();
+  }
+  const source = context.createMediaStreamSource(stream);
+  const node = new AudioWorkletNode(context, "attrapp-microphone");
+  const silent = context.createGain();
+  silent.gain.value = 0;
+  source.connect(node);
+  node.connect(silent);
+  silent.connect(context.destination);
+  const audio = state.audio = {stream, context, waiting: [], busy: false, level: 0};
+  const flush = async () => {
+    if (audio.busy || !audio.waiting.length || state.audio !== audio) return;
+    audio.busy = true;
+    const pieces = audio.waiting.splice(0);
+    const all = new Float32Array(pieces.reduce((count, piece) => count + piece.length, 0));
+    let at = 0;
+    for (const piece of pieces) { all.set(piece, at); at += piece.length; }
+    try {
+      await send("/audio?rate=" + context.sampleRate, all.buffer, "application/octet-stream");
+      state.sent.audio += all.length;
+    } catch (error) {
+      problem(error);
+    }
+    audio.busy = false;
+    flush();
+  };
+  node.port.onmessage = event => {
+    let peak = 0;
+    for (const sample of event.data) peak = Math.max(peak, Math.abs(sample));
+    audio.level = Math.max(audio.level * 0.85, peak);
+    audio.waiting.push(event.data);
+    flush();
+  };
+  if (context.state !== "running") await context.resume();
+  state.last.audio = `${context.sampleRate} Hz`;
+}
+
+// Motion and orientation: asked for in the tap itself, as Safari wants, and sent ten times a second.
+function askMotion() {
+  const asks = [];
+  if (typeof DeviceMotionEvent !== "undefined" && typeof DeviceMotionEvent.requestPermission === "function") asks.push(DeviceMotionEvent.requestPermission());
+  if (typeof DeviceOrientationEvent !== "undefined" && typeof DeviceOrientationEvent.requestPermission === "function") asks.push(DeviceOrientationEvent.requestPermission());
+  return Promise.all(asks);
+}
+
+const three = value => value && value.x !== null && value.x !== undefined ? [value.x, value.y, value.z] : null;
+
+async function startMotion(asked) {
+  const answers = await asked;
+  if (answers.some(answer => answer !== "granted")) throw new Error("Motion and orientation were not allowed; Settings, Apps, Safari has the switch.");
+  if (!state.running) return;
+  const motion = state.motion = {samples: [], orientation: null, absolute: false, timer: 0};
+  motion.oriented = event => {
+    if (event.alpha === null && event.beta === null) return;    // a browser without the sensor says so with one such event
+    if (event.type === "deviceorientationabsolute") motion.absolute = true;
+    else if (motion.absolute) return;
+    motion.orientation = event;
+  };
+  motion.moved = event => {
+    const o = motion.orientation;
+    const compass = o && typeof o.webkitCompassHeading === "number" && o.webkitCompassHeading >= 0 ? o.webkitCompassHeading : null;
+    motion.samples.push({t: event.timeStamp, o: o && o.alpha !== null && o.beta !== null ? [o.alpha, o.beta, o.gamma] : null, h: compass,
+                         a: three(event.acceleration), g: three(event.accelerationIncludingGravity)});
+    if (o && o.beta !== null) state.last.motion = `pitch ${Math.round(o.beta)}°, roll ${Math.round(o.gamma)}°${compass !== null ? `, heading ${Math.round(compass)}°` : ""}`;
+  };
+  addEventListener("deviceorientation", motion.oriented);
+  addEventListener("deviceorientationabsolute", motion.oriented);
+  addEventListener("devicemotion", motion.moved);
+  motion.timer = setInterval(async () => {
+    if (!motion.samples.length || motion.busy) return;
+    motion.busy = true;
+    const samples = motion.samples.splice(0);
+    try {
+      await send("/motion", JSON.stringify({samples, ios}), "application/json");
+      state.sent.motion += samples.length;
+    } catch (error) {
+      problem(error);
+    }
+    motion.busy = false;
+  }, 100);
+}
+
+// The position, as often as the phone has a new one.
+function startPosition() {
+  return new Promise((resolve, reject) => {
+    const watch = navigator.geolocation.watchPosition(async place => {
+      resolve();
+      const c = place.coords;
+      state.last.position = `${c.latitude.toFixed(5)}, ${c.longitude.toFixed(5)} ±${Math.round(c.accuracy)} m`;
+      try {
+        await send("/location", JSON.stringify({lat: c.latitude, lon: c.longitude, accuracy: c.accuracy, altitude: c.altitude, speed: c.speed, course: c.heading}), "application/json");
+        state.sent.position++;
+      } catch (error) {
+        problem(error);
+      }
+    }, error => reject(new Error("Position: " + error.message)), {enableHighAccuracy: true, maximumAge: 2000, timeout: 60000});
+    if (state.position) navigator.geolocation.clearWatch(state.position.watch);
+    state.position = {watch};
+  });
+}
+
+async function keepAwake() {
+  try { if (navigator.wakeLock) state.wake = await navigator.wakeLock.request("screen"); } catch (error) { /* the screen may sleep */ }
+}
+
+function start() {
+  if (!key) return problem("This address has no key: open the one that attrapp phone printed on the Mac.");
+  problem("");
+  state.running = true;
+  $("start").textContent = "Stop";
+  $("start").classList.add("running");
+  // Everything that must be asked for within the tap is asked for first, before anything waits.
+  const asked = $("motion").checked ? askMotion() : null;
+  const context = $("microphone").checked ? new AudioContext() : null;
+  if (context) context.resume().catch(() => {});                // iOS lets a context run only from within a tap
+  const jobs = [];
+  if (asked) jobs.push(startMotion(asked));
+  if (context) jobs.push(startMicrophone(context));
+  if ($("camera").checked) jobs.push(startCamera());
+  if ($("position").checked) jobs.push(startPosition());
+  for (const job of jobs) job.catch(problem);
+  keepAwake();
+}
+
+function stop() {
+  state.running = false;
+  $("start").textContent = "Start";
+  $("start").classList.remove("running");
+  if (state.camera) { state.camera.stop = true; state.camera.stream.getTracks().forEach(track => track.stop()); state.camera = null; $("video").hidden = true; }
+  if (state.audio) { state.audio.stream.getTracks().forEach(track => track.stop()); state.audio.context.close(); state.audio = null; }
+  if (state.motion) {
+    clearInterval(state.motion.timer);
+    removeEventListener("deviceorientation", state.motion.oriented);
+    removeEventListener("deviceorientationabsolute", state.motion.oriented);
+    removeEventListener("devicemotion", state.motion.moved);
+    state.motion = null;
+  }
+  if (state.position) { navigator.geolocation.clearWatch(state.position.watch); state.position = null; }
+  if (state.wake) { state.wake.release().catch(() => {}); state.wake = null; }
+}
+
+$("start").addEventListener("click", () => state.running ? stop() : start());
+$("facing").addEventListener("change", () => {
+  if (!state.camera) return;
+  state.camera.stop = true;
+  state.camera.stream.getTracks().forEach(track => track.stop());
+  state.camera = null;
+  startCamera().catch(problem);
+});
+document.addEventListener("visibilitychange", () => { if (!document.hidden && state.running) keepAwake(); });
+
+function taken(kind) {
+  const apps = state.taking[kind] || [];
+  return apps.length ? ` · <b>taken by ${apps.map(html).join(", ")}</b>` : "";
+}
+const html = text => String(text).replace(/[&<>"]/g, character => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[character]));
+
+setInterval(() => {
+  $("camera-status").innerHTML = state.camera ? `${state.sent.camera} pictures${state.last.camera ? ", " + state.last.camera : ""}` : "";
+  $("microphone-status").innerHTML = state.audio ? `${(state.sent.audio / state.audio.context.sampleRate).toFixed(1)} s sent at ${state.last.audio || ""}${taken("audio")}` : "";
+  $("level").style.width = state.audio ? `${Math.min(100, Math.round(Math.sqrt(state.audio.level) * 100))}%` : "0";
+  $("motion-status").innerHTML = state.motion ? `${html(state.last.motion || "waiting for the sensors")} · ${state.sent.motion} samples${taken("motion")}` : "";
+  $("position-status").innerHTML = state.position ? `${html(state.last.position || "waiting for a position")} · ${state.sent.position} sent` : "";
+}, 250);
+
+async function look() {
+  if (!key) return problem("This address has no key: open the one that attrapp phone printed on the Mac.");
+  try {
+    const response = await fetch("/status", {headers: {"X-Attrapp-Key": key}});
+    const answer = await response.json();
+    if (!response.ok) throw new Error(answer.problem || `The Mac answered ${response.status}.`);
+    heard(answer);
+  } catch (error) {
+    problem(error);
+  }
+}
+look();
+setInterval(() => { if (state.running) look(); }, 2000);
+</script>
+</body>
+</html>

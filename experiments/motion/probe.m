@@ -1,4 +1,5 @@
-// A tool that asks CoreMotion for everything an app can ask it, the ways an app asks (TODO T50). Run in a booted
+// A tool that asks CoreMotion for everything an app can ask it, the ways an app asks, and CoreLocation for the
+// compass (TODO T50). Run in a booted
 // device with `simctl spawn`, it says what the Simulator answers; run against the Simulator runtime with no device
 // and attrapp's motion library in it (experiments/motion_device.py `probe`), it is how the library is tried without
 // a boot.
@@ -6,14 +7,20 @@
 //   probe ask SECONDS       start every update, wait that long, print one line of JSON and end
 //   probe                   start every update, then for each line `ask SECONDS` on standard input, print one line
 //                           of JSON about those seconds; end at `quit` or at the end of the input. `headphones stop`
-//                           and `headphones start` stop and start the headphones' updates, and say so in a line
+//                           and `headphones start` stop and start the headphones' updates, and `compass stop` and
+//                           `compass start` the first compass's, and say so in a line; `field LATITUDE LONGITUDE
+//                           KILOMETRES YEAR` prints what the library's World Magnetic Model makes of that place
 //
 // The JSON has, for each kind: whether it is available, its authorization, how many samples came in the window, at
 // what interval, on which queue, the newest one, and how its timestamps stand to ProcessInfo's systemUptime. For AirPods
 // (CMHeadphoneMotionManager, started as an app starts it, with a delegate) also what the delegate was told, on which
-// queue, and the largest rotation rate about each axis in the window.
+// queue, and the largest rotation rate about each axis in the window. For the compass, three CLLocationManagers
+// started as apps start them, with a delegate: one with no filter, one with a filter of 10 degrees and one in landscape
+// left, how often each was told in the window, whether on the main thread, and the newest heading.
+#import <CoreLocation/CoreLocation.h>
 #import <CoreMotion/CoreMotion.h>
 #import <Foundation/Foundation.h>
+#include <dlfcn.h>
 
 static double Round(double value, double places) {
     double scale = pow(10, places);
@@ -91,6 +98,12 @@ static NSDictionary *DeviceMotionWords(CMDeviceMotion *motion) {
              @"sensorLocation": @(motion.sensorLocation)};
 }
 
+static NSDictionary *HeadingWords(CLHeading *heading) {
+    return @{@"magnetic": @(Round(heading.magneticHeading, 3)), @"true": @(Round(heading.trueHeading, 3)), @"accuracy": @(heading.headingAccuracy),
+             @"field": Vector(heading.x, heading.y, heading.z), @"lag": @(Round(-heading.timestamp.timeIntervalSinceNow, 3)),
+             @"class": NSStringFromClass(heading.class), @"description": heading.description};
+}
+
 static NSDictionary *PedometerWords(CMPedometerData *data) {
     return @{@"steps": data.numberOfSteps ?: NSNull.null, @"distance": data.distance ?: NSNull.null, @"up": data.floorsAscended ?: NSNull.null,
              @"down": data.floorsDescended ?: NSNull.null, @"pace": data.currentPace ?: NSNull.null, @"cadence": data.currentCadence ?: NSNull.null,
@@ -98,8 +111,10 @@ static NSDictionary *PedometerWords(CMPedometerData *data) {
              @"class": NSStringFromClass(data.class)};
 }
 
-@interface Asker : NSObject <CMHeadphoneMotionManagerDelegate>
+@interface Asker : NSObject <CMHeadphoneMotionManagerDelegate, CLLocationManagerDelegate>
 @property (nonatomic) CMMotionManager *pushed, *pulled;
+@property (nonatomic) CLLocationManager *compass, *coarse, *sideways;
+@property (nonatomic) NSMutableDictionary<NSString *, NSMutableDictionary *> *headings;
 @property (nonatomic) CMHeadphoneMotionManager *headphones;
 @property (nonatomic) NSMutableArray *headphoneEvents;
 @property (nonatomic) CMPedometer *pedometer;
@@ -135,6 +150,26 @@ static NSDictionary *PedometerWords(CMPedometerData *data) {
     @synchronized (self.headphoneEvents) {
         [self.headphoneEvents addObject:@{@"event": @"disconnected", @"onQueue": @(NSOperationQueue.currentQueue == self.queue)}];
     }
+}
+
+- (void)locationManager:(CLLocationManager *)manager didUpdateHeading:(CLHeading *)heading {
+    NSString *name = manager == self.compass ? @"compass" : manager == self.coarse ? @"coarse" : @"sideways";
+    @synchronized (self.headings) {
+        NSMutableDictionary *kept = self.headings[name];
+        kept[@"count"] = @([kept[@"count"] integerValue] + 1);
+        if (!NSThread.isMainThread) kept[@"offMain"] = @([kept[@"offMain"] integerValue] + 1);
+        kept[@"newest"] = heading;
+    }
+}
+
+- (CLLocationManager *)compassWithFilter:(CLLocationDegrees)filter orientation:(CLDeviceOrientation)orientation name:(NSString *)name {
+    CLLocationManager *manager = [CLLocationManager new];
+    manager.delegate = self;
+    manager.headingFilter = filter;
+    manager.headingOrientation = orientation;
+    self.headings[name] = [NSMutableDictionary dictionary];
+    [manager startUpdatingHeading];
+    return manager;
 }
 
 - (void)startHeadphones {
@@ -221,10 +256,17 @@ static NSDictionary *PedometerWords(CMPedometerData *data) {
     self.headphones = [CMHeadphoneMotionManager new];
     self.headphones.delegate = self;
     [self startHeadphones];
+    self.headings = [NSMutableDictionary dictionary];
+    self.compass = [self compassWithFilter:kCLHeadingFilterNone orientation:CLDeviceOrientationPortrait name:@"compass"];
+    self.coarse = [self compassWithFilter:10 orientation:CLDeviceOrientationPortrait name:@"coarse"];
+    self.sideways = [self compassWithFilter:kCLHeadingFilterNone orientation:CLDeviceOrientationLandscapeLeft name:@"sideways"];
 }
 
 - (NSDictionary *)ask:(double)seconds {
     for (Tally *tally in self.tallies.allValues) [tally said:^NSDictionary *(id newest) { return @{}; }];   // a new window
+    @synchronized (self.headings) {
+        for (NSMutableDictionary *kept in self.headings.allValues) [kept removeObjectsForKeys:@[@"count", @"offMain"]];
+    }
     @synchronized (self) {
         self.activityCount = 0;
         self.peak = 0;
@@ -314,6 +356,18 @@ static NSDictionary *PedometerWords(CMPedometerData *data) {
     }];
     late = dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
     said[@"activityQuery"] = late ? @"no answer in 5 s" : activities;
+    // The compass: each manager's window, and what the first's heading property says.
+    NSMutableDictionary *compass = [NSMutableDictionary dictionary];
+    @synchronized (self.headings) {
+        for (NSString *name in self.headings) {
+            NSMutableDictionary *kept = self.headings[name];
+            compass[name] = @{@"count": kept[@"count"] ?: @0, @"offMain": kept[@"offMain"] ?: @0,
+                              @"newest": kept[@"newest"] ? HeadingWords(kept[@"newest"]) : NSNull.null};
+        }
+    }
+    said[@"compass"] = compass;
+    said[@"compassAvailable"] = @(CLLocationManager.headingAvailable);
+    said[@"compassPulled"] = self.compass.heading ? HeadingWords(self.compass.heading) : NSNull.null;
     said[@"uptime"] = @(Round(NSProcessInfo.processInfo.systemUptime, 3));
     said[@"now"] = @(Round(NSDate.date.timeIntervalSince1970, 3));          // the process's own clock, which attrapp's may move
     said[@"seconds"] = @(seconds);
@@ -350,6 +404,23 @@ int main(int count, char **arguments) {
             if (!strncmp(line, "headphones start", 16)) {
                 [asker startHeadphones];
                 Print(@{@"headphones": @"started"});
+            }
+            if (!strncmp(line, "compass stop", 12)) {
+                [asker.compass stopUpdatingHeading];
+                Print(@{@"compass": @"stopped"});
+            }
+            if (!strncmp(line, "compass start", 13)) {
+                [asker.compass startUpdatingHeading];
+                Print(@{@"compass": @"started"});
+            }
+            double latitude, longitude, kilometres, year, field[4];
+            if (sscanf(line, "field %lf %lf %lf %lf", &latitude, &longitude, &kilometres, &year) == 4) {
+                BOOL (*made)(double, double, double, double, double *) = (BOOL (*)(double, double, double, double, double *))
+                    dlsym(RTLD_DEFAULT, "AttrappMotionFieldOfTheEarth");
+                if (made && made(latitude, longitude, kilometres, year, field))
+                    Print(@{@"field": @[@(field[0]), @(field[1]), @(field[2])], @"declination": @(field[3])});
+                else
+                    Print(@{@"field": NSNull.null, @"library": @(made != NULL)});
             }
         }
     }

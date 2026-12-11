@@ -32,7 +32,8 @@
 //
 // The motion: a pose (pitch and roll, degrees), a heading that turns at a rate, a gait (still, walk, run, cycle,
 // drive) whose cadence bounces the accelerometer and counts the pedometer's steps, a shake, a height that moves at a
-// rate, steps and floors added at a time, and a recording. The device's motion is the same for every app in it. Its
+// rate, steps and floors added at a time, a recording, and a real phone's motion as it moves ("live", from attrapp's
+// phone host; TODO T54). The device's motion is the same for every app in it. Its
 // times are the Mac's clock's, whatever clock attrapp gives the app (MacNow).
 //
 // Permission: Motion & Fitness is asked the way CoreMotion asks it, through its own TCC helper, before the pedometer,
@@ -51,6 +52,16 @@
 // the connection as the device's headphones are put on or taken off, and a sample every 1/25 s while they are on and
 // Motion & Fitness is allowed (25 Hz is what developers and studies report of AirPods; not measured here).
 //
+// The compass (CLLocationManager's heading), read in the runtime on 11 December 2026: it comes from locationd, which
+// has no magnetometer in a Simulator, so +headingAvailable says no and -startUpdatingHeading starts nothing that comes
+// back. On a phone locationd sends the manager's client an event, and -[CLLocationManager onClientEventHeading:], on
+// the manager's own silo (the run loop of the thread that made it), asks the client for the heading, makes a CLHeading
+// of it with -initWithClientHeading: and hands it to the delegate's locationManager:didUpdateHeading:. So the library
+// plays locationd's part from the motion: while one is set the heading is available, and the silo hands the delegate a
+// CLHeading made with that initializer whenever the heading has moved by the manager's headingFilter (each time, with
+// kCLHeadingFilterNone). True north is the magnetic heading and the declination where the manager was last told it is,
+// by the World Magnetic Model that CoreLocation carries for locationd.
+//
 // Not here: CMHeadphoneActivityManager, CMBatchedSensorManager, the private managers, and a phone's noise and biases:
 // the samples are exact.
 #import <CoreMotion/CoreMotion.h>
@@ -58,8 +69,13 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 #include <dlfcn.h>
+#include <mach-o/dyld.h>
+#include <netinet/in.h>
 #include <os/lock.h>
+#include <pthread.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 static void Say(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
 static void Say(NSString *format, ...) {
@@ -136,6 +152,109 @@ static AttrappRecording *ReadRecording(NSString *path) {
     return recording;
 }
 
+#pragma mark - A phone's motion, as it moves (TODO T54)
+
+// With "live": {"port": N} in the motion, the samples of a phone, which attrapp's phone host passes on
+// (experiments/phone_device.py): a link to 127.0.0.1:N, a first line asking for the motion, and then a line of JSON for
+// each sample, in the form of a recording's samples without their time. The newest stands for the phone's motion while
+// it is under a second old; after that the motion that is set answers again, as when the phone stops sending. One link
+// for the process, made again every second for as long as the motion asks for it.
+static os_unfair_lock LiveLock = OS_UNFAIR_LOCK_INIT;
+static int LivePort;                       // the port the motion names; 0 for none
+static BOOL LiveRunning;                   // whether the thread that reads it runs
+static NSDictionary *LiveSample;
+static double LiveAt;                      // systemUptime when it came
+
+static void Took(NSMutableData *pending) {
+    // The newest whole line, and nothing before it, since only the newest counts.
+    const char *bytes = pending.bytes;
+    NSInteger end = (NSInteger)pending.length - 1;
+    while (end >= 0 && bytes[end] != '\n') end--;
+    if (end < 0) return;
+    NSInteger start = end - 1;
+    while (start >= 0 && bytes[start] != '\n') start--;
+    NSData *line = [pending subdataWithRange:NSMakeRange((NSUInteger)(start + 1), (NSUInteger)(end - start - 1))];
+    [pending replaceBytesInRange:NSMakeRange(0, (NSUInteger)end + 1) withBytes:NULL length:0];
+    NSDictionary *sample = Dictionary(line.length ? [NSJSONSerialization JSONObjectWithData:line options:0 error:NULL] : nil);
+    if (!sample) return;
+    os_unfair_lock_lock(&LiveLock);
+    LiveSample = sample;
+    LiveAt = NSProcessInfo.processInfo.systemUptime;
+    os_unfair_lock_unlock(&LiveLock);
+}
+
+static int LiveAsked(void) {
+    os_unfair_lock_lock(&LiveLock);
+    int port = LivePort;
+    if (!port) LiveRunning = NO;
+    os_unfair_lock_unlock(&LiveLock);
+    return port;
+}
+
+static void *ReadLive(void *unused) {
+    int port;
+    while ((port = LiveAsked())) {
+        @autoreleasepool {
+            int link = socket(AF_INET, SOCK_STREAM, 0);
+            struct sockaddr_in address = {.sin_len = sizeof address, .sin_family = AF_INET, .sin_port = htons((uint16_t)port),
+                                          .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+            if (link >= 0 && connect(link, (struct sockaddr *)&address, sizeof address) == 0) {
+                int on = 1;
+                setsockopt(link, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
+                struct timeval wait = {1, 0};
+                setsockopt(link, SOL_SOCKET, SO_RCVTIMEO, &wait, sizeof wait);
+                NSMutableData *hello = [[NSJSONSerialization dataWithJSONObject:@{@"want": @"motion", @"pid": @(getpid()),
+                                                                                 @"app": NSBundle.mainBundle.bundleIdentifier ?: @"?"}
+                                                                       options:0 error:NULL] mutableCopy];
+                [hello appendBytes:"\n" length:1];
+                if (send(link, hello.bytes, hello.length, 0) == (ssize_t)hello.length) {
+                    Say(@"the phone's motion, from 127.0.0.1:%d", port);
+                    NSMutableData *pending = [NSMutableData data];
+                    char buffer[16384];
+                    while (LiveAsked() == port) {
+                        ssize_t got = recv(link, buffer, sizeof buffer, 0);
+                        if (got == 0 || (got < 0 && errno != EAGAIN && errno != EINTR)) break;
+                        if (got < 0) continue;
+                        [pending appendBytes:buffer length:(NSUInteger)got];
+                        Took(pending);
+                        if (pending.length > (1 << 20)) [pending setLength:0];
+                    }
+                    Say(@"the phone's motion ended");
+                }
+            }
+            if (link >= 0) close(link);
+        }
+        if (LiveAsked() == port) sleep(1);
+    }
+    return NULL;
+}
+
+// The port the motion names, from the thread that reads the motion; the reading thread is started when it is wanted.
+static void WantLive(int port) {
+    os_unfair_lock_lock(&LiveLock);
+    LivePort = port;
+    BOOL start = port && !LiveRunning;
+    if (start) LiveRunning = YES;
+    if (!port) LiveSample = nil;
+    os_unfair_lock_unlock(&LiveLock);
+    if (!start) return;
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, ReadLive, NULL) == 0) {
+        pthread_detach(thread);
+    } else {
+        os_unfair_lock_lock(&LiveLock);
+        LiveRunning = NO;
+        os_unfair_lock_unlock(&LiveLock);
+    }
+}
+
+static NSDictionary *LiveNow(void) {
+    os_unfair_lock_lock(&LiveLock);
+    NSDictionary *sample = LiveSample && NSProcessInfo.processInfo.systemUptime - LiveAt < 1.0 ? LiveSample : nil;
+    os_unfair_lock_unlock(&LiveLock);
+    return sample;
+}
+
 // What is set now. Looked at no more often than every 50 ms, however many streams ask.
 static NSDictionary *Motion(AttrappRecording **recording) {
     double now = NSProcessInfo.processInfo.systemUptime;
@@ -168,6 +287,7 @@ static NSDictionary *Motion(AttrappRecording **recording) {
             HeldRecording = ReadRecording(played);
             RecordingStamp = recordingStamp;
         }
+        WantLive((int)Number(Dictionary(Held[@"live"])[@"port"], 0));
     }
     NSDictionary *motion = Held;
     if (recording) *recording = HeldRecording;
@@ -328,7 +448,8 @@ static Moment MomentAt(double uptime) {
     NSDictionary *pose = Dictionary(motion[@"pose"]), *heading = Dictionary(motion[@"heading"]);
     double pitch = Number(pose[@"pitch"], 0) * M_PI / 180, roll = Number(pose[@"roll"], 0) * M_PI / 180;
     double turn = Number(heading[@"rate"], 0) * M_PI / 180;
-    moment.yaw = Number(heading[@"yaw"], 0) * M_PI / 180 + turn * MAX(epoch - Number(heading[@"at"], epoch), 0);
+    // With no heading the top points to magnetic north.
+    moment.yaw = Number(heading[@"yaw"], 270) * M_PI / 180 + turn * MAX(epoch - Number(heading[@"at"], epoch), 0);
     moment.height = HeightAt(motion, epoch);
     // The gait: one bounce of the body for each step, up and down along gravity, and a sway of the hips to the side and
     // about the vertical at half the cadence. A car hums and sways a little; a bicycle is pedalled at its cadence.
@@ -341,13 +462,13 @@ static Moment MomentAt(double uptime) {
     double envelope = shake && shaken >= 0 && shaken <= lasting ? sin(M_PI * shaken / lasting) : 0, w = 2 * M_PI * 5;
     moment.attitude = Times(Attitude(pitch, roll, moment.yaw + sway), AboutZ(envelope * 3.0 * sin(w * shaken) / w));
     Vector3 up = IntoPhone(moment.attitude, V(0, 0, 1));
-    Vector3 side = IntoPhone(moment.attitude, V(sin(moment.yaw), -cos(moment.yaw), 0));
+    Vector3 side = IntoPhone(moment.attitude, V(cos(moment.yaw), sin(moment.yaw), 0));     // the phone's x axis, level
     moment.rotation = Add(Scale(up, turn + swayRate), V(0, 0, envelope * 3.0 * cos(w * shaken)));
     moment.user = StrideAcceleration(stride, up, side);
     if (envelope > 0) moment.user = Add(moment.user, V(2.4 * envelope * sin(w * shaken), 0.4 * envelope * sin(2 * w * shaken), 0));
-    // A recording overrides whatever it has: an attitude (pitch, roll and yaw in degrees), the user's acceleration (g),
-    // the rotation rate (rad/s), the field (µT), the raw accelerometer (g) and a height (m).
-    NSDictionary *sample = SampleAt(recording, Dictionary(motion[@"play"]), epoch);
+    // A phone's sample, or else a recording's, overrides whatever it has: an attitude (pitch, roll and yaw in degrees),
+    // the user's acceleration (g), the rotation rate (rad/s), the field (µT), the raw accelerometer (g) and a height (m).
+    NSDictionary *sample = LiveNow() ?: SampleAt(recording, Dictionary(motion[@"play"]), epoch);
     Vector3 value;
     if (sample) {
         moment.fromRecording = YES;
@@ -387,7 +508,7 @@ static Moment HeadAt(double uptime) {
     double pitch = Number(pose[@"pitch"], 0) * M_PI / 180 + (nod ? swing : 0), roll = Number(pose[@"roll"], 0) * M_PI / 180;
     moment.yaw = body + Number(pose[@"yaw"], 0) * M_PI / 180 + stride.sway + (nod ? 0 : swing);
     moment.attitude = Attitude(pitch, roll, moment.yaw);
-    Vector3 up = IntoPhone(moment.attitude, V(0, 0, 1)), side = IntoPhone(moment.attitude, V(sin(body), -cos(body), 0));
+    Vector3 up = IntoPhone(moment.attitude, V(0, 0, 1)), side = IntoPhone(moment.attitude, V(cos(body), sin(body), 0));
     moment.rotation = Add(Scale(up, turn + stride.swayRate + (nod ? 0 : swingRate)), V(nod ? swingRate : 0, 0, 0));
     moment.user = StrideAcceleration(stride, up, side);
     moment.acceleration = Add(IntoPhone(moment.attitude, V(0, 0, -1)), moment.user);
@@ -446,6 +567,14 @@ static CMMagnetometerData *MakeField(Moment moment, double uptime) {
                                                            F(moment.field), uptime);
 }
 
+// The compass heading of a yaw: where the phone's top points, in degrees clockwise from magnetic north, from 0 up to
+// 360. The yaw is CoreMotion's, from magnetic north to the phone's x axis counter-clockwise, and the top is a quarter
+// turn on from the x axis, so a phone whose top points north has a yaw of -90 degrees.
+static double Compass(double yaw) {
+    double compass = fmod(270 - yaw * 180 / M_PI, 360);
+    return compass < 0 ? compass + 360 : compass;
+}
+
 // The attitude in a reference frame: in an arbitrary one the yaw starts at nought when the updates start.
 static CMDeviceMotion *MakeDeviceMotion(Moment moment, double uptime, CMAttitudeReferenceFrame frame, double yawBase) {
     BOOL north = frame == CMAttitudeReferenceFrameXMagneticNorthZVertical || frame == CMAttitudeReferenceFrameXTrueNorthZVertical;
@@ -458,8 +587,7 @@ static CMDeviceMotion *MakeDeviceMotion(Moment moment, double uptime, CMAttitude
     sample.magneticFieldCalibrationLevel = north ? 5 : 0;
     sample.doingYawCorrection = north;
     sample.isInitialized = true;
-    double compass = fmod(360 - moment.yaw * 180 / M_PI, 360);
-    sample.heading = north ? (float)(compass < 0 ? compass + 360 : compass) : -1;
+    sample.heading = north ? (float)Compass(moment.yaw) : -1;
     DeviceMotionInternal internal = {north ? 5 : -1, {0, 0, 0}, 0, 0};
     return ((id (*)(id, SEL, DeviceMotionSample, DeviceMotionInternal, double))objc_msgSend)(
         [CMDeviceMotion alloc], sel_registerName("initWithDeviceMotion:internal:timestamp:"), sample, internal, uptime);
@@ -1117,6 +1245,273 @@ static void AskedNobody(id self, SEL _cmd, BOOL allowingMac, void (^block)(void)
     if (then) dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), then);
 }
 
+#pragma mark - CLLocationManager's heading: locationd's compass
+
+// What -[CLHeading initWithClientHeading:] is handed, as CLHeadingInternal keeps it and CLHeading's getters and
+// -encodeWithCoder: read it (88 bytes): the field in microtesla, the magnetic and the true heading and their accuracy in
+// degrees, the time from the reference date, then 28 bytes of locationd's that CLHeading neither reads nor codes, and the
+// heading's mode.
+typedef struct {
+    double x, y, z;
+    double magneticHeading, trueHeading, accuracy;
+    double timestamp;
+    unsigned char unread[28];
+    int headingMode;
+} ClientHeading;
+_Static_assert(sizeof(ClientHeading) == 88, "CLHeading's client heading is 88 bytes");
+
+// A calibrated compass's accuracy, as the device motion's in a frame toward north: the motion's field is exact.
+static const double CompassAccuracy = 5;
+// How often the heading is looked at for a change (not measured on a phone).
+static const double CompassInterval = 1.0 / 25;
+
+// The World Magnetic Model that CoreLocation carries for locationd, Support/WMM.dat in its bundle (WMM-2025 in iOS
+// 27.2, in the text form NOAA publishes), read once: the Gauss coefficients to degree 12 in nanotesla at the model's
+// epoch, and how much each changes in a year.
+enum { ModelDegree = 12 };
+typedef struct {
+    double epoch;
+    double g[ModelDegree + 1][ModelDegree + 1], h[ModelDegree + 1][ModelDegree + 1];
+    double dg[ModelDegree + 1][ModelDegree + 1], dh[ModelDegree + 1][ModelDegree + 1];
+} MagneticModel;
+
+static const MagneticModel *Model(void) {
+    static MagneticModel model;
+    static BOOL read;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Class manager = objc_getClass("CLLocationManager");
+        NSString *path = [[NSBundle bundleForClass:manager].bundlePath stringByAppendingPathComponent:@"Support/WMM.dat"];
+        NSString *text = manager ? [NSString stringWithContentsOfFile:path encoding:NSASCIIStringEncoding error:NULL] : nil;
+        int coefficients = 0;
+        for (NSString *line in [text componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
+            int n, m;
+            double g, h, dg, dh;
+            if (!model.epoch) sscanf(line.UTF8String, "%lf", &model.epoch);
+            else if (sscanf(line.UTF8String, "%d %d %lf %lf %lf %lf", &n, &m, &g, &h, &dg, &dh) == 6 && n >= 1 && n <= ModelDegree && m >= 0 && m <= n) {
+                model.g[n][m] = g;
+                model.h[n][m] = h;
+                model.dg[n][m] = dg;
+                model.dh[n][m] = dh;
+                coefficients++;
+            }
+        }
+        read = model.epoch > 0 && coefficients == ModelDegree * (ModelDegree + 3) / 2;
+        Say(@"the World Magnetic Model of %.1f from %@: %@", model.epoch, path, read ? @"read" : @"not read; no true heading");
+    });
+    return read ? &model : NULL;
+}
+
+// The model's field at a geodetic latitude and longitude (degrees), a height above the ellipsoid (kilometres) and a
+// decimal year, by the equations of the WMM's report: the place in geocentric spherical coordinates, Schmidt's
+// semi-normalised Legendre functions by Gauss's recursion, the sums of the spherical harmonics, and the field turned
+// back into geodetic north, east and down. Into out: those three in nanotesla and the declination in degrees.
+static BOOL FieldOfTheEarth(double latitude, double longitude, double kilometres, double year, double out[4]) {
+    const MagneticModel *model = Model();
+    if (!model) return NO;
+    enum { N = ModelDegree };
+    const double a = 6378.137, flattening = 1 / 298.257223563, e2 = flattening * (2 - flattening), reference = 6371.2;
+    double phi = latitude * M_PI / 180, lambda = longitude * M_PI / 180;
+    double rc = a / sqrt(1 - e2 * sin(phi) * sin(phi));
+    double p = (rc + kilometres) * cos(phi), z = (rc * (1 - e2) + kilometres) * sin(phi);
+    double r = sqrt(p * p + z * z), geocentric = asin(z / r);
+    double c = sin(geocentric), s = cos(geocentric);            // the cosine and the sine of the colatitude
+    double P[N + 1][N + 1] = {{0}}, dP[N + 1][N + 1] = {{0}}, S[N + 1][N + 1] = {{0}};
+    P[0][0] = S[0][0] = 1;
+    for (int n = 1; n <= N; n++) {
+        S[n][0] = S[n - 1][0] * (2 * n - 1) / n;
+        for (int m = 0; m <= n; m++) {
+            if (m > 0) S[n][m] = S[n][m - 1] * sqrt((double)(n - m + 1) * (m == 1 ? 2 : 1) / (n + m));
+            if (n == m) {
+                P[n][m] = s * P[n - 1][m - 1];
+                dP[n][m] = s * dP[n - 1][m - 1] + c * P[n - 1][m - 1];
+            } else {
+                double k = n > 1 ? ((n - 1) * (n - 1) - m * m) / (double)((2 * n - 1) * (2 * n - 3)) : 0;
+                P[n][m] = c * P[n - 1][m] - (n > 1 ? k * P[n - 2][m] : 0);
+                dP[n][m] = c * dP[n - 1][m] - s * P[n - 1][m] - (n > 1 ? k * dP[n - 2][m] : 0);
+            }
+        }
+    }
+    double t = year - model->epoch, ratio = reference / r, power = ratio * ratio, radial = 0, south = 0, east = 0;
+    for (int n = 1; n <= N; n++) {
+        power *= ratio;
+        for (int m = 0; m <= n; m++) {
+            double g = (model->g[n][m] + t * model->dg[n][m]) * S[n][m], h = (model->h[n][m] + t * model->dh[n][m]) * S[n][m];
+            double cm = cos(m * lambda), sm = sin(m * lambda);
+            radial += power * (n + 1) * (g * cm + h * sm) * P[n][m];
+            south -= power * (g * cm + h * sm) * dP[n][m];
+            east += power * m * (g * sm - h * cm) * P[n][m];
+        }
+    }
+    if (s < 1e-10) return NO;                                    // at a pole east is nowhere
+    double north = -south, down = -radial, psi = geocentric - phi;
+    out[0] = north * cos(psi) - down * sin(psi);
+    out[1] = east / s;
+    out[2] = north * sin(psi) + down * cos(psi);
+    out[3] = atan2(out[1], out[0]) * 180 / M_PI;
+    return YES;
+}
+
+// For the probe: the model's field and declination at a place and time, as the WMM's published test values give them.
+__attribute__((visibility("default"))) BOOL AttrappMotionFieldOfTheEarth(double latitude, double longitude, double kilometres, double year,
+                                                                         double *out) {
+    return FieldOfTheEarth(latitude, longitude, kilometres, year, out);
+}
+
+// Where the manager was last told it is: CLLocationManagerInternal keeps the last location it handed on in fLocation,
+// a CLClientLocation (two ints, the coordinate, the horizontal accuracy, the altitude, …), whose horizontal accuracy is
+// negative while it has none. Its type is checked before it is read.
+static BOOL WhereTheManagerIs(id manager, double *latitude, double *longitude, double *metres) {
+    static const char *expected = "{?=\"padding1\"i\"suitability\"i\"coordinate\"{?=\"latitude\"d\"longitude\"d}\"horizontalAccuracy\"d\"altitude\"d";
+    id internal = IvarOf(manager, "_internal");
+    Ivar ivar = internal ? class_getInstanceVariable(object_getClass(internal), "fLocation") : NULL;
+    const char *type = ivar ? ivar_getTypeEncoding(ivar) : NULL;
+    if (!type || strncmp(type, expected, strlen(expected))) return NO;
+    const double *location = (const double *)((const char *)(__bridge void *)internal + ivar_getOffset(ivar) + 8);
+    if (location[2] < 0) return NO;
+    *latitude = location[0];
+    *longitude = location[1];
+    *metres = location[3];
+    return YES;
+}
+
+static id MakeHeading(Moment moment, double magnetic, double trueHeading) {
+    ClientHeading heading = {0};
+    heading.x = moment.field.x;
+    heading.y = moment.field.y;
+    heading.z = moment.field.z;
+    heading.magneticHeading = magnetic;
+    heading.trueHeading = trueHeading;
+    heading.accuracy = CompassAccuracy;
+    heading.timestamp = NSDate.date.timeIntervalSinceReferenceDate;    // the app's clock, as the library's other dates
+    return ((id (*)(id, SEL, ClientHeading))objc_msgSend)([objc_getClass("CLHeading") alloc], sel_registerName("initWithClientHeading:"), heading);
+}
+
+@interface AttrappCompass : NSObject
+@property (nonatomic, weak) id manager;
+@property (nonatomic) id silo;                   // the manager's CLSilo, which CoreLocation hands its events on
+@property (atomic) NSInteger round;              // which start the looks belong to: a stop or another start ends them
+@property (nonatomic) double last;               // the magnetic heading last handed on, or -1 before the first
+@property (atomic) id latest;                    // that CLHeading, which -heading answers
+@end
+
+@implementation AttrappCompass
+@end
+
+static const void *CompassKey = &CompassKey;
+static IMP HeadingAvailableAsked, InstanceHeadingAvailableAsked, HeadingAsked;
+
+static void LookAtTheHeading(AttrappCompass *compass, NSInteger round);
+
+// The next look, handed to the silo with -async:, as CoreLocation hands it its events, once the interval has passed;
+// one at a time, so that a silo whose thread is busy is not handed a heap of them. (CLRunLoopSilo's own
+// -afterInterval:async: sends -async: to its NSRunLoop, which has none, and ends the app.)
+static void LookAgain(AttrappCompass *compass, NSInteger round, double seconds) {
+    __weak AttrappCompass *weak = compass;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * NSEC_PER_SEC)), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        AttrappCompass *strong = weak;
+        if (!strong || round != strong.round) return;
+        void (^look)(void) = ^{ LookAtTheHeading(weak, round); };
+        SEL async = sel_registerName("async:");
+        if ([strong.silo respondsToSelector:async]) ((void (*)(id, SEL, id))objc_msgSend)(strong.silo, async, look);
+        else dispatch_async(dispatch_get_main_queue(), look);
+    });
+}
+
+// On the manager's silo: the heading now, referenced from the side of the phone that headingOrientation says is up
+// (portrait, upside down, landscape left with the phone's right side up, landscape right), handed on when it has
+// moved by the filter, then another look.
+static void LookAtTheHeading(AttrappCompass *compass, NSInteger round) {
+    id manager = compass.manager;
+    if (!manager || round != compass.round) return;
+    if (IsSet()) {
+        Moment moment = MomentAt(NSProcessInfo.processInfo.systemUptime);
+        int orientation = ((int (*)(id, SEL))objc_msgSend)(manager, sel_registerName("headingOrientation"));
+        double magnetic = fmod(Compass(moment.yaw) + (orientation == 2 ? 180 : orientation == 3 ? 90 : orientation == 4 ? 270 : 0), 360);
+        double filter = ((double (*)(id, SEL))objc_msgSend)(manager, sel_registerName("headingFilter"));
+        if (compass.last < 0 || filter <= 0 || fabs(remainder(magnetic - compass.last, 360)) >= filter) {
+            double latitude, longitude, metres, field[4], trueHeading = -1;
+            if (WhereTheManagerIs(manager, &latitude, &longitude, &metres)
+                && FieldOfTheEarth(latitude, longitude, metres / 1000, 1970 + MacNow() / (365.2425 * 86400), field))
+                trueHeading = fmod(magnetic + field[3] + 360, 360);
+            id heading = MakeHeading(moment, magnetic, trueHeading);
+            compass.last = magnetic;
+            compass.latest = heading;
+            id delegate = ((id (*)(id, SEL))objc_msgSend)(manager, sel_registerName("delegate"));
+            SEL told = sel_registerName("locationManager:didUpdateHeading:");
+            if ([delegate respondsToSelector:told]) ((void (*)(id, SEL, id, id))objc_msgSend)(delegate, told, manager, heading);
+        }
+    }
+    LookAgain(compass, round, CompassInterval);
+}
+
+// Each start begins a new round of looks, whose first hands on the heading as it is; a phone's first comes as soon.
+static void StartHeading(id self, SEL _cmd) {
+    AttrappCompass *compass;
+    @synchronized (self) {
+        compass = objc_getAssociatedObject(self, CompassKey);
+        if (!compass) {
+            compass = [AttrappCompass new];
+            compass.manager = self;
+            objc_setAssociatedObject(self, CompassKey, compass, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+    }
+    compass.silo = IvarOf(IvarOf(self, "_internal"), "fSilo");
+    compass.round += 1;
+    compass.last = -1;
+    LookAgain(compass, compass.round, 0);
+    Say(@"heading updates, looked at every %.3f s, filter %.1f, on %@", CompassInterval,
+        ((double (*)(id, SEL))objc_msgSend)(self, sel_registerName("headingFilter")), compass.silo ? NSStringFromClass([compass.silo class]) : @"the main queue");
+}
+
+static void StopHeading(id self, SEL _cmd) {
+    AttrappCompass *compass = objc_getAssociatedObject(self, CompassKey);
+    compass.round += 1;
+}
+
+// While a motion is set the library is the compass: the newest heading it handed on, or nil before the first.
+static id Heading(id self, SEL _cmd) {
+    if (IsSet()) return [objc_getAssociatedObject(self, CompassKey) latest];
+    return HeadingAsked ? ((id (*)(id, SEL))HeadingAsked)(self, _cmd) : nil;
+}
+
+static BOOL HeadingAvailable(id self, SEL _cmd) {
+    return IsSet() || (HeadingAvailableAsked && ((BOOL (*)(id, SEL))HeadingAvailableAsked)(self, _cmd));
+}
+
+static BOOL InstanceHeadingAvailable(id self, SEL _cmd) {
+    return IsSet() || (InstanceHeadingAvailableAsked && ((BOOL (*)(id, SEL))InstanceHeadingAvailableAsked)(self, _cmd));
+}
+
+static IMP Swap(Class target, const char *name, IMP replacement) {
+    Method method = class_getInstanceMethod(target, sel_registerName(name));
+    if (!method) {
+        Say(@"%s has no %s", class_getName(target), name);
+        return NULL;
+    }
+    return method_setImplementation(method, replacement);
+}
+
+// On the main thread, at the start or once CoreLocation is loaded, if the app did not link it.
+static BOOL CompassTaken;
+
+static void TakeTheCompass(void) {
+    Class manager = objc_getClass("CLLocationManager");
+    if (CompassTaken || !manager) return;
+    CompassTaken = YES;
+    HeadingAvailableAsked = Swap(object_getClass(manager), "headingAvailable", (IMP)HeadingAvailable);
+    InstanceHeadingAvailableAsked = Swap(manager, "headingAvailable", (IMP)InstanceHeadingAvailable);
+    HeadingAsked = Swap(manager, "heading", (IMP)Heading);
+    Swap(manager, "startUpdatingHeading", (IMP)StartHeading);
+    Swap(manager, "stopUpdatingHeading", (IMP)StopHeading);
+}
+
+static void ImageAdded(const struct mach_header *header, intptr_t slide) {
+    Dl_info info;
+    if (!CompassTaken && dladdr(header, &info) && info.dli_fname && strstr(info.dli_fname, "/CoreLocation.framework/"))
+        dispatch_async(dispatch_get_main_queue(), ^{ TakeTheCompass(); });
+}
+
 #pragma mark - Taking the classes
 
 static void Take(Class class, BOOL meta, NSString *name, IMP replacement) {
@@ -1197,6 +1592,9 @@ __attribute__((constructor)) static void TakeTheMotion(void) {
         Take(headphones, NO, name, (IMP)Streamed);
     const char *given = getenv("ATTRAPP_MOTION_PERMISSION");
     if (given && *given) Take(NSClassFromString(@"CMMotionUtils"), YES, @"tccServiceMotionAccessAllowingMac:block:", (IMP)AskedNobody);
+
+    TakeTheCompass();
+    if (!CompassTaken) _dyld_register_func_for_add_image(ImageAdded);
 
     Say(@"in %@: motion from %@, %@", NSBundle.mainBundle.bundleIdentifier ?: NSProcessInfo.processInfo.processName, Folder(),
         IsSet() ? @"set" : @"none set yet");

@@ -1,3 +1,4 @@
+import CoreLocation
 import CoreMotion
 import OSLog
 import SwiftUI
@@ -6,8 +7,8 @@ import UIKit
 // What an app is told of the phone's motion, written as apps ask: every CMMotionManager update with a handler on a
 // queue of its own, the pedometer since the app opened, the relative altitude, the activity, shakes through the
 // window's motionEnded, the way SwiftUI apps catch them, and the head's motion from AirPods with a delegate that is told
-// when they connect. Nothing is checked for availability first, as many apps do
-// not; what each class says of it is shown. Each change is in the log, and twice a second in Documents/moves.json for
+// when they connect, and the compass from CoreLocation, with the place when the app may know it. Nothing is checked
+// for availability first, as many apps do not; what each class says of it is shown. Each change is in the log, and twice a second in Documents/moves.json for
 // experiments/motion_device.py.
 @main
 struct MovesApp: App {
@@ -52,6 +53,26 @@ final class HeadListener: NSObject, CMHeadphoneMotionManagerDelegate {
     func headphoneMotionManagerDidDisconnect(_ manager: CMHeadphoneMotionManager) { changed(false) }
 }
 
+// CLLocationManager's delegate, told on the main thread, where the manager was made: the heading, and the place, which
+// the heading's true north needs. Updates of the place start once the app may have them; it asks for nothing, and the
+// journeys give it the location before it opens, as a test's setup gives a permission.
+final class CompassListener: NSObject, CLLocationManagerDelegate {
+    var turned: (CLHeading) -> Void = { _ in }
+    var placed: (CLLocation) -> Void = { _ in }
+
+    func locationManager(_ manager: CLLocationManager, didUpdateHeading newHeading: CLHeading) { turned(newHeading) }
+
+    func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+        if let last = locations.last { placed(last) }
+    }
+
+    func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {}
+
+    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        if [.authorizedWhenInUse, .authorizedAlways].contains(manager.authorizationStatus) { manager.startUpdatingLocation() }
+    }
+}
+
 final class Moves: ObservableObject {
     private let log = Logger(subsystem: "dev.scratch.simulacrum.moves", category: "motion")
     private let manager = CMMotionManager()
@@ -60,13 +81,15 @@ final class Moves: ObservableObject {
     private let activities = CMMotionActivityManager()
     private let headphones = CMHeadphoneMotionManager()
     private let listener = HeadListener()
+    private let compass = CLLocationManager()
+    private let compassListener = CompassListener()
     private let queue = OperationQueue()
     private let opened = Date()
     private let lock = NSLock()
 
     // What came, kept by the handlers on their queue and read by the timer on the main queue.
     private var counts = ["accelerometer": 0, "gyro": 0, "magnetometer": 0, "deviceMotion": 0, "pedometer": 0, "altitude": 0, "activity": 0,
-                          "headphones": 0]
+                          "headphones": 0, "heading": 0]
     private var head: CMDeviceMotion?
     private var headConnected = false
     private var headEvents: [String] = []
@@ -81,6 +104,8 @@ final class Moves: ObservableObject {
     private var activity: CMMotionActivity?
     private var lastTimestamp = 0.0
     private var shakes = 0
+    private var heading: CLHeading?
+    private var place: CLLocation?
     private var timer: Timer?
 
     @Published var available = "available: …"
@@ -94,6 +119,7 @@ final class Moves: ObservableObject {
     @Published var shaken = "shakes: 0"
     @Published var permission = "motion permission: …"
     @Published var headWords = "head: …"
+    @Published var compassWords = "compass: …"
 
     init() {
         queue.name = "moves"
@@ -150,6 +176,10 @@ final class Moves: ObservableObject {
             guard let self, let data else { return }
             self.took("headphones", nil) { self.head = data }
         }
+        compassListener.turned = { [weak self] heading in self?.took("heading", nil) { self?.heading = heading } }
+        compassListener.placed = { [weak self] place in self?.took("place", nil) { self?.place = place } }
+        compass.delegate = compassListener
+        compass.startUpdatingHeading()
         NotificationCenter.default.addObserver(forName: .shaken, object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
             self.lock.lock()
@@ -174,7 +204,7 @@ final class Moves: ObservableObject {
         lock.lock()
         let counts = counts, acceleration = acceleration, rotation = rotation, field = field, motion = motion, walked = walked,
             walkedError = walkedError, altitude = altitude, activity = activity, shakes = shakes, peak = peak, lastTimestamp = lastTimestamp,
-            head = head, headConnected = headConnected, headEvents = headEvents
+            head = head, headConnected = headConnected, headEvents = headEvents, heading = heading, place = place
         self.peak = 0
         lock.unlock()
 
@@ -256,6 +286,20 @@ final class Moves: ObservableObject {
             headWords = headphones.isDeviceMotionAvailable ? "head: no AirPods connected" : "head: not available"
         }
         now["headphones"] = heard
+        let headingAvailable = CLLocationManager.headingAvailable()
+        var pointed: [String: Any] = ["available": headingAvailable, "count": counts["heading"] ?? 0]
+        if let h = heading {
+            pointed["magnetic"] = rounded(h.magneticHeading, 2)
+            pointed["true"] = rounded(h.trueHeading, 2)
+            pointed["accuracy"] = h.headingAccuracy
+            pointed["field"] = triple(h.x, h.y, h.z)
+            let north = h.trueHeading >= 0 ? String(format: "%.0f° true", h.trueHeading) : "no true heading"
+            compassWords = String(format: "compass: %.0f° magnetic, %@", h.magneticHeading, north)
+        } else {
+            compassWords = headingAvailable ? "compass: no heading yet" : "compass: not available"
+        }
+        if let p = place { pointed["place"] = [rounded(p.coordinate.latitude, 4), rounded(p.coordinate.longitude, 4), rounded(p.altitude, 1)] }
+        now["compass"] = pointed
         let status = ["not determined", "restricted", "denied", "authorized"][min(CMPedometer.authorizationStatus().rawValue, 3)]
         permission = "motion permission: \(status)"
         now["permission"] = status
@@ -285,6 +329,7 @@ struct ContentView: View {
             Text(moves.moving).accessibilityIdentifier("activity")
             Text(moves.shaken).accessibilityIdentifier("shakes")
             Text(moves.headWords).accessibilityIdentifier("head")
+            Text(moves.compassWords).accessibilityIdentifier("compass")
             Text(moves.permission).font(.footnote).accessibilityIdentifier("permission")
             Spacer()
         }

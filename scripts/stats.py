@@ -184,3 +184,45 @@ def status():
                 lastReport=json.loads(kept[-1].read_text()) if kept else None,
                 next="`attrapp health --report` prints what the next report would hold. `attrapp settings stats.send true` sends one a week, "
                      "`false` stops it; `attrapp stats --send` sends one now.")
+
+
+def collector():
+    """collector/deploy.py, which reads the collector's database with the account's API token, loaded from this copy."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("collector_deploy", settings.ROOT / "collector/deploy.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def collected(days=30):
+    """What every Mac sent in the last `days` days, for the project's maintainer (`attrapp stats` at a terminal): the
+    newest report of each installation, how many came each day, and the first day each installation sent one, read
+    from the collector's database with the account's API token. None where the login Keychain keeps no token, as on
+    every Mac but the maintainer's: only the Keychain is asked, never CLOUDFLARE_API_TOKEN, which a Mac may have for an
+    account of its own. {"error": …} where the collector could not be read."""
+    try:
+        deploy = collector()
+        token, account = deploy.keychain("cloudflare-token"), deploy.keychain("cloudflare-account")
+    except (OSError, ImportError, subprocess.SubprocessError):
+        return None
+    if not (token and account):
+        return None
+    now = time.time()
+    since = time.strftime("%Y-%m-%d", time.gmtime(now - days * 86400))      # the collector's days are UTC's
+    try:
+        newest, counted, firsts = deploy.query(deploy.Cloudflare(token, account),
+                                               "SELECT day, body FROM reports JOIN (SELECT installation, MAX(day) AS day FROM reports "
+                                               f"WHERE day > '{since}' GROUP BY installation) USING (installation, day); "
+                                               f"SELECT day, COUNT(*) AS n FROM reports WHERE day > '{since}' GROUP BY day; "
+                                               "SELECT installation, MIN(day) AS day FROM reports GROUP BY installation")
+    except (deploy.Stopped, OSError, subprocess.SubprocessError, ValueError) as error:
+        return dict(days=days, error=str(error)[:300])
+    reports = []
+    for row in newest or ():
+        try:
+            reports.append(dict(day=row["day"], report=json.loads(row["body"])))
+        except (KeyError, TypeError, ValueError):
+            continue
+    return dict(days=days, today=time.strftime("%Y-%m-%d", time.gmtime(now)), reports=reports,
+                perDay={row["day"]: row["n"] for row in counted or ()}, first={row["installation"]: row["day"] for row in firsts or ()})

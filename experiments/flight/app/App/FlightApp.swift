@@ -21,10 +21,11 @@ import UserNotifications
 // notifications, and each notification it is told of in front is written down too, and once it is active, if it may
 // know the motion, the activity, how long it had gone on and the steps of the half minute before, and if it may listen
 // with attrapp's audio in it, the level and the pitch of a second of the microphone, and whether it can read NFC and
-// what the tag near it holds; each activity it is told after, and what Listen hears and Read reads when tapped, are
-// written down with their times, and so is each QR code its back camera reads, when it is opened with -camera YES and
-// attrapp's camera gives it pictures, and what a heart-rate strap tells it, when it is opened with -bluetooth YES and
-// attrapp's Bluetooth has a host that plays one. All of it goes into
+// what the tag near it holds; each activity it is told after, what Listen hears and Read reads when tapped, and how
+// each NFC session ended, are written down with their times, and so is each QR code its back camera reads, when it is
+// opened with -camera YES and attrapp's camera gives it pictures, and what a heart-rate strap tells it, when it is
+// opened with -bluetooth YES and attrapp's Bluetooth has a host that plays one, and each change of the photo library's
+// answer and of how many pictures it may see, when it is opened with -photos YES. All of it goes into
 // Documents/flight.json after every change, and into flight-PID.json for each of its processes, with where each
 // control is on the screen, from 0 to 1 as the hardware has it, and the keyboard while it shows, which
 // flight_device.py reads from the Mac: it touches the controls there while a flight is recorded, and compares what
@@ -174,7 +175,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 }
 
 final class FlightController: UIViewController, CLLocationManagerDelegate, UNUserNotificationCenterDelegate,
-                              AVCaptureMetadataOutputObjectsDelegate {
+                              AVCaptureMetadataOutputObjectsDelegate, PHPhotoLibraryChangeObserver {
     private let base = UserDefaults.standard.string(forKey: "base") ?? "http://127.0.0.1:5900"
     private let launched = Date()
     // The stand-ins' libraries it was opened with, which the device's home screen put into it before it ran.
@@ -223,10 +224,15 @@ final class FlightController: UIViewController, CLLocationManagerDelegate, UNUse
     private var activities = [[Any]]()                 // each activity it was told, in turn: seconds of uptime, its name
     private var hearings = [[Double]]()                // each time Listen was tapped: seconds of uptime, the level, the pitch
     private var reads = [[Any]]()                      // each tag read after Read was tapped: seconds of uptime, its records
+    private var sessionEnds = [[Any]]()                // each NFC session's end, in turn: seconds of uptime, NFCError's code
     private let capture = AVCaptureSession()           // the back camera, when it was opened with -camera YES
     private var codes = [[Any]]()                      // each code it read that differs from the one before: seconds of uptime, its text
     private var strap: Strap?                          // a heart-rate strap, when it was opened with -bluetooth YES
     private var bluetooth = [[Any]]()                  // what the strap's central was told, in turn: seconds of uptime, what, its value
+    private var photos = [[Any]]()                     // each change, when opened with -photos YES: seconds of uptime, the photo
+                                                       // library's PHAuthorizationStatus, how many pictures it may see (-1: none)
+    private var pictures = -1                          // how many it may see, counted when it may first and at each change
+    private var watchingPhotos = false
     private let readAgain = UIButton(type: .system)
     private let listenAgain = UIButton(type: .system)
 
@@ -275,6 +281,11 @@ final class FlightController: UIViewController, CLLocationManagerDelegate, UNUse
                 self?.bluetooth.append([Self.uptime(), what, value])
                 self?.save()
             }
+        }
+        if UserDefaults.standard.bool(forKey: "photos") {
+            // Nothing tells an app that `simctl privacy` changed its answer, so it is looked at four times a second.
+            Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in self?.lookAtPhotos(again: false) }
+            lookAtPhotos(again: false)
         }
         registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (controller: FlightController, _: UITraitCollection) in
             controller.toldAppearance()
@@ -520,6 +531,7 @@ final class FlightController: UIViewController, CLLocationManagerDelegate, UNUse
                 if let records { then(records) }
                 if let code {
                     self.read["ended"] = self.read["ended"] ?? code
+                    self.sessionEnds.append([Self.uptime(), code])
                     self.reading = nil
                 }
                 self.save()
@@ -581,6 +593,25 @@ final class FlightController: UIViewController, CLLocationManagerDelegate, UNUse
 
     private static func uptime() -> Double {
         (ProcessInfo.processInfo.systemUptime * 1000).rounded() / 1000
+    }
+
+    // The photo library's answer and the pictures it lets the app see, which are counted again when the library tells
+    // the app they changed, as `simctl addmedia` changes them.
+    private func lookAtPhotos(again: Bool) {
+        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        let may = status == .authorized || status == .limited
+        if may && !watchingPhotos {
+            watchingPhotos = true
+            PHPhotoLibrary.shared().register(self)
+        }
+        pictures = !may ? -1 : again || pictures < 0 ? PHAsset.fetchAssets(with: .image, options: nil).count : pictures
+        if let last = photos.last, last[1] as? Int == status.rawValue, last[2] as? Int == pictures { return }
+        photos.append([Self.uptime(), status.rawValue, pictures])
+        save()
+    }
+
+    func photoLibraryDidChange(_ changeInstance: PHChange) {
+        DispatchQueue.main.async { [weak self] in self?.lookAtPhotos(again: true) }
     }
 
     private func showPower() {
@@ -672,7 +703,7 @@ final class FlightController: UIViewController, CLLocationManagerDelegate, UNUse
             "allowed": allowed.map { $0 as Any } ?? NSNull(), "notifications": notifications,
             "notifying": notifying.map { $0 as Any } ?? NSNull(),
             "pinches": pinches, "walk": walk, "heard": heard, "read": read, "activities": activities, "hearings": hearings, "reads": reads,
-            "codes": codes, "bluetooth": bluetooth,
+            "codes": codes, "bluetooth": bluetooth, "sessionEnds": sessionEnds, "photos": photos,
         ]
         guard let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first,
               let data = try? JSONSerialization.data(withJSONObject: said, options: [.sortedKeys]) else { return }

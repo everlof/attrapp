@@ -1,6 +1,7 @@
 """The recorder (recorder.py): CoreSimulator's lines followed to who asked and why, a device made around the stand-in made
 light, its log followed across its turning over, and what health says of it. Nothing here runs the Mac's tools or asks a
 process of the Mac's: the lines and processes are given, the device's files are written here."""
+import contextlib
 import json
 import os
 import pathlib
@@ -161,6 +162,47 @@ class Following(unittest.TestCase):
         self.assertEqual(len(self.written), 2)
         self.assertTrue(all(entry["ambiguous"] for entry in self.written))
         self.assertEqual(self.lightened, [])
+
+    def restarted(self):
+        """A recorder started again from what this one kept with its place in the state file."""
+        kept = json.loads(json.dumps(self.recorder.pending()))
+        self.recorder = recorder.Recorder(write=self.written.append, ask=self.ask, calls=lambda: self.calls, light=self.light)
+        self.assertTrue(self.recorder.resume(kept))
+
+    def test_a_create_begun_before_a_restart_keeps_its_maker_and_its_maker_s_choice(self):
+        # The place was kept without the requests it waited on (review of 10 December): a restart between the lines lost the
+        # create, or made the device light at simctl.light's level over its maker's ATTRAPP_LIGHT=off.
+        import light_device
+        self.came = dict(self.came, ATTRAPP_LIGHT="off")
+        for before, after in (((SENT,), (ASKED, ADDED)), ((SENT, ASKED), (ADDED,))):
+            self.written.clear()
+            self.feed(*before)
+            self.restarted()
+            self.recorder.light = recorder.lighten
+            with mock.patch.object(light_device, "SIMULATORS", pathlib.Path(SET)), mock.patch.object(light_device, "apply") as apply:
+                self.feed(*after)
+            [record] = self.written
+            self.assertEqual((record["device"], record["by"], record["pid"], record["ATTRAPP_LIGHT"], record["why"]),
+                             (UDID, "com.apple.CoreSimulator.simctl", 501, "off", "app"))
+            self.assertEqual(record["light"], dict(left="its maker had ATTRAPP_LIGHT=off"))
+            apply.assert_not_called()
+        self.assertEqual(self.asked, [501, 501])                  # the maker was asked once for each, before the restart
+
+    def test_a_shutdown_and_a_name_seen_before_a_restart_are_written_down_after_it(self):
+        self.feed(SENT, ASKED, ADDED, PEER.format(peer="CoreDeviceService[8308]", action="device_shutdown"))
+        self.written.clear()
+        self.restarted()
+        self.feed(SERVICE_SHUTDOWN)
+        self.recorder.settle(time.time() + recorder.PEER_WAIT)
+        self.feed(DELETED)
+        self.assertEqual([(record["event"], record["name"], record.get("by")) for record in self.written],
+                         [("shutdown", "Hints", "CoreDeviceService"), ("delete", "Hints", None)])
+
+    def test_what_a_recorder_before_10_december_kept_or_a_broken_file_starts_with_nothing(self):
+        for kept in (None, {}, dict(sent="no", requested=[], peers=[], own=[], names={}), dict(sent=[dict(at=1)], requested=[], peers=[], own=[], names={})):
+            fresh = recorder.Recorder(write=self.written.append)
+            self.assertFalse(fresh.resume(kept))
+            self.assertEqual((fresh.sent, fresh.requested, fresh.peers, fresh.own, fresh.names), ([], [], [], [], {}))
 
 
 class Privacy(unittest.TestCase):
@@ -376,7 +418,7 @@ class Ending(unittest.TestCase):
     """launchd ends the recorder with SIGTERM: where it was is kept when every line it read was followed, else the last
     beat's place stands, so that a line is read twice rather than lost."""
 
-    def ended(self, raising_on):
+    def ended(self, raising_on, state={}):
         kept, lines = [], [b"one", b"two"]
 
         class Tail:
@@ -396,7 +438,8 @@ class Ending(unittest.TestCase):
 
         line = mock.Mock(side_effect=SystemExit(0)) if raising_on == "line" else mock.Mock()
         with mock.patch.object(recorder, "Tail", Tail), mock.patch.object(recorder, "keep", side_effect=kept.append), \
-                mock.patch.object(recorder, "state", return_value={}), mock.patch.object(recorder, "sources", return_value=[]), \
+                (mock.patch.object(recorder, "state", return_value=state) if state is not None else contextlib.nullcontext()), \
+                mock.patch.object(recorder, "sources", return_value=[]), \
                 mock.patch.object(recorder, "KEYS", [b"o"]), mock.patch.object(recorder.Recorder, "line", line), \
                 mock.patch.object(recorder.signal, "signal") as handler, mock.patch.dict("sys.modules", {"shared_device": None}):
             with self.assertRaises(SystemExit):
@@ -407,6 +450,15 @@ class Ending(unittest.TestCase):
     def test_where_it_was_is_kept_when_every_line_read_was_followed(self):
         kept = self.ended("wait")
         self.assertEqual((kept[-1]["inode"], kept[-1]["offset"], kept[-1]["lines"]), (7, 42, 2))
+        self.assertEqual(kept[-1]["pending"], recorder.Recorder().pending())      # with what it waits on, here nothing
+
+    def test_it_begins_with_what_the_one_before_it_waited_on(self):
+        waited = dict(sent=[], requested=[dict(at=time.time(), stamp="Dec  9 15:23:42", name="Hints", model="m", runtime="r", ambiguous=False)],
+                      peers=[], own=[], names={UDID: "Hints"})
+        with mock.patch.object(recorder.Recorder, "resume", autospec=True) as resume:
+            with mock.patch.object(recorder, "state", return_value=dict(inode=7, offset=42, pending=waited)):
+                self.ended("wait", state=None)
+        self.assertEqual(resume.call_args.args[1], waited)
 
     def test_the_last_beats_place_stands_when_it_was_ended_in_the_middle_of_its_lines(self):
         self.assertEqual(self.ended("line"), [])                  # nothing past what the last beat kept

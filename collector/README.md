@@ -78,7 +78,12 @@ webhook. A test report is posted only as its installation's first of the day. To
 python3 collector/deploy.py --sql "SELECT day, installation, version FROM reports ORDER BY day DESC LIMIT 20"
 python3 collector/deploy.py --bundles                 # the bundles kept now
 python3 collector/deploy.py --bundle K7QM-2XPB        # one of them, onto the Desktop, or --to FOLDER
+attrapp stats                                         # at a terminal: this Mac, and every Mac's newest report
 ```
+
+`attrapp stats` draws every Mac's part, the newest report of each installation in the last 30 days, only where the
+login Keychain holds the token: it never reads `CLOUDFLARE_API_TOKEN`, which a developer's Mac may have for an account
+of its own.
 
 ## Changing it
 

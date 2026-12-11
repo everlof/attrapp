@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """The phone's motion for an app in a Simulator, which has no motion sensors: the accelerometer, the gyroscope, the
-magnetometer, the attitude, steps, floors, height and the activity, a shake, and AirPods' head motion (TODO T50).
+magnetometer, the attitude, steps, floors, height and the activity, a shake, AirPods' head motion, and the compass
+that CoreLocation's heading comes from (TODO T50).
 
     motion_device.py build LABEL            attrapp's motion library (experiments/motion/attrapp-motion.m) and the probe
                                             tool, built for the iOS Simulator, into build/motion-LABEL. Boots nothing
@@ -8,7 +9,8 @@ magnetometer, the attitude, steps, floors, height and the activity, a shake, and
                                             what it is now; with no WHAT it only says. WHAT is any of, in turn:
                                               flat                 the phone lying face up
                                               tilt PITCH [ROLL]    degrees: pitch lifts its top edge, roll its left edge
-                                              heading DEGREES      the compass heading its top points to
+                                              heading DEGREES      the compass heading its top points to, from
+                                                                   magnetic north, CoreMotion's and CoreLocation's
                                               turn DPS             turning about the vertical, degrees a second,
                                                                    counter-clockwise seen from above; turn 0 stops
                                               walk [--pace SPM]    walking, at SPM steps a minute (110); and so
@@ -47,16 +49,18 @@ magnetometer, the attitude, steps, floors, height and the activity, a shake, and
                                             home-screen process puts build LIBRARY's library into it, and change the
                                             motion a step at a time. What the app said after each step, a picture and
                                             the device's weight go to evidence/LABEL; the device is shut down again
-    motion_device.py tests LABEL FIXTURE    boot the same device, give the app Motion & Fitness, tilt the phone and set
-                                            it walking, and let `xcodebuild` run the app's UI test, which expects that
-                                            motion; into evidence/LABEL, the device shut down again
+    motion_device.py tests LABEL FIXTURE    boot the same device, give the app Motion & Fitness and the location, tilt
+                                            the phone, turn it to 120 degrees and set it walking, and let `xcodebuild`
+                                            run the app's UI test, which expects that motion; into evidence/LABEL, the
+                                            device shut down again
 
 What a Simulator answers without the library, read in CoreMotion's code and measured on 8 December 2026 (motion-1):
 every sensor and every class unavailable, decided in the app's own process from MobileGestalt's IsSimulator, so that
 nothing in the device can change it; the pedometer, the activity and the altimeter ask for Motion & Fitness and then
 answer error 104 (CMErrorMotionActivityNotAvailable). A shake is UIKit's own: the Simulator's UIKit listens for the
 Darwin notification com.apple.UIKit.SimulatorShake, which Simulator.app's menu item posts, and hands the app in front
-motionBegan and motionEnded(.motionShake). `shake` posts it with the device's own notifyutil.
+motionBegan and motionEnded(.motionShake). `shake` posts it with the device's own notifyutil. CoreLocation's compass
+comes from locationd, which has no magnetometer in a Simulator: +headingAvailable says no and no heading comes.
 
 The motion is a file in the device, Library/attrapp/motion/motion.json under its data folder, written in one move and
 read again by the library whenever it has changed. Its times are seconds since 1970; its angles degrees.
@@ -110,7 +114,8 @@ def build(label):
     folder.mkdir(parents=True)                       # a label is used once
     made = subprocess.run(CLANG + ["-dynamiclib", str(HERE / "motion" / "attrapp-motion.m"), "-o", str(folder / LIBRARY)],
                           capture_output=True, text=True, timeout=600)
-    tool = subprocess.run(CLANG + [str(HERE / "motion" / "probe.m"), "-o", str(folder / "probe")], capture_output=True, text=True, timeout=600)
+    tool = subprocess.run(CLANG + ["-framework", "CoreLocation", str(HERE / "motion" / "probe.m"), "-o", str(folder / "probe")], capture_output=True,
+                          text=True, timeout=600)
     (folder / "build.txt").write_text(made.stdout + made.stderr + tool.stdout + tool.stderr)
     say(f"clang exited {made.returncode} for the library and {tool.returncode} for the probe; build/motion-{label}")
     return made.returncode or tool.returncode
@@ -295,8 +300,9 @@ def walked(motion, start, end):
 
 
 def fresh(at):
+    """A motion that starts still, lying flat with its top to magnetic north."""
     still = dict(kind="still", cadence=0, stride=0.0, since=at)
-    return dict(version=1, began=at, pose=dict(pitch=0.0, roll=0.0), heading=dict(yaw=0.0, rate=0.0, at=at), gait=still, history=[still],
+    return dict(version=1, began=at, pose=dict(pitch=0.0, roll=0.0), heading=dict(yaw=270.0, rate=0.0, at=at), gait=still, history=[still],
                 height={"from": 0.0, "to": 0.0, "at": at, "rate": LIFT}, ground=0.0, events=[])
 
 
@@ -312,8 +318,9 @@ def apply(motion, step, at, home=None):
     if what == "pose":
         motion["pose"] = dict(pitch=value[0], roll=value[1])
     elif what == "heading":
-        # The compass heading is clockwise from north, the yaw counter-clockwise.
-        motion["heading"] = dict(yaw=(360 - value) % 360, rate=motion.get("heading", {}).get("rate", 0.0), at=at)
+        # The compass heading is where the top points, clockwise from north; the yaw is CoreMotion's, counter-clockwise
+        # from north to the phone's x axis, a quarter turn back from the top.
+        motion["heading"] = dict(yaw=(270 - value) % 360, rate=motion.get("heading", {}).get("rate", 0.0), at=at)
     elif what == "turn":
         motion["heading"] = dict(yaw=yaw_at(motion, at), rate=value, at=at)
     elif what == "gait":
@@ -388,7 +395,7 @@ def describe(motion, at):
         return dict(motion="none: CoreMotion answers as in any Simulator, every sensor unavailable")
     gait = motion.get("gait") or {}
     heading = motion.get("heading") or {}
-    said = dict(pose=motion.get("pose"), heading=round((360 - yaw_at(motion, at)) % 360, 1),
+    said = dict(pose=motion.get("pose"), heading=round((270 - yaw_at(motion, at)) % 360, 1),
                 turning=heading.get("rate", 0), gait=gait.get("kind"), heightMetres=round(height_at(motion, at), 2), ground=motion.get("ground", 0),
                 sinceSet=walked(motion, motion.get("began", at), at))
     if gait.get("kind") in ("walk", "run", "cycle"):
@@ -461,6 +468,100 @@ def gravity_of(pitch, roll):
     """Gravity in the phone's frame for CoreMotion's pitch and roll, in degrees."""
     p, r = math.radians(pitch), math.radians(roll)
     return [math.sin(r) * math.cos(p), -math.sin(p), -math.cos(r) * math.cos(p)]
+
+
+# The compass's true north: the World Magnetic Model that the runtime's CoreLocation carries for locationd, reckoned
+# here as the library reckons it, to know what the library is to say.
+
+# NOAA's test values for WMM-2025, the model iOS 27.2 carries (WMM2025_TEST_VALUES.txt, published with the model at
+# https://www.ncei.noaa.gov/products/world-magnetic-model): the decimal year, the height above the ellipsoid in km, the
+# geodetic latitude and longitude in degrees, then the field's north, east and down in nT and the declination.
+WMM_TEST_VALUES = [
+    (2025.0, 0.0, 80.0, 0.0, 6521.6, 145.9, 54791.5, 1.28),
+    (2025.0, 0.0, 0.0, 120.0, 39677.8, -109.6, -10580.2, -0.16),
+    (2025.0, 0.0, -80.0, 240.0, 6117.5, 15751.9, -52022.5, 68.78),
+    (2025.0, 100.0, 80.0, 0.0, 6216.0, 92.4, 52598.8, 0.85),
+    (2025.0, 100.0, 0.0, 120.0, 37688.6, -96.2, -10152.1, -0.15),
+    (2025.0, 100.0, -80.0, 240.0, 5907.6, 14780.3, -49540.7, 68.21),
+    (2027.5, 0.0, 80.0, 0.0, 6500.8, 294.5, 54869.4, 2.59),
+    (2027.5, 0.0, 0.0, 120.0, 39701.6, -167.4, -10381.8, -0.24),
+    (2027.5, 0.0, -80.0, 240.0, 6200.7, 15730.3, -51783.7, 68.49),
+    (2027.5, 100.0, 80.0, 0.0, 6196.7, 233.8, 52670.5, 2.16),
+    (2027.5, 100.0, 0.0, 120.0, 37711.5, -148.7, -9969.8, -0.23),
+    (2027.5, 100.0, -80.0, 240.0, 5984.0, 14760.1, -49317.7, 67.93),
+]
+STOCKHOLM = (59.3293, 18.0686)                     # where `run` puts the device, for the compass's true north
+
+
+def runtime_model():
+    """The text of the World Magnetic Model in the newest Simulator runtime's CoreLocation, Support/WMM.dat."""
+    runtimes = pathlib.Path("/Library/Developer/CoreSimulator/Volumes")
+    found = sorted(runtimes.glob("*/Library/Developer/CoreSimulator/Profiles/Runtimes/*.simruntime/Contents/Resources/RuntimeRoot/"
+                                 "System/Library/Frameworks/CoreLocation.framework/Support/WMM.dat"))
+    assert found, "no Simulator runtime's CoreLocation with a World Magnetic Model (Support/WMM.dat)"
+    return found[-1].read_text(encoding="ascii")
+
+
+def magnetic_model(text):
+    """A World Magnetic Model's coefficients read: its epoch, and by degree and order the Gauss coefficients g and h in
+    nT and how much each changes in a year."""
+    epoch, coefficients = None, {}
+    for line in text.splitlines():
+        words = line.split()
+        if not words:
+            continue
+        if epoch is None:
+            epoch = float(words[0])
+        elif words[0].startswith("9999"):
+            break
+        elif len(words) >= 6:
+            coefficients[int(words[0]), int(words[1])] = tuple(float(word) for word in words[2:6])
+    return epoch, coefficients
+
+
+def field_of_the_earth(model, latitude, longitude, kilometres, year):
+    """The model's field at a place and time, as the WMM's report reckons it and the library does: north, east and down
+    in nT, and the declination in degrees."""
+    epoch, coefficients = model
+    degree = max(n for n, _ in coefficients)
+    a, flattening, reference = 6378.137, 1 / 298.257223563, 6371.2
+    e2 = flattening * (2 - flattening)
+    phi, lam = math.radians(latitude), math.radians(longitude)
+    rc = a / math.sqrt(1 - e2 * math.sin(phi) ** 2)
+    p, z = (rc + kilometres) * math.cos(phi), (rc * (1 - e2) + kilometres) * math.sin(phi)
+    r = math.hypot(p, z)
+    geocentric = math.asin(z / r)
+    c, s = math.sin(geocentric), math.cos(geocentric)  # the cosine and the sine of the colatitude
+    P, dP, S = {(0, 0): 1.0}, {(0, 0): 0.0}, {(0, 0): 1.0}
+    for n in range(1, degree + 1):
+        S[n, 0] = S[n - 1, 0] * (2 * n - 1) / n
+        for m in range(n + 1):
+            if m:
+                S[n, m] = S[n, m - 1] * math.sqrt((n - m + 1) * (2 if m == 1 else 1) / (n + m))
+            if n == m:
+                P[n, m] = s * P[n - 1, m - 1]
+                dP[n, m] = s * dP[n - 1, m - 1] + c * P[n - 1, m - 1]
+            else:
+                k = ((n - 1) ** 2 - m * m) / ((2 * n - 1) * (2 * n - 3)) if n > 1 else 0.0
+                P[n, m] = c * P[n - 1, m] - k * P.get((n - 2, m), 0.0)
+                dP[n, m] = c * dP[n - 1, m] - s * P[n - 1, m] - k * dP.get((n - 2, m), 0.0)
+    t, ratio = year - epoch, reference / r
+    radial = south = east = 0.0
+    for (n, m), (g, h, dg, dh) in coefficients.items():
+        power = ratio ** (n + 2)
+        g, h = (g + t * dg) * S[n, m], (h + t * dh) * S[n, m]
+        cm, sm = math.cos(m * lam), math.sin(m * lam)
+        radial += power * (n + 1) * (g * cm + h * sm) * P[n, m]
+        south -= power * (g * cm + h * sm) * dP[n, m]
+        east += power * m * (g * sm - h * cm) * P[n, m]
+    north, down, psi = -south, -radial, geocentric - phi
+    x, y, z = north * math.cos(psi) - down * math.sin(psi), east / s, north * math.sin(psi) + down * math.cos(psi)
+    return x, y, z, math.degrees(math.atan2(y, x))
+
+
+def year_now():
+    """The decimal year now, as the library reckons it for the model."""
+    return 1970 + time.time() / (365.2425 * 86400)
 
 
 def probe(label, build_label):
@@ -604,18 +705,78 @@ def probe(label, build_label):
             check(f"tilt {pitch} {roll}: CoreMotion's own pitch and roll, and its gravity from the attitude",
                   close(pushed["attitude"][:2], [pitch, roll], 0.01) and close(pushed["gravity"], wanted, 0.001)
                   and close(came["accelerometer"]["newest"]["g"], wanted, 0.001), dict(pushed=pushed, wanted=wanted))
-            check(f"tilt {pitch} {roll}: toward magnetic north the yaw is the heading's and the compass says 290",
-                  abs(pulled["attitude"][2] - 70) < 0.01 and abs(pulled["heading"] - 290) < 0.01 and pulled["fieldAccuracy"] == 2, pulled)
+            check(f"tilt {pitch} {roll}: toward magnetic north the yaw is the x axis's, a quarter turn back from the top's 290, and the compass says 290",
+                  abs(pulled["attitude"][2] + 20) < 0.01 and abs(pulled["heading"] - 290) < 0.01 and pulled["fieldAccuracy"] == 2, pulled)
+
+        # The compass: CLLocationManager's heading, which the library hands on as locationd does on a phone. Three
+        # managers: no filter, a filter of 10 degrees, and landscape left.
+        set_motion("flat", "heading", "200")
+        came = ask("compass: heading 200", 1.5)
+        compass, newest = came["compass"], came["compass"]["compass"]["newest"] or {}
+        check("compass: CoreLocation says a heading is available while a motion is set", came["compassAvailable"] is True, came["compassAvailable"])
+        check("compass: the delegate is told 200 degrees from magnetic north in a CLHeading, on the main thread, about every 1/25 s with no filter",
+              abs(newest.get("magnetic", -9) - 200) < 0.01 and newest.get("class") == "CLHeading" and compass["compass"]["offMain"] == 0
+              and 15 <= compass["compass"]["count"] <= 40, compass["compass"])
+        check("compass: with no device there is no location, so no true heading (-1); accuracy 5 degrees; timestamped now",
+              newest.get("true") == -1 and newest.get("accuracy") == 5 and 0 <= newest.get("lag", 9) < 0.5, newest)
+        check("compass: its x, y and z are the magnetometer's field", close(newest.get("field"), came["magnetometer"]["newest"]["field"], 0.01),
+              dict(compass=newest.get("field"), magnetometer=came["magnetometer"]["newest"]["field"]))
+        field = came["magnetometer"]["newest"]["field"]
+        from_field = (math.degrees(math.atan2(field[1], field[0])) - 90) % 360
+        check("compass: the heading is the one the field gives a phone lying flat, the top 200 degrees on from magnetic north, and CoreMotion's is the same",
+              abs(from_field - 200) < 0.01 and abs(came["pulled"]["deviceMotion"]["heading"] - 200) < 0.01,
+              dict(fromTheField=from_field, deviceMotion=came["pulled"]["deviceMotion"]["heading"]))
+        check("compass: in landscape left it is referenced from the phone's right side, 90 degrees on",
+              abs((compass["sideways"]["newest"] or {}).get("magnetic", -9) - 290) < 0.01, compass["sideways"])
+        check("compass: with a filter of 10 degrees the delegate is told of the change once",
+              compass["coarse"]["count"] == 1 and abs((compass["coarse"]["newest"] or {}).get("magnetic", -9) - 200) < 0.01, compass["coarse"])
+        check("compass: the manager's heading property is the newest heading", abs((came["compassPulled"] or {}).get("magnetic", -9) - 200) < 0.01,
+              came["compassPulled"])
+        came = ask("compass: held still", 1.0)
+        check("compass: held still, the one with the filter is told nothing more and the one with none goes on being told",
+              came["compass"]["coarse"]["count"] == 0 and came["compass"]["compass"]["count"] >= 10, came["compass"])
 
         set_motion("flat", "turn", "90")
         came = ask("turn 90", 2.0)
         first = came["pulled"]["deviceMotion"]
+        compass_first, coarse_turning = came["compass"]["compass"]["newest"] or {}, came["compass"]["coarse"]["count"]
         came = ask("turn 90, a second later", 1.0)
         second = came["pulled"]["deviceMotion"]
-        rate = ((second["attitude"][2] - first["attitude"][2]) % 360) / max(came["uptime"] - result["rounds"][-2]["came"]["uptime"], 0.001)
+        seconds = max(came["uptime"] - result["rounds"][-2]["came"]["uptime"], 0.001)
+        rate = ((second["attitude"][2] - first["attitude"][2]) % 360) / seconds
         check("turn 90: the gyroscope says 90 degrees a second about the vertical", close(came["gyro"]["newest"]["rate"], [0, 0, math.radians(90)], 0.001)
               and close(came["deviceMotion"]["newest"]["rotation"], [0, 0, math.radians(90)], 0.001), came["gyro"]["newest"])
         check("turn 90: and the attitude's yaw turns as much", 75 < rate < 105, dict(first=first["attitude"], second=second["attitude"], rate=rate))
+        compass_second = came["compass"]["compass"]["newest"] or {}
+        turned = ((compass_first.get("magnetic", 0) - compass_second.get("magnetic", 0)) % 360) / seconds
+        check("turn 90: the compass turns as much, its heading going down as the yaw goes up, and the filter of 10 degrees is told every 10 or so",
+              75 < turned < 105 and 8 <= coarse_turning <= 19, dict(first=compass_first.get("magnetic"), second=compass_second.get("magnetic"),
+                                                                     turned=turned, coarse=coarse_turning))
+
+        # The compass stopped and started again, as an app stops it.
+        tool.stdin.write("compass stop\n")
+        tool.stdin.flush()
+        assert json.loads(tool.stdout.readline()).get("compass") == "stopped"
+        came = ask("compass stopped", 1.0)
+        check("compass: stopped, its delegate is told nothing", came["compass"]["compass"]["count"] == 0, came["compass"]["compass"])
+        tool.stdin.write("compass start\n")
+        tool.stdin.flush()
+        assert json.loads(tool.stdout.readline()).get("compass") == "started"
+        came = ask("compass started again", 1.0)
+        check("compass: started again, it is told again", came["compass"]["compass"]["count"] >= 10, came["compass"]["compass"])
+
+        # The World Magnetic Model as the library reckons it, against NOAA's test values for WMM-2025.
+        worst, rows = [0.0, 0.0], []
+        for year, kilometres, latitude, longitude, *published in WMM_TEST_VALUES:
+            tool.stdin.write(f"field {latitude} {longitude} {kilometres} {year}\n")
+            tool.stdin.flush()
+            made = json.loads(tool.stdout.readline())
+            reckoned = (made.get("field") or [math.inf] * 3) + [made.get("declination", math.inf)]
+            worst = [max(worst[0], *(abs(a - b) for a, b in zip(reckoned[:3], published[:3]))), max(worst[1], abs(reckoned[3] - published[3]))]
+            rows.append(dict(at=[year, kilometres, latitude, longitude], reckoned=[round(value, 2) for value in reckoned], published=published))
+        result["magneticModel"] = rows
+        check("the World Magnetic Model gives NOAA's test values for WMM-2025: the field within 0.1 nT, the declination within 0.01 degrees",
+              worst[0] <= 0.1 and worst[1] <= 0.01, dict(worstNanotesla=worst[0], worstDegrees=worst[1]))
 
         set_motion("turn", "0", "tilt", "10", "0", "shake")
         came = ask("shake", 1.5)
@@ -772,11 +933,33 @@ def head(said):
     return said.get("headphones") or {}
 
 
-def tour(out):
+def pointed(said):
+    return said.get("compass") or {}
+
+
+def true_north(said, magnetic, model, place):
+    """The compass at MAGNETIC degrees, and true north as the model has it at PLACE, where the app was told it is; with
+    no PLACE the app knows none, and a phone's compass then has no true north (-1)."""
+    compass = pointed(said)
+    if abs(compass.get("magnetic", -9) - magnetic) > 0.5:
+        return False
+    if place is None:
+        return compass.get("true") == -1
+    told = compass.get("place") or [0, 0, 0]
+    if not close(told[:2], list(place), 0.001):
+        return False
+    declination = field_of_the_earth(model, told[0], told[1], told[2] / 1000, year_now())[3]
+    return abs(compass.get("true", -9) - (magnetic + declination) % 360) < 0.05
+
+
+def tour(out, place=None):
+    """The steps of `run` in turn: the words, what they mean, and what the app is to show after them. PLACE is where
+    the app was told it is, if anywhere, for the compass's true north."""
     recording = out / "recording.json"
     recording.write_text(json.dumps(dict(samples=[dict(t=t / 10, attitude=[t * 2, 0, 0]) for t in range(0, 26)])))
     gravity_tilt = gravity_of(30, 0)
     gravity_roll = gravity_of(0, -45)
+    model = magnetic_model(runtime_model())
     return [
         (["flat"], "gravity straight down", lambda s: near(s.get("gravity"), [0, 0, -1], 0.01) and near(s.get("acceleration"), [0, 0, -1], 0.01)),
         (["tilt", "30", "0"], "pitch 30", lambda s: abs(s.get("attitude", [0])[0] - 30) < 0.5 and near(s.get("gravity"), gravity_tilt, 0.01)),
@@ -784,6 +967,8 @@ def tour(out):
         (["flat", "turn", "90"], "turning 90 a second", lambda s: near(s.get("deviceRotation"), [0, 0, math.radians(90)], 0.01)
          and near(s.get("rotation"), [0, 0, math.radians(90)], 0.01)),
         (["turn", "0"], "turned and still", lambda s: near(s.get("deviceRotation"), [0, 0, 0], 0.01)),
+        (["heading", "290"], "the compass at 290 from magnetic north, and true north as the World Magnetic Model has it where the app was told "
+         "it is, or none when it was told no place", lambda s: true_north(s, 290, model, place)),
         (["shake"], "shaken: UIKit's shake and the accelerometer's", None),
         (["walk"], "walking", lambda s: s.get("activity") == "walking" and abs(s.get("cadence", 0) - 110 / 60) < 0.01),
         (["run"], "running", lambda s: s.get("activity") == "running" and abs(s.get("cadence", 0) - 165 / 60) < 0.01),
@@ -799,7 +984,8 @@ def tour(out):
          lambda s: near(head(s).get("attitude"), [20, 0, 30], 0.5) and near(head(s).get("gravity"), gravity_of(20, 0), 0.01)),
         (["headphones", "off"], "AirPods taken off: the delegate told", lambda s: not head(s).get("connected", True)
          and head(s).get("events", [])[-1:] == ["disconnected"]),
-        (["none"], "no motion: as any Simulator", lambda s: not s.get("available", {}).get("accelerometer", True)),
+        (["none"], "no motion: as any Simulator", lambda s: not s.get("available", {}).get("accelerometer", True)
+         and not pointed(s).get("available", True)),
     ]
 
 
@@ -846,6 +1032,10 @@ def run(label, build_label, fixture):
         result["weights"]["afterBoot"] = xctest.weight(udid, before)
         installed = xctest.simctl("install", udid, str(app), limit=300)
         assert installed.returncode == 0, f"install exited {installed.returncode}: {installed.stderr.strip()[:300]}"
+        # The place, which the compass's true north needs: the app may have it before it first opens, so it asks nothing.
+        placed = [xctest.simctl("privacy", udid, "grant", "location", bundle, limit=60),
+                  xctest.simctl("location", udid, "set", f"{STOCKHOLM[0]},{STOCKHOLM[1]}", limit=60)]
+        result["place"] = dict(at=STOCKHOLM, given=[done.returncode == 0 or (done.stderr or done.stdout).strip()[:300] for done in placed])
 
         # As it is: the Simulator's CoreMotion, and UIKit's shake from the device's notifyutil with nothing in the app.
         # An app installed again keeps its data, and with it what an earlier journey's app wrote (motion-6).
@@ -876,7 +1066,7 @@ def run(label, build_label, fixture):
         say("with the library:", json.dumps(opened))
         assert seen, f"the app did not see the motion with the library: {opened}"
 
-        for index, (words, meaning, test) in enumerate(tour(out)):
+        for index, (words, meaning, test) in enumerate(tour(out, STOCKHOLM)):
             started = time.time()
             count = (said(udid, bundle) or {}).get("shakes", 0)     # before the shake: UIKit hands it over at once (motion-5)
             entry = dict(words=words, meaning=meaning, set=change(udid, words)["now"])
@@ -940,7 +1130,9 @@ def tests(label, fixture):
         assert installed.returncode == 0, f"install exited {installed.returncode}: {installed.stderr.strip()[:300]}"
         granted = xctest.simctl("privacy", udid, "grant", "motion", bundle, limit=60)
         result["granted"] = granted.returncode == 0 or (granted.stderr or granted.stdout).strip()[:300]
-        result["set"] = change(udid, ["tilt", "30", "0", "walk"])
+        located = xctest.simctl("privacy", udid, "grant", "location", bundle, limit=60)
+        result["grantedLocation"] = located.returncode == 0 or (located.stderr or located.stdout).strip()[:300]
+        result["set"] = change(udid, ["tilt", "30", "0", "heading", "120", "walk"])
         assert result["set"]["library"]["inApps"].startswith("those opened"), f"the home screen takes no libraries: {result['set']['library']}"
         watcher = xctest.Watch(udid, before, xctest.HEAVIEST["empty"])
         watcher.start()

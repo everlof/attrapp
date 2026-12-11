@@ -8,6 +8,7 @@ import pathlib
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -198,6 +199,30 @@ class Field(unittest.TestCase):
         self.assertNotIn("sessionSeconds", nfc_device.read_field(self.home))
         with self.assertRaises(ValueError):
             nfc_device.seconds(self.home, 0)
+
+    def test_commands_at_once_lose_nothing(self):
+        # A cancel and a `seconds` at once, as the audit of 10 December ran them: one name for the file being written
+        # raised FileNotFoundError, and reading and writing without a lock lost changes.
+        nfc_device.present(self.home, ["poster"])
+        faults = []
+
+        def change(index):
+            try:
+                for _ in range(15):
+                    nfc_device.cancel(self.home)
+                    nfc_device.seconds(self.home, index + 1)
+            except Exception as error:                # noqa: BLE001, a fault in a thread is the test's to report
+                faults.append(error)
+
+        threads = [threading.Thread(target=change, args=(index,)) for index in range(6)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(faults, [])
+        field = json.loads((self.home / "field.json").read_text())
+        self.assertEqual((field["cancel"], field["serial"], len(field["tags"])), (90, 181, 1))
+        self.assertEqual(sorted(path.name for path in self.home.iterdir()), ["field.json", "field.lock"])
 
     def test_clear_forgets_and_keeps_the_cancel_count(self):
         nfc_device.present(self.home, ["blank"])

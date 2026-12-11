@@ -1,6 +1,7 @@
 // attrapp's camera host (TODO T42): what the cameras that attrapp-camera.dylib gives an app in a Simulator see, played
 // on the Mac over the protocol of docs/knowledge/camera-protocol.md. Each app that starts a capture session gets
-// pictures at the size and rate it asks for, with the codes that Vision finds in each when the app reads codes.
+// pictures at the size and rate it asks for, with the codes, faces, bodies and salient objects that Vision finds in each
+// when the app asks for them.
 //
 //     attrapp-camera-host [--port=5820] [--fps=15] [--front=SOURCE] [SOURCE]
 //
@@ -12,6 +13,8 @@
 //     video:PATH           a film, over and over
 //     screen:UDID          another Simulator's screen, as a phone held up to the camera (simctl io screenshot)
 //     webcam               the Mac's own camera; macOS asks the person at the Mac first
+//     phone                what a phone's camera sees: the pictures that `phone_device.py serve` hands in from the page
+//                          a phone on the Mac's network has open (TODO T54), as 'P' messages
 // A control message changes it while apps look: {"control": "show", "source": "qr:hello", "position": "back"}, which
 // `camera_device.py show` sends. Every event is a line of JSON on standard output.
 import AVFoundation
@@ -250,6 +253,33 @@ final class Webcam: Feed, AVCaptureVideoDataOutputSampleBufferDelegate {
     }
 }
 
+// A phone's camera (TODO T54): the newest picture a client handed in, from whichever of the phone's cameras the page
+// has on. One for the host, so that a change of source and back keeps it.
+final class Phone: Feed {
+    static let shared = Phone()
+    private(set) var received = 0
+
+    // A 'P' message: a header's length (4 bytes, big-endian), the header ({"position": "back"}) and a JPEG.
+    func take(_ message: Data) {
+        let body = Data(message)                // indices from 0
+        guard body.count > 4 else { return }
+        let size = Int(body.prefix(4).reduce(UInt32(0)) { $0 << 8 | UInt32($1) })
+        guard body.count > 4 + size, let source = CGImageSourceCreateWithData(body.dropFirst(4 + size) as CFData, nil),
+              let picture = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+            say("problem", ["problem": "a picture from the phone that could not be read", "bytes": body.count])
+            return
+        }
+        latest = picture
+        received += 1
+        if received == 1 || received % 300 == 0 {
+            let header = (try? JSONSerialization.jsonObject(with: body.subdata(in: 4..<(4 + size)))) as? [String: Any] ?? [:]
+            say("phone pictures", ["received": received, "width": picture.width, "height": picture.height, "position": header["position"] ?? "?"])
+        }
+    }
+
+    override func stop() {}                     // the phone goes on sending whatever a camera shows
+}
+
 // What one camera shows, parsed from its SOURCE.
 final class Source {
     let spec: String
@@ -277,7 +307,8 @@ final class Source {
             feed = Film(argument)
         case "screen": feed = Screen(argument)
         case "webcam": feed = Webcam()
-        default: throw Problem("unknown source \(kind); pattern, qr:, aztec:, pdf417:, code128:, ean13:, text:, image:, video:, screen: or webcam")
+        case "phone": feed = Phone.shared
+        default: throw Problem("unknown source \(kind); pattern, qr:, aztec:, pdf417:, code128:, ean13:, text:, image:, video:, screen:, webcam or phone")
         }
     }
 
@@ -328,6 +359,14 @@ final class Source {
             } else {
                 context.setFillColor(.black)
                 context.fill(whole)
+            }
+        case "phone":
+            if let image = feed?.latest {
+                fill(image, in: context, size: size)
+            } else {
+                context.setFillColor(.black)
+                context.fill(whole)
+                write("waiting for the phone's camera", in: context, rect: whole.insetBy(dx: 40, dy: 40), size: size.width * 0.05, color: .white)
             }
         default:
             pattern(in: context, size: size, number: number, position: position)
@@ -425,6 +464,115 @@ func codes(in image: CGImage, wanted: [String]) -> [[String: Any]] {
         guard let text = found.payloadStringValue, let type = symbologies.first(where: { $0.value == found.symbology })?.key else { return nil }
         let corners = [found.topLeft, found.topRight, found.bottomRight, found.bottomLeft].map { [Double($0.x), Double(1 - $0.y)] }
         return ["type": type, "string": text, "corners": corners]
+    }
+}
+
+// Numbers for what Vision finds in the pictures of one app's camera, as a phone's camera numbers the faces and bodies it
+// finds: each keeps its number while its box overlaps where one of its kind was last seen, by more than 0.3 of their
+// union, within a second, so that a look that missed it does not make it a new one. A number is never given twice,
+// across kinds as well, as AVFoundation's objectIDs are not.
+final class Numbers {
+    private var recent: [(kind: String, id: Int, box: CGRect, seen: Date)] = []
+    private var next = 1
+
+    func of(_ boxes: [CGRect], kind: String, at now: Date) -> [Int] {
+        recent.removeAll { now.timeIntervalSince($0.seen) > 1 }
+        var found: [(kind: String, id: Int, box: CGRect, seen: Date)] = []
+        for box in boxes {
+            let earlier = recent.filter { seen in seen.kind == kind && !found.contains { $0.id == seen.id } }
+                .max { overlap($0.box, box) < overlap($1.box, box) }
+            let id: Int
+            if let earlier, overlap(earlier.box, box) > 0.3 {
+                id = earlier.id
+            } else {
+                id = next
+                next += 1
+            }
+            found.append((kind, id, box, now))
+        }
+        recent = found + recent.filter { seen in !found.contains { $0.id == seen.id } }
+        return found.map(\.id)
+    }
+
+    // How much two boxes overlap: their common area over the area of both.
+    private func overlap(_ a: CGRect, _ b: CGRect) -> Double {
+        let common = a.intersection(b)
+        guard !common.isNull else { return 0 }
+        let shared = common.width * common.height
+        return shared / (a.width * a.height + b.width * b.height - shared)
+    }
+}
+
+// A box of Vision's, normalized with the origin bottom left, upright with the origin top left and within the picture.
+func upright(_ box: CGRect) -> CGRect {
+    CGRect(x: box.minX, y: 1 - box.maxY, width: box.width, height: box.height).intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
+}
+
+// The faces Vision finds in the pictures of one app's camera, as a phone's camera finds faces for an app that asks for
+// them: each with its box upright and normalized, the origin top left, its roll clockwise as seen and its yaw, in
+// degrees, and its number.
+final class Faces {
+    private let numbers: Numbers
+
+    init(numbers: Numbers) { self.numbers = numbers }
+
+    func look(at image: CGImage) -> [[String: Any]] {
+        let request = VNDetectFaceRectanglesRequest()
+        request.revision = VNDetectFaceRectanglesRequestRevision3
+        try? VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
+        let found = request.results ?? []
+        let boxes = found.map { CGRect(x: $0.boundingBox.minX, y: 1 - $0.boundingBox.maxY, width: $0.boundingBox.width, height: $0.boundingBox.height) }
+        return zip(found, zip(boxes, numbers.of(boxes, kind: "face", at: Date()))).map { face, numbered in
+            let (box, id) = numbered
+            var entry: [String: Any] = ["id": id, "box": [box.minX, box.minY, box.width, box.height]]
+            // Vision's angles are radians, and its roll goes counter-clockwise as seen (a face's picture turned clockwise
+            // by 20 degrees lowers it by about as much).
+            if let roll = face.roll?.doubleValue { entry["roll"] = -roll * 180 / .pi }
+            if let yaw = face.yaw?.doubleValue { entry["yaw"] = yaw * 180 / .pi }
+            return entry
+        }
+    }
+}
+
+// The human bodies, cats, dogs and salient objects Vision finds in the pictures of one app's camera, as a phone's camera
+// finds them for an app that asks for them: each with its type as AVFoundation names it, its box upright and normalized,
+// the origin top left, and its number. A human body is the upper body, as Vision's request finds it by default, and a
+// whole one is `humanFullBody`; a cat or a dog is the animal Vision recognizes, by its likeliest label.
+final class Bodies {
+    static let types: Set<String> = ["humanBody", "humanFullBody", "catBody", "dogBody", "salientObject"]
+    private let numbers: Numbers
+
+    init(numbers: Numbers) { self.numbers = numbers }
+
+    func look(at image: CGImage, wanted: Set<String>) -> [[String: Any]] {
+        let upper = VNDetectHumanRectanglesRequest(), whole = VNDetectHumanRectanglesRequest()
+        upper.revision = VNDetectHumanRectanglesRequestRevision2
+        whole.revision = VNDetectHumanRectanglesRequestRevision2
+        upper.upperBodyOnly = true
+        whole.upperBodyOnly = false
+        let animals = VNRecognizeAnimalsRequest(), salient = VNGenerateObjectnessBasedSaliencyImageRequest()
+        var requests: [VNRequest] = []
+        if wanted.contains("humanBody") { requests.append(upper) }
+        if wanted.contains("humanFullBody") { requests.append(whole) }
+        if wanted.contains("catBody") || wanted.contains("dogBody") { requests.append(animals) }
+        if wanted.contains("salientObject") { requests.append(salient) }
+        guard !requests.isEmpty else { return [] }
+        try? VNImageRequestHandler(cgImage: image, options: [:]).perform(requests)
+        var boxes: [String: [CGRect]] = [:]
+        if wanted.contains("humanBody") { boxes["humanBody"] = (upper.results ?? []).map { upright($0.boundingBox) } }
+        if wanted.contains("humanFullBody") { boxes["humanFullBody"] = (whole.results ?? []).map { upright($0.boundingBox) } }
+        for animal in animals.results ?? [] {
+            let label = animal.labels.first?.identifier
+            let type = label == VNAnimalIdentifier.cat.rawValue ? "catBody" : label == VNAnimalIdentifier.dog.rawValue ? "dogBody" : nil
+            if let type, wanted.contains(type) { boxes[type, default: []].append(upright(animal.boundingBox)) }
+        }
+        if wanted.contains("salientObject") { boxes["salientObject"] = (salient.results?.first?.salientObjects ?? []).map { upright($0.boundingBox) } }
+        let now = Date()
+        return boxes.keys.sorted().flatMap { type in
+            zip(boxes[type]!, numbers.of(boxes[type]!, kind: type, at: now)).map { box, id -> [String: Any] in
+                ["type": type, "id": id, "box": [box.minX, box.minY, box.width, box.height]]
+            }
+        }
     }
 }
 
@@ -542,7 +690,10 @@ final class Looker {
     }
 
     private func pictures() {
-        var number = 0, lastCodes: [[String: Any]] = [], lastLook = Date.distantPast, said: Set<String> = []
+        var number = 0, lastCodes: [[String: Any]] = [], lastFaces: [[String: Any]] = [], lastBodies: [[String: Any]] = [], lastLook = Date.distantPast
+        var said: Set<String> = [], facesSaid = 0, bodiesSaid: [String: Int] = [:]
+        let numbers = Numbers()
+        let faces = Faces(numbers: numbers), bodies = Bodies(numbers: numbers)
         while true {
             lock.lock()
             let (width, height, fps, position, wanted, looking) = (self.width, self.height, self.fps, self.position, self.wanted, self.looking)
@@ -554,18 +705,36 @@ final class Looker {
             guard let drawing = context(width, height) else { break }
             source.draw(in: drawing, size: CGSize(width: width, height: height), number: number, position: position)
             guard let image = drawing.makeImage(), let data = jpeg(image) else { continue }
-            // Vision looks ten times a second at most; the codes it found go with the pictures in between.
+            // Vision looks ten times a second at most; the codes, faces and bodies it found go with the pictures in between.
+            let wantsFaces = wanted.contains("face"), wantsBodies = Set(wanted).intersection(Bodies.types)
             if !wanted.isEmpty && began.timeIntervalSince(lastLook) >= 0.1 {
                 lastCodes = codes(in: image, wanted: wanted)
+                lastFaces = wantsFaces ? faces.look(at: image) : []
+                lastBodies = wantsBodies.isEmpty ? [] : bodies.look(at: image, wanted: wantsBodies)
                 lastLook = began
                 for code in lastCodes where !said.contains("\(code["type"] ?? "")\(code["string"] ?? "")") {
                     said.insert("\(code["type"] ?? "")\(code["string"] ?? "")")
                     say("code", ["app": app, "type": code["type"] ?? "?", "string": code["string"] ?? "?"])
                 }
+                if wantsFaces && lastFaces.count != facesSaid {
+                    facesSaid = lastFaces.count
+                    say("faces", ["app": app, "count": facesSaid, "faces": lastFaces])
+                }
+                let counted = Dictionary(uniqueKeysWithValues: wantsBodies.map { type in (type, lastBodies.filter { $0["type"] as? String == type }.count) })
+                if counted != bodiesSaid {
+                    bodiesSaid = counted
+                    say("bodies", ["app": app, "counts": counted, "bodies": lastBodies])
+                }
             } else if wanted.isEmpty {
                 lastCodes = []
+                lastFaces = []
+                lastBodies = []
             }
-            let header: [String: Any] = ["n": number, "width": width, "height": height, "source": source.spec, "codes": lastCodes]
+            // Where faces or bodies are wanted, every picture says which there are, none as well: a phone's camera
+            // reports on them with its frames, and an app is told when they have gone.
+            var header: [String: Any] = ["n": number, "width": width, "height": height, "source": source.spec, "codes": lastCodes]
+            if wantsFaces { header["faces"] = lastFaces }
+            if !wantsBodies.isEmpty { header["objects"] = lastBodies }
             guard let head = try? JSONSerialization.data(withJSONObject: header) else { continue }
             var length = UInt32(head.count).bigEndian
             var body = Data(bytes: &length, count: 4)
@@ -583,6 +752,10 @@ final class Looker {
 func serve(_ link: Link) {
     let looker = Looker(link: link)
     while let (kind, body) = link.receive() {
+        if kind == UInt8(ascii: "P") {
+            Phone.shared.take(body)
+            continue
+        }
         guard kind == UInt8(ascii: "J"), let message = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else { continue }
         if let control = message["control"] as? String {
             switch control {

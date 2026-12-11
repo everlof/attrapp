@@ -298,10 +298,12 @@ def on_demand(udid, events=True, asked=True):
 LAZY_LABEL = "dev.scratch.simulacrum.lazy."
 NEVER_COPIED = (*NOT_ON_DEMAND, "com.apple.SpringBoard")
 # sharingd for the share sheet, which an app and the sheet's view service ask for at com.apple.sharing.sharesheet, and
-# the file provider daemon, which the photo and document pickers ask for (views-empty-2).
+# the file provider daemon, which the photo and document pickers ask for (views-empty-2). mediaremoted for an app's
+# remote command centre and what it says is playing, which the media keys go to (homescreen.m, MediaKey): started by
+# the app that asks, with an AppIntents service of its own, 87 MB together (mediakeys-7; TODO T74).
 FRAMEWORK_DAEMONS = ("com.apple.assetsd", "com.apple.geod", "com.apple.storekitd", "com.apple.healthd", "com.apple.remindd", "com.apple.calaccessd",
                      "com.apple.contactsd", "com.apple.medialibraryd", "com.apple.devicecheckd", "com.apple.CoreAuthentication.daemon",
-                     "com.apple.sharingd", "com.apple.FileProvider")
+                     "com.apple.sharingd", "com.apple.FileProvider", "com.apple.mediaremoted")
 
 
 def lazy_copies(besides=(), only=FRAMEWORK_DAEMONS):
@@ -617,9 +619,12 @@ ACTIVITY_ENTITLEMENTS = ("com.apple.private.sessionkit.listener", "com.apple.pri
                          "com.apple.private.sessionkit.prominenceObserver", "com.apple.private.sessionkit.sessionFinisher",
                          "com.apple.private.sessionkit.custom-platter-target", "com.apple.private.activitykit.activityAuthorizer",
                          "com.apple.chronoservices", "com.apple.chronod.toolservices", "com.apple.developer.extension-host.widget-extension")
+# com.apple.multitasking.systemappassertions is SpringBoard's for RunningBoard's legacy assertions on apps: the
+# home-screen process wakes an app for Bluetooth with the reason bluetoothd's would have (homescreen.m, "An app in the
+# background"; RunningBoard asks it for that reason, -[RBSLegacyAttribute _isOriginatorValidForContext:errorReason:]).
 SHELL_ENTITLEMENTS = (*HOME_ENTITLEMENTS, "com.apple.runningboard.process-state", "com.apple.runningboard.assertions.frontboard",
-                      "com.apple.runningboard.terminateprocess", "com.apple.runningboard.UIKitKeyboardManagement", *NOTIFICATION_ENTITLEMENTS,
-                      *ACTIVITY_ENTITLEMENTS)
+                      "com.apple.runningboard.terminateprocess", "com.apple.runningboard.UIKitKeyboardManagement",
+                      "com.apple.multitasking.systemappassertions", *NOTIFICATION_ENTITLEMENTS, *ACTIVITY_ENTITLEMENTS)
 # The keyboard, which is optional (simctl.lightKeyboard; --keyboard in xctest_device.py): the Mach service that Apple's
 # keyboard arbiter listens at, which SpringBoard's job owns, and InputUI, the keyboard's own process. A home-screen job
 # that owns the service is told to start the arbiter (HOMESCREEN_KEYBOARD); the entitlement is SpringBoard's, for the

@@ -42,6 +42,7 @@
 #import <dlfcn.h>
 #import <objc/runtime.h>
 #import <mach/mach.h>
+#import <netinet/in.h>
 #import <notify.h>
 #import <stdatomic.h>
 #import <sys/resource.h>
@@ -279,6 +280,12 @@
 + (id)legibilityEnvironmentForAverageColor:(UIColor *)color contrast:(double)contrast;
 - (CGSize)iconImageSize;
 - (CGRect)iconImageFrame;
+// An app's state as FrontBoard has it from RunningBoard, and RunningBoard's assertions (Life, below).
+- (NSInteger)taskState;
+- (instancetype)initWithExplanation:(NSString *)explanation target:(id)target attributes:(NSArray *)attributes;
++ (id)targetWithPid:(int)pid;
++ (id)attributeWithReason:(NSUInteger)reason flags:(NSUInteger)flags;
+- (BOOL)acquireWithError:(NSError **)error;
 @end
 
 static void Say(NSString *step, id detail) {
@@ -844,7 +851,73 @@ __attribute__((constructor)) static void GoByTheLabsNameInside(void) {
     originalBundleIdentifier = (NSString *(*)(id, SEL))method_setImplementation(method, (IMP)BundleIdentifier);
 }
 
+// A screenshot of an iPhone with a Dynamic Island (TODO T61). Before SimRenderServer on the Mac takes one, it has the
+// device's CoreSimulatorBridge set SpringBoard's default SBSuppressDynamicIslandCompletely, which SpringBoard follows
+// by taking the island away, and waits up to a second for the next frame ("Timed out waiting for new frame after
+// Dynamic Island suppression, proceeding with capture"); it begins to wait some 0.1 s after the default is set,
+// captures, and has the default put back. This process draws no island, and a screen on which nothing moves gives no
+// next frame, so every `simctl io screenshot` waited out the second: 1.43 s, where a slim device's took 0.45
+// (timing-1, shots-light-1). So the default is watched as SpringBoard watches it, and while it is set a frame is made
+// every 50 ms, for two seconds at most, in which no picture changes: a point in the display's corner, black at a
+// thousandth of full and at half that in turn. A thousandth was the least that made frames, a ten-thousandth made none,
+// and the pictures were the same to the pixel as before (shots-island-4, -5); one frame as the default changed came
+// before SimRenderServer waited for one (shots-island-2, -3).
+static UIView *IslandFrame;                          // the point in the display's corner
+static dispatch_source_t IslandFrames;               // on the main queue, while the island is to be away
+static int IslandFramesMade;
+
+@interface IslandWatch : NSObject
+@end
+
+@implementation IslandWatch
+- (void)observeValueForKeyPath:(NSString *)path ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
+    id value = change[NSKeyValueChangeNewKey];       // NSNull where the default was removed
+    BOOL away = [value respondsToSelector:@selector(boolValue)] && [value boolValue];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (IslandFrames) dispatch_source_cancel(IslandFrames);
+        IslandFrames = nil;
+        if (!away && IslandFramesMade) Say(@"frames for a screenshot", @(IslandFramesMade));
+        IslandFramesMade = 0;
+        if (!away) return;
+        dispatch_source_t frames = IslandFrames = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+        dispatch_source_set_timer(frames, DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC, 5 * NSEC_PER_MSEC);
+        dispatch_source_set_event_handler(frames, ^{
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            IslandFrame.alpha = IslandFrame.alpha < 1 ? 1 : 0.5;
+            [CATransaction commit];
+            if (++IslandFramesMade >= 40) {          // two seconds at most
+                dispatch_source_cancel(frames);
+                if (IslandFrames == frames) IslandFrames = nil;
+            }
+        });
+        dispatch_resume(frames);
+    });
+}
+@end
+
+static void WatchIslandSuppression(UIWindow *display) {
+    static IslandWatch *watch;
+    IslandFrame = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 1, 1)];
+    IslandFrame.userInteractionEnabled = NO;
+    IslandFrame.accessibilityElementsHidden = YES;
+    IslandFrame.backgroundColor = [UIColor colorWithWhite:0 alpha:0.001];
+    [display.rootViewController.view addSubview:IslandFrame];
+    watch = [IslandWatch new];
+    // The process's own defaults are SpringBoard's: inside, NSBundle answers with the lab's identifier, but
+    // CFPreferences goes by its Info.plist's, which is SpringBoard's, and refuses that one as a suite's name.
+    [NSUserDefaults.standardUserDefaults addObserver:watch forKeyPath:@"SBSuppressDynamicIslandCompletely" options:NSKeyValueObservingOptionNew
+                                             context:NULL];
+}
+
 @interface Home : UIViewController
+@end
+
+// An app's life in the background as a phone's daemons keep it (see "An app in the background" below; TODO T76).
+@interface Life : NSObject
++ (instancetype)shared;
+- (void)watch:(NSObject *)process;
+- (void)forget:(int)pid;
 @end
 
 @interface HomeScreen : NSObject <UIApplicationDelegate>
@@ -1913,7 +1986,8 @@ static void EndIdleDaemons(void) {
 // sets the same two rules, the chain starting at its root window. UIKit then made a press of it and sent it to no
 // window ("shouldSend: 0", sysprobe-empty-3 to -6): SpringBoard takes it in a window of system gestures of its own. So
 // the home-screen process reads it where UIKit prepares the press, and on its release the app in front goes to the
-// background (goHome). Other buttons go on as before.
+// background (goHome). The volume keys step the volume (VolumeKey), and the media keys go to the app that plays
+// (MediaKey). Other buttons go on as before.
 static NSArray *systemRoutes;                        // backboardd keeps the rules while these are held
 
 static void RouteSystemButtons(UIWindow *window) {
@@ -1990,6 +2064,121 @@ static void ShowWindowOnDisplay(UIWindow *window, UIWindow *display) {
     Say(@"window on the display", @{@"context": @(context), @"host": NSStringFromClass(host.class), @"visibilityFromTheDisplay": @(originalVisibilityMove != NULL)});
 }
 
+// The volume keys. A whole device's SpringBoard turns the volume of what plays up or down a sixteenth as a key goes
+// down, and on while it is held: a sixteenth more 352 ms after the first, then one every 43 ms until the key comes up
+// (volumekeys-2, a slim Simulator's SpringBoard). It says the new volume in its notify state
+// com.apple.springboard.volumestate, as a whole percent rounded down (6, 12, 18 for 0.0625, 0.125, 0.1875,
+// volumekeys-1), which CoreSimulatorBridge writes into the device's audio settings, where each app's audio library
+// reads it (experiments/audio). This process does the same with the presses UIKit makes of the volume keys. It steps
+// from the volume the state says, as SpringBoard steps from the one its audio server has, and keeps the sixteenths
+// between steps, which a whole percent would lose. A whole Simulator's SpringBoard began at nothing after each boot,
+// whatever the state said (60 before the first press, 6 after it); a phone's begins where the volume is. SpringBoard
+// also shows its volume HUD, which this process does not draw.
+static const long VolumeUpPress = 102, VolumeDownPress = 103;
+static double KeysVolume = NAN;                     // the volume as this process last set it, on the main queue
+static dispatch_source_t VolumeRepeat;              // while a volume key is held
+
+static void StepVolume(int direction) {
+    int token = 0;
+    uint64_t was = 0;
+    if (notify_register_check("com.apple.springboard.volumestate", &token) != NOTIFY_STATUS_OK)
+        return Say(@"volume not stepped", @"the notify state could not be had");
+    notify_get_state(token, &was);
+    if (isnan(KeysVolume) || (uint64_t)floor(KeysVolume * 100 + 1e-6) != was) KeysVolume = was / 100.0;
+    KeysVolume = fmin(1, fmax(0, KeysVolume + direction / 16.0));
+    const uint64_t now = (uint64_t)floor(KeysVolume * 100 + 1e-6);
+    if (now != was) {
+        notify_set_state(token, now);
+        notify_post("com.apple.springboard.volumestate");
+        Say(@"volume stepped", @{@"from": @(was), @"to": @(now)});
+    }
+    notify_cancel(token);
+}
+
+// The device's volume as this process starts: sim_volume in the device's audio settings, which CoreSimulator writes
+// before the device boots (60) and CoreSimulatorBridge after each change of the state, and which the apps play at. In
+// a whole Simulator the state says it from the start (60 before the first press, volumekeys-1 to -3); here it said 0
+// until somebody set it (volumekeys-4). So the state is set from the settings, unless it has been set already.
+static void SeedVolume(void) {
+    const char *named = getenv("SIMULATOR_AUDIO_SETTINGS_PATH"), *data = getenv("SIMULATOR_SHARED_RESOURCES_DIRECTORY");
+    NSString *file = named && *named ? @(named) : data && *data ? [@(data) stringByAppendingPathComponent:@"var/run/simulatoraudio/audiosettings.plist"] : nil;
+    NSNumber *volume = file ? [NSDictionary dictionaryWithContentsOfFile:file][@"sim_volume"] : nil;
+    int token = 0;
+    uint64_t state = 0;
+    if (![volume isKindOfClass:NSNumber.class] || notify_register_check("com.apple.springboard.volumestate", &token) != NOTIFY_STATUS_OK)
+        return Say(@"volume at the start", @{@"settings": file ?: @"", @"read": @NO});
+    notify_get_state(token, &state);
+    if (state == 0 && volume.unsignedLongLongValue > 0) {
+        notify_set_state(token, MIN(volume.unsignedLongLongValue, 100));
+        notify_post("com.apple.springboard.volumestate");
+    }
+    notify_cancel(token);
+    Say(@"volume at the start", @{@"settings": volume, @"state": @(state)});
+}
+
+static void VolumeKey(long type, long phase) {
+    if (phase != UIPressPhaseBegan && phase != UIPressPhaseEnded && phase != UIPressPhaseCancelled) return;
+    if (VolumeRepeat) dispatch_source_cancel(VolumeRepeat);
+    VolumeRepeat = nil;
+    Say(@"volume key", @{@"up": @(type == VolumeUpPress), @"phase": @(phase)});
+    if (phase != UIPressPhaseBegan) return;
+    const int direction = type == VolumeUpPress ? 1 : -1;
+    StepVolume(direction);
+    VolumeRepeat = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_source_set_timer(VolumeRepeat, dispatch_time(DISPATCH_TIME_NOW, 352 * NSEC_PER_MSEC), 43 * NSEC_PER_MSEC, 2 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(VolumeRepeat, ^{ StepVolume(direction); });
+    dispatch_resume(VolumeRepeat);
+}
+
+// The media keys: play/pause, next and previous, which a keyboard, a Bluetooth remote or a watch sends on the consumer
+// page. SpringBoard sends each as MediaRemote's command, which mediaremoted hands to the remote command centre of the
+// app that plays (mediakeys-2, -3): play/pause toggles as the key goes down, held or not; next and previous go as the
+// key is let go, unless it was held past 0.63 s (0.628 and 0.629 s), when a seek begins then and ends as it is let
+// go. For the mute key SpringBoard sent nothing. UIKit makes a press of play/pause and hands next and previous to
+// _handleHIDEvent: as keyboard events (mediakeys-4).
+enum { MediaTogglePlayPause = 2, MediaBeginFastForward = 8, MediaEndFastForward = 9, MediaBeginRewind = 10, MediaEndRewind = 11,
+       MediaNextInContext = 109, MediaPreviousInContext = 110 };
+static const long PlayPausePress = 6;                // UIPressTypePlayPause
+static const uint32_t ConsumerPage = 0x0C, PlayPauseUsage = 0xCD, NextUsage = 0xB5, PreviousUsage = 0xB6;
+static const int64_t SeekAfter = 630 * NSEC_PER_MSEC;
+static dispatch_source_t MediaHeld;                  // on the main queue, while next or previous is held
+static int MediaSeek;                                // the seek that began while it was held, or 0
+
+static void SendMediaCommand(int command) {
+    static Boolean (*send)(int, CFDictionaryRef);
+    static NSDictionary *options;
+    if (!send) {
+        void *remote = dlopen("/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote", RTLD_NOW);
+        send = remote ? (Boolean (*)(int, CFDictionaryRef))dlsym(remote, "MRMediaRemoteSendCommand") : NULL;
+        CFStringRef *interface = remote ? (CFStringRef *)dlsym(remote, "kMRMediaRemoteOptionRemoteControlInterfaceIdentifier") : NULL;
+        options = interface ? @{(__bridge NSString *)*interface: @"HID.built-in"} : @{};      // SpringBoard's
+    }
+    Say(@"media command", @{@"command": @(command), @"sent": @(send && send(command, (__bridge CFDictionaryRef)options))});
+}
+
+static void MediaKey(uint32_t usage, BOOL down) {
+    if (usage == PlayPauseUsage) {
+        if (down) SendMediaCommand(MediaTogglePlayPause);
+        return;
+    }
+    const BOOL next = usage == NextUsage;
+    if (MediaHeld) dispatch_source_cancel(MediaHeld);
+    if (!down) {
+        if (MediaHeld) SendMediaCommand(MediaSeek == MediaBeginFastForward ? MediaEndFastForward : MediaSeek == MediaBeginRewind ? MediaEndRewind
+                                        : next ? MediaNextInContext : MediaPreviousInContext);
+        MediaHeld = nil;
+        return;
+    }
+    MediaSeek = 0;
+    MediaHeld = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_source_set_timer(MediaHeld, dispatch_time(DISPATCH_TIME_NOW, SeekAfter), DISPATCH_TIME_FOREVER, 2 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(MediaHeld, ^{
+        MediaSeek = next ? MediaBeginFastForward : MediaBeginRewind;
+        SendMediaCommand(MediaSeek);
+    });
+    dispatch_resume(MediaHeld);
+}
+
 // UIKit's calls to UIKitEventForHIDEvent: and _internalHandleHIDEventBypassingUIEvent: are direct, not sent: a
 // method put in their place is never called (sysprobe-empty-5, -7). The press it prepares for a button is sent, and
 // the home button is press type 101, not one of UIPressType's public values (sysprobe-empty-8).
@@ -2001,8 +2190,33 @@ static BOOL PrepareButtonEvent(id application, SEL selector, id event, long type
     if (type == HomeButtonPress) {
         Say(@"home button", @{@"phase": @(phase), @"clicks": @(clicks)});
         if (phase == UIPressPhaseEnded) dispatch_async(dispatch_get_main_queue(), ^{ [(id)[application delegate] goHome]; });
+    } else if (type == VolumeUpPress || type == VolumeDownPress) {
+        dispatch_async(dispatch_get_main_queue(), ^{ VolumeKey(type, phase); });
+    } else if (type == PlayPausePress) {
+        Say(@"media key", @{@"usage": @"play/pause", @"phase": @(phase)});
+        if (phase == UIPressPhaseBegan) dispatch_async(dispatch_get_main_queue(), ^{ MediaKey(PlayPauseUsage, YES); });
+    } else {
+        Say(@"button", @{@"type": @(type), @"phase": @(phase)});
     }
     return originalPrepareButtonEvent ? originalPrepareButtonEvent(application, selector, event, type, phase, timestamp, force, clicks, longClick, context) : NO;
+}
+
+// Next and previous, which come here as keyboard events, are handed on to UIKit as well.
+static void (*originalHandleHIDEvent)(id, SEL, void *);
+static uint32_t (*HIDEventType)(void *);
+static long (*HIDEventValue)(void *, uint32_t);
+
+static void HandleHIDEvent(id application, SEL selector, void *event) {
+    enum { KeyboardEvent = 3, UsagePage = 3 << 16, Usage = (3 << 16) | 1, Down = (3 << 16) | 2 };     // IOHIDEventTypes.h
+    if (event && HIDEventType && HIDEventValue && HIDEventType(event) == KeyboardEvent && HIDEventValue(event, UsagePage) == ConsumerPage) {
+        const uint32_t usage = (uint32_t)HIDEventValue(event, Usage);
+        const BOOL down = HIDEventValue(event, Down) != 0;
+        if (usage == NextUsage || usage == PreviousUsage) {
+            Say(@"media key", @{@"usage": usage == NextUsage ? @"next" : @"previous", @"down": @(down)});
+            dispatch_async(dispatch_get_main_queue(), ^{ MediaKey(usage, down); });
+        }
+    }
+    if (originalHandleHIDEvent) originalHandleHIDEvent(application, selector, event);
 }
 
 static void TakePhysicalButtons(void) {
@@ -2013,6 +2227,14 @@ static void TakePhysicalButtons(void) {
     originalPrepareButtonEvent = (BOOL (*)(id, SEL, id, long, long, double, double, unsigned long, BOOL, unsigned int))method_getImplementation(inherited);
     if (!class_addMethod(shell, prepare, (IMP)PrepareButtonEvent, method_getTypeEncoding(inherited)))
         method_setImplementation(class_getInstanceMethod(shell, prepare), (IMP)PrepareButtonEvent);
+    SEL handle = NSSelectorFromString(@"_handleHIDEvent:");
+    Method handling = class_getInstanceMethod(shell, handle);
+    HIDEventType = (uint32_t (*)(void *))dlsym(RTLD_DEFAULT, "IOHIDEventGetType");
+    HIDEventValue = (long (*)(void *, uint32_t))dlsym(RTLD_DEFAULT, "IOHIDEventGetIntegerValue");
+    if (!handling) return Say(@"no place for the media keys", @"");
+    originalHandleHIDEvent = (void (*)(id, SEL, void *))method_getImplementation(handling);
+    if (!class_addMethod(shell, handle, (IMP)HandleHIDEvent, method_getTypeEncoding(handling)))
+        method_setImplementation(class_getInstanceMethod(shell, handle), (IMP)HandleHIDEvent);
 }
 
 // The system's alerts, when HOMESCREEN_ALERTS or HOMESCREEN_NOTIFICATION_ANSWER is set. A daemon that wants to ask the
@@ -2387,6 +2609,7 @@ static void ServeAlerts(void) {
         [remoteAlerts serve];
     }
     TakePhysicalButtons();
+    SeedVolume();
     _scenes = [NSMutableDictionary dictionary];
     _presenters = [NSMutableDictionary dictionary];
     _holders = [NSMutableDictionary dictionary];
@@ -2407,6 +2630,7 @@ static void ServeAlerts(void) {
     _window.rootViewController = [Home new];
     _window.hidden = NO;
     ShowWindowOnDisplay(_window, _display);
+    WatchIslandSuppression(_display);
     [self followDeviceStyle];
     NSUInteger (*currentType)(void) = dlsym(RTLD_DEFAULT, "SBHScreenTypeForCurrentDevice");
     Say(@"root window", @{@"class": NSStringFromClass(_display.class), @"homeWindow": NSStringFromClass(_window.class), @"megabytes": @(Megabytes()),
@@ -2427,7 +2651,10 @@ static void ServeAlerts(void) {
     }
     NSObject *processes = [NSClassFromString(@"FBProcessManager") sharedInstance];
     [processes addObserver:self];
-    for (NSObject *process in [processes allProcesses]) Say(@"process known at launch", Short(process));
+    for (NSObject *process in [processes allProcesses]) {
+        Say(@"process known at launch", Short(process));
+        if (![process isCurrentProcess]) [[Life shared] watch:process];
+    }
     [self takeOpenRequests];
     [NSFileManager.defaultManager createDirectoryAtPath:InsertFolder() withIntermediateDirectories:YES attributes:nil error:NULL];
     const char *requests = getenv("HOMESCREEN_CONTROL");
@@ -2638,9 +2865,15 @@ static id OptionsSaid(id value) {
         if ([errors isKindOfClass:NSString.class]) [context setStandardErrorURL:[NSURL fileURLWithPath:errors]];
         if ([Option(options, @"WaitForDebugger") boolValue]) [context setWaitForDebugger:YES];
         NSObject *manager = [NSClassFromString(@"FBProcessManager") sharedInstance];
-        // A request with debug options is for a new process: a test's bundle gets into the app by its environment.
-        // XCTest's activate() sends empty ones for an app that runs, which is brought forward as it is
-        // (sysprobe-empty-9: a new process lost what the app had been told).
+        // A request that waits for a debugger is for a new process: Xcode's run, and XCTest's launch of a test's runner
+        // and of the app it tests, whose bundle gets into the app by the environment. Each ends the app itself first; one
+        // still going then is ended here, or it would be brought forward with what it had been told. Any other request
+        // brings an app that runs forward as it is, as SpringBoard does, with whatever debug options it carries:
+        // `simctl launch` sends the caller's TERM at least, and every launch of an app in the background ended it and
+        // started it cold (lifecycle-empty-1, where SpringBoard resumed the same process in lifecycle-slim-1; TODO T76).
+        // XCTest's activate() sends empty ones (sysprobe-empty-9: a new process lost what the app had been told).
+        // FrontBoard's options have no key for ending a running app: `simctl launch --terminate-running-process` ends
+        // it before it asks.
         NSArray *running = [manager applicationProcessesForBundleIdentifier:bundle];
         // The actions for the app's scene: those the request carries, and a URL it asks the app to open, which comes as
         // its payload (simctl openurl, XCTest's open(_:)) and which SpringBoard hands the scene as an action to open it.
@@ -2653,7 +2886,7 @@ static id OptionsSaid(id value) {
         id open = [url isKindOfClass:NSURL.class] ? [[NSClassFromString(@"UIOpenURLAction") alloc] initWithURL:url] : nil;
         if (open) [actions addObject:open];
         id debugging = options[@"__DebugOptions"];
-        BOOL anew = [debugging isKindOfClass:NSDictionary.class] && [debugging count] > 0;
+        BOOL anew = [debugging isKindOfClass:NSDictionary.class] && [Option(debugging, @"WaitForDebugger") boolValue];
         // "__ActivateSuspended": the app is to run without coming onto the screen. Xcode starts a UI test's runner
         // so, and the runner then waits to find itself in the background before it starts the app it tests.
         BOOL background = [options[@"__ActivateSuspended"] boolValue];
@@ -2722,6 +2955,7 @@ static void SayProcessRuns(int pid, BOOL runs) {
 - (void)processManager:(id)manager didAddProcess:(NSObject *)process {
     Say(@"process added", Short(process));
     if ([process isCurrentProcess]) return;
+    [[Life shared] watch:process];
     NSString *program = ProgramOf([process pid]);
     WakeSharingFor([program stringByDeletingLastPathComponent], @"started");
     // Now, and again when it has had time to start: the notification only goes out once accessibility is loaded here.
@@ -2835,6 +3069,7 @@ static void SayProcessRuns(int pid, BOOL runs) {
 - (void)processManager:(id)manager didRemoveProcess:(NSObject *)process {
     Say(@"process removed", Short(process));
     NSNumber *key = @([process pid]);
+    [[Life shared] forget:key.intValue];
     // A remote alert's process that is gone takes its alert with it, and the asker is told, as when it ends its scene.
     dispatch_async(dispatch_get_main_queue(), ^{
         for (NSString *handleID in [self->_remoteAlerts.allKeys copy])
@@ -3376,6 +3611,252 @@ static const double MostPicturesASecond = 120, FewestPicturesASecond = 0.1;
     } @catch (NSException *exception) {
         Say(@"hosting raised", [NSString stringWithFormat:@"%@: %@", exception.name, exception.reason]);
     }
+}
+@end
+
+// An app in the background, as a phone's daemons keep it (TODO T76; docs/knowledge/lifecycle.md). RunningBoard decides
+// when an app runs, and freezes one that nothing keeps running with pid_suspend, in a Simulator as on a phone, but for one
+// rule of the Simulator's own: an app with the audio background mode is never frozen there ("Ignoring suspend because
+// this process is simulated and has background audio capabilities", -[RBProcess _lock_suspend] in the runtime's
+// RunningBoard; audio-frozen-1 and -2). What keeps such an app running while it plays or records is there already: on a
+// phone the audio server's assertions (the domain com.apple.mediaexperience: MediaPlayback, AudioRecording), in a
+// Simulator the same assertions, which the runtime's CoreAudio holds on its own process while its I/O runs on the Mac's
+// audio server, and attrapp's audio library in its place (lifecycle-audio-empty-2). Once they are gone RunningBoard
+// calculates the app suspended, and this process freezes it, as RunningBoard freezes any other app. The freeze is one
+// flag of the kernel's, which RunningBoard's own pid_resume, called whenever an app is to run again, takes away.
+// And an app with the bluetooth-central mode that RunningBoard has suspended is woken when attrapp's Bluetooth library
+// has something for it from its host, waiting in the app's connection to the host, which is what bluetoothd wakes such
+// an app for on a phone: with bluetoothd's assertion reason, Bluetooth, held ten seconds, about the time Apple's Core
+// Bluetooth guide gives an app it wakes. Every other app RunningBoard freezes and thaws itself; nothing here touches it.
+
+enum { TaskRunning = 2, TaskSuspended = 3 };                    // FBProcessTaskState, as NSStringFromFBProcessTaskState names it
+static const NSUInteger BluetoothReason = 5;                    // NSStringFromRBSLegacyReason(5) is Bluetooth
+static const NSUInteger BluetoothFlags = 1 | 2 | 4;             // PreventTaskSuspend, PreventTaskThrottleDown, AllowIdleSleep
+static const double BluetoothSeconds = 10;
+static const int BluetoothLibraryPort = 5810;                   // where the library looks with no ATTRAPP_BLUETOOTH
+
+static int (*Freeze)(int), (*Thaw)(int);                        // pid_suspend and pid_resume
+static int (*ProcessInfo)(int, int, uint64_t, void *, int);     // proc_pidinfo
+static int (*DescriptorInfo)(int, int, int, void *, int);       // proc_pidfdinfo
+
+// The Mac's account of a process's sockets (sys/proc_info.h, which the iPhone's SDK does not have): the list of its
+// descriptors (PROC_PIDLISTFDS) and one socket's description (PROC_PIDFDSOCKETINFO, a socket_fdinfo of 792 bytes). Only
+// the kind, the bytes waiting to be read and a TCP connection's far port are read; the rest keeps the layout, which the
+// assertion checks against the numbers of the Mac's own header.
+enum { ListDescriptors = 1, DescribeSocket = 3, DescriptorIsSocket = 2, SocketIsTCP = 2 };
+struct Descriptor { int32_t number; uint32_t type; };
+struct SocketBuffer { uint32_t waiting, most, buffers, buffersMost, least; int16_t flags, timeout; };
+struct SocketDescription {
+    uint8_t file[24], status[136];
+    uint64_t socket, control;
+    int32_t type, protocolNumber, family;
+    int16_t options, linger, state, queued, incomplete, queueLimit, timeout;
+    uint16_t error;
+    uint32_t outOfBand;
+    struct SocketBuffer receiving, sending;
+    int32_t kind;
+    uint32_t reserved;
+    union { struct { int32_t farPort, nearPort; } tcp; uint64_t room[66]; } connection;
+};
+_Static_assert(sizeof(struct SocketDescription) == 792 && offsetof(struct SocketDescription, receiving) == 208 &&
+               offsetof(struct SocketDescription, kind) == 256 && offsetof(struct SocketDescription, connection) == 264,
+               "socket_fdinfo as the Mac's header lays it out");
+
+static BOOL IsConnectionTo(int pid, int descriptor, int port, struct SocketDescription *socket) {
+    return DescriptorInfo(pid, descriptor, DescribeSocket, socket, sizeof *socket) == sizeof *socket && socket->kind == SocketIsTCP &&
+           ntohs((uint16_t)socket->connection.tcp.farPort) == port;
+}
+
+// The bytes waiting in a process's TCP connection to a far port, or -1 if it has none. `known` is the descriptor found
+// the last time, looked at first: a frozen app cannot have closed it.
+static int WaitingFrom(int pid, int port, int *known) {
+    struct SocketDescription socket;
+    if (*known >= 0 && IsConnectionTo(pid, *known, port, &socket)) return (int)socket.receiving.waiting;
+    *known = -1;
+    int size = ProcessInfo(pid, ListDescriptors, 0, NULL, 0);
+    if (size <= 0) return -1;
+    NSMutableData *list = [NSMutableData dataWithLength:(NSUInteger)size + 16 * sizeof(struct Descriptor)];
+    size = ProcessInfo(pid, ListDescriptors, 0, list.mutableBytes, (int)list.length);
+    const struct Descriptor *descriptors = list.bytes;
+    for (int i = 0; i < size / (int)sizeof(struct Descriptor); i++)
+        if (descriptors[i].type == DescriptorIsSocket && IsConnectionTo(pid, descriptors[i].number, port, &socket)) {
+            *known = descriptors[i].number;
+            return (int)socket.receiving.waiting;
+        }
+    return -1;
+}
+
+// A process's environment as the Mac's kernel keeps it, after its arguments (KERN_PROCARGS2: their count, the program,
+// the arguments, then each NAME=VALUE).
+static NSDictionary<NSString *, NSString *> *EnvironmentOf(int pid) {
+    int name[3] = {CTL_KERN, KERN_PROCARGS2, pid};
+    size_t size = 0;
+    if (sysctl(name, 3, NULL, &size, NULL, 0) != 0 || size <= sizeof(int)) return @{};
+    NSMutableData *data = [NSMutableData dataWithLength:size];
+    if (sysctl(name, 3, data.mutableBytes, &size, NULL, 0) != 0 || size <= sizeof(int)) return @{};
+    const char *at = (const char *)data.bytes + sizeof(int), *end = (const char *)data.bytes + size;
+    int arguments = *(const int *)data.bytes;
+    at += strnlen(at, (size_t)(end - at));                      // the program
+    while (at < end && !*at) at++;                              // and what pads it
+    for (int i = 0; i < arguments && at < end; i++) at += strnlen(at, (size_t)(end - at)) + 1;
+    NSMutableDictionary *environment = [NSMutableDictionary dictionary];
+    while (at < end && *at) {
+        size_t length = strnlen(at, (size_t)(end - at));
+        NSString *pair = [[NSString alloc] initWithBytes:at length:length encoding:NSUTF8StringEncoding];
+        NSRange equals = pair ? [pair rangeOfString:@"="] : NSMakeRange(NSNotFound, 0);
+        if (equals.location != NSNotFound) environment[[pair substringToIndex:equals.location]] = [pair substringFromIndex:NSMaxRange(equals)];
+        at += length + 1;
+    }
+    return environment;
+}
+
+// Where an app's Bluetooth library finds its host: the port in ATTRAPP_BLUETOOTH (host:port), or the library's own
+// where it is put into the app and no host is named. 0 for an app without it.
+static int BluetoothPort(NSDictionary<NSString *, NSString *> *environment) {
+    NSString *where = environment[@"ATTRAPP_BLUETOOTH"];
+    if (where.length) return [[where componentsSeparatedByString:@":"].lastObject intValue];
+    return [environment[@"DYLD_INSERT_LIBRARIES"] containsString:@"bluetooth"] ? BluetoothLibraryPort : 0;
+}
+
+@implementation Life {
+    dispatch_queue_t _queue;                                    // everything below is this queue's
+    NSMutableDictionary<NSNumber *, NSDictionary *> *_apps;     // pid → its program, its audio mode, its Bluetooth host's port
+    NSMutableSet<NSNumber *> *_frozen;                          // frozen here, until it runs again
+    NSMutableSet<NSNumber *> *_sleeping;                        // apps with bluetooth-central that RunningBoard has suspended
+    NSMutableDictionary<NSNumber *, NSNumber *> *_sockets;      // pid → its connection to the Bluetooth host, -1 not known
+    NSMutableDictionary<NSNumber *, id> *_woken;                // pid → bluetoothd's assertion
+    dispatch_source_t _looking;
+}
+
++ (instancetype)shared {
+    static Life *life;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ life = [Life new]; });
+    return life;
+}
+
+- (instancetype)init {
+    if (!(self = [super init])) return nil;
+    _queue = dispatch_queue_create("dev.scratch.attrapp.life", DISPATCH_QUEUE_SERIAL);
+    _apps = [NSMutableDictionary dictionary];
+    _frozen = [NSMutableSet set];
+    _sleeping = [NSMutableSet set];
+    _sockets = [NSMutableDictionary dictionary];
+    _woken = [NSMutableDictionary dictionary];
+    Freeze = dlsym(RTLD_DEFAULT, "pid_suspend");
+    Thaw = dlsym(RTLD_DEFAULT, "pid_resume");
+    ProcessInfo = dlsym(RTLD_DEFAULT, "proc_pidinfo");
+    DescriptorInfo = dlsym(RTLD_DEFAULT, "proc_pidfdinfo");
+    return self;
+}
+
+// An app that RunningBoard's rules leave to this process: one with the audio mode, or one with bluetooth-central and
+// attrapp's Bluetooth library. FrontBoard tells its observers each state RunningBoard calculates for it.
+- (void)watch:(NSObject *)process {
+    if (![process isKindOfClass:NSClassFromString(@"FBApplicationProcess")]) return;
+    dispatch_async(_queue, ^{
+        NSNumber *pid = @([process pid]);
+        NSString *program = ProgramOf(pid.intValue);
+        NSURL *plist = program ? [NSURL fileURLWithPath:[program.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"Info.plist"]] : nil;
+        NSArray *modes = plist ? [NSDictionary dictionaryWithContentsOfURL:plist error:NULL][@"UIBackgroundModes"] : nil;
+        modes = [modes isKindOfClass:NSArray.class] ? modes : @[];
+        BOOL audio = [modes containsObject:@"audio"];
+        int port = [modes containsObject:@"bluetooth-central"] && ProcessInfo && DescriptorInfo ? BluetoothPort(EnvironmentOf(pid.intValue)) : 0;
+        if (!audio && !port) return;
+        self->_apps[pid] = @{@"program": program.lastPathComponent, @"audio": @(audio), @"port": @(port)};
+        [process addObserver:self];
+        NSInteger now = 0;
+        @try {
+            now = [[process valueForKey:@"state"] taskState];
+        } @catch (NSException *exception) {
+        }
+        Say(@"life watched", @{@"pid": pid, @"program": program.lastPathComponent, @"audio": @(audio), @"bluetoothPort": @(port), @"taskState": @(now)});
+        [self app:pid became:now];
+    });
+}
+
+- (void)forget:(int)pid {
+    dispatch_async(_queue, ^{
+        NSNumber *key = @(pid);
+        if (!self->_apps[key]) return;
+        [self->_woken[key] invalidate];
+        for (NSMutableDictionary *each in @[self->_apps, self->_sockets, self->_woken]) [each removeObjectForKey:key];
+        [self->_frozen removeObject:key];
+        [self->_sleeping removeObject:key];
+    });
+}
+
+// FBProcessObserver: RunningBoard's calculation for the app, as FrontBoard passes it on.
+- (void)process:(NSObject *)process stateDidChangeFromState:(NSObject *)from toState:(NSObject *)to {
+    NSInteger was = [from taskState], now = [to taskState];
+    NSNumber *pid = @([process pid]);
+    if (was != now) dispatch_async(_queue, ^{ [self app:pid became:now]; });
+}
+
+- (void)app:(NSNumber *)pid became:(NSInteger)taskState {
+    NSDictionary *app = _apps[pid];
+    if (!app) return;
+    if (taskState == TaskSuspended) {
+        if ([app[@"audio"] boolValue] && ![_frozen containsObject:pid]) {
+            int frozen = Freeze ? Freeze(pid.intValue) : -1, failure = frozen == 0 ? 0 : errno;
+            if (frozen == 0) [_frozen addObject:pid];
+            Say(@"frozen", @{@"pid": pid, @"program": app[@"program"], @"done": @(frozen == 0), @"errno": @(failure),
+                             @"why": @"RunningBoard calculated it suspended, and in a Simulator skips an app with the audio mode"});
+        }
+        if ([app[@"port"] intValue] > 0 && !_woken[pid]) {
+            [_sleeping addObject:pid];
+            [self lookForBluetooth];
+        }
+    } else if (taskState == TaskRunning) {
+        [_sleeping removeObject:pid];
+        if ([_frozen containsObject:pid]) {
+            [_frozen removeObject:pid];
+            int thawed = Thaw ? Thaw(pid.intValue) : -1;        // as a rule RunningBoard's own pid_resume has done it already
+            Say(@"thawed", @{@"pid": pid, @"program": app[@"program"], @"by": thawed == 0 ? @"the home screen" : @"RunningBoard"});
+        }
+    }
+}
+
+// The apps with bluetooth-central that RunningBoard has suspended are looked at four times a second while there are any.
+- (void)lookForBluetooth {
+    if (_looking || !_sleeping.count) return;
+    _looking = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _queue);
+    dispatch_source_set_timer(_looking, DISPATCH_TIME_NOW, NSEC_PER_SEC / 4, NSEC_PER_SEC / 20);
+    dispatch_source_set_event_handler(_looking, ^{
+        for (NSNumber *pid in self->_sleeping.allObjects) {
+            int known = self->_sockets[pid] ? self->_sockets[pid].intValue : -1;
+            int waiting = WaitingFrom(pid.intValue, [self->_apps[pid][@"port"] intValue], &known);
+            self->_sockets[pid] = @(known);
+            if (waiting > 0) [self wake:pid waiting:waiting];
+        }
+        if (!self->_sleeping.count) {
+            dispatch_source_cancel(self->_looking);
+            self->_looking = nil;
+        }
+    });
+    dispatch_resume(_looking);
+}
+
+// bluetoothd's assertion: the app runs until it is given up, ten seconds on, and then as long as something else keeps
+// it running, a background task it began or the sound it plays.
+- (void)wake:(NSNumber *)pid waiting:(int)waiting {
+    [_sleeping removeObject:pid];
+    id reason = [NSClassFromString(@"RBSLegacyAttribute") attributeWithReason:BluetoothReason flags:BluetoothFlags];
+    id assertion = [[NSClassFromString(@"RBSAssertion") alloc] initWithExplanation:@"attrapp: Bluetooth has something for it, as bluetoothd says"
+                                                                              target:[NSClassFromString(@"RBSTarget") targetWithPid:pid.intValue]
+                                                                          attributes:@[reason]];
+    NSError *error;
+    BOOL held = [assertion acquireWithError:&error];
+    Say(@"woken for Bluetooth", @{@"pid": pid, @"program": _apps[pid][@"program"] ?: @"?", @"bytes": @(waiting), @"held": @(held),
+                                   @"error": error ? error.description : @""});
+    if (!held) return;
+    _woken[pid] = assertion;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(BluetoothSeconds * NSEC_PER_SEC)), _queue, ^{
+        if (self->_woken[pid] != assertion) return;
+        [assertion invalidate];
+        [self->_woken removeObjectForKey:pid];
+        Say(@"Bluetooth's time over", @{@"pid": pid, @"program": self->_apps[pid][@"program"] ?: @"?"});
+    });
 }
 @end
 

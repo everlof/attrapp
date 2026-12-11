@@ -32,6 +32,9 @@ class Arguments(unittest.TestCase):
     def test_each_installation_listens_on_its_port_and_connects_to_the_others(self):
         self.assertEqual(peers_device.arguments("A", ["A", "B"]), ["-name", "A", "-listen", "5871", "-connect", "5872"])
         self.assertEqual(peers_device.arguments("Mac", ["A", "Mac"]), ["-name", "Mac", "-listen", "5879", "-connect", "5871"])
+        # Three installations in the shared device, one for each device an agent names.
+        self.assertEqual(peers_device.arguments("C", list(peers_device.SHARED_DEVICES)), ["-name", "C", "-listen", "5873", "-connect", "5871,5872"])
+        self.assertEqual(len(set(peers_device.PORTS.values())), len(peers_device.PORTS))
 
 
 class Verdicts(unittest.TestCase):
@@ -68,6 +71,16 @@ class Verdicts(unittest.TestCase):
         self.assertFalse(peers_device.through(states, ["A", "B", "Mac"], ["bonjour"]))
         states["Mac"] = app("Mac", ["bonjour"], bonjour={"received": ["A", "B"], "replies": ["A", "B"]})
         self.assertTrue(peers_device.through(states, ["A", "B", "Mac"], ["bonjour"]))
+
+
+class Expected(unittest.TestCase):
+    def test_the_type_the_list_leaves_out_is_to_be_refused_in_the_plain_app_alone(self):
+        self.assertNotIn("bonjour-unlisted", peers_device.expected_ways("plain"))
+        self.assertEqual(peers_device.expected_ways("bare"), peers_device.WAYS)
+        noauth = {"mechanisms": {"bonjour-unlisted": {"events": [{"what": "listener ready on port 51000"},
+                                                                 {"what": "listener failed(-65555: NoAuth)"}]}}}
+        self.assertTrue(peers_device.refused({"A": noauth, "B": noauth}, ["A", "B"]))
+        self.assertFalse(peers_device.refused({"A": noauth, "B": {"mechanisms": {}}}, ["A", "B"]))
 
 
 class Reading(unittest.TestCase):

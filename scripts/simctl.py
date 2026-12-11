@@ -176,8 +176,46 @@ def profile(record):
     return record.get("deviceType", "").rsplit(".", 1)[-1].replace("-", " ")
 
 
-def preview(udid):
-    """This device's record while it is booted here, as a preview or out of the shared device; else None."""
+def preview(udid, let_go=True):
+    """This device's record while it is booted here, as a preview or out of the shared device; else None.
+
+    A device that the Simulator has booted for real meanwhile, or that is gone, is let go (let_go_of) under the device's
+    lock. Without let_go, for a caller that holds a shared device's lock, which is taken after a device's and never
+    before, such a device is only found not to be served; the next command or the watcher lets it go."""
+    state = read_json(DEVICES / udid / "device.json")
+    if not state or not state.get("booted"):
+        return None
+    record = simulator(udid)
+    if not record or record.get("state") != 1:
+        if let_go and (not record or not shared(state) or not state.get("real")):
+            with locked(udid):
+                still_served(udid)
+        return None
+    if shared(state) and state.get("since", 0) < booted_at():
+        # Served before the Mac last started: the shared device went down with it, and this device's apps too.
+        close(udid, state)
+        return None
+    if shared(state) and (state.get("real") or booted_for_real(record) > state.get("realSince", state.get("since", 0))):
+        # Shut down again by the Simulator, also when nothing saw it run. Booted by xcodebuild for a test, it is served
+        # again, with what it installed while it ran (take_real_installs, the next command that names it). Booted by
+        # another, Threading's panel or the real simctl, which shut it down again, it is shut down here too
+        # (threading-1). Who it was, if the log has already turned over, is taken to be xcodebuild.
+        by = state.get("realBy") if state.get("real") else booted_by(udid)
+        if by and "xcodebuild" not in by:
+            close(udid, state)
+            return None
+        state = {key: value for key, value in state.items() if key not in ("real", "realBy")}
+        state.update(realSince=booted_for_real(record) or time.time(), take=True)
+        write_json(DEVICES / udid / "device.json", state)
+    return state
+
+
+def still_served(udid):
+    """Inside the device's lock: the device's record while it is served here, else None, the device let go first if the
+    Simulator has booted it for real meanwhile or it is gone. An install or a launch holds the lock until its app is
+    written down, and checks with this under it: preview() asked before the lock, and a launch that went on into the
+    shared device after xcodebuild had booted the device left its app running beside the real device, in the data
+    container the device's install takes over. preview() lets go under the same lock, so it ends that app too."""
     state = read_json(DEVICES / udid / "device.json")
     if not state or not state.get("booted"):
         return None
@@ -197,23 +235,8 @@ def preview(udid):
                 stop(udid, entry)
             write_json(DEVICES / udid / "device.json", dict(state, real=time.time(), realBy=booted_by(udid)))
         return None
-    if shared(state) and state.get("since", 0) < booted_at():
-        # Served before the Mac last started: the shared device went down with it, and this device's apps too.
-        close(udid, state)
-        return None
-    if shared(state) and (state.get("real") or booted_for_real(record) > state.get("realSince", state.get("since", 0))):
-        # Shut down again by the Simulator, also when nothing saw it run. Booted by xcodebuild for a test, it is served
-        # again, with what it installed while it ran (take_real_installs, the next command that names it). Booted by
-        # another, Threading's panel or the real simctl, which shut it down again, it is shut down here too
-        # (threading-1). Who it was, if the log has already turned over, is taken to be xcodebuild.
-        by = state.get("realBy") if state.get("real") else booted_by(udid)
-        if by and "xcodebuild" not in by:
-            close(udid, state)
-            return None
-        state = {key: value for key, value in state.items() if key not in ("real", "realBy")}
-        state.update(realSince=booted_for_real(record) or time.time(), take=True)
-        write_json(DEVICES / udid / "device.json", state)
-    return state
+    # Booted for real and shut down again since preview() looked: preview() decides whether it is served again.
+    return None if state.get("real") else state
 
 
 CORESIMULATOR_LOG = Path.home() / "Library/Logs/CoreSimulator/CoreSimulator.log"
@@ -245,9 +268,9 @@ def booted_at():
     return time.time() - time.clock_gettime(time.CLOCK_MONOTONIC)
 
 
-def previews():
+def previews(let_go=True):
     """The devices that are booted here, of either kind, the one booted last first."""
-    found = [(path.parent.name, preview(path.parent.name)) for path in DEVICES.glob("*/device.json")]
+    found = [(path.parent.name, preview(path.parent.name, let_go)) for path in DEVICES.glob("*/device.json")]
     return sorted((item for item in found if item[1]), key=lambda item: -item[1].get("since", 0))
 
 
@@ -334,7 +357,7 @@ def promote(udid, state, simctl, device):
     with locked(udid):
         entries = apps(udid)
         live = [entry for entry in entries if running(udid, entry)]
-        front = max(live, key=lambda entry: entry.get("launched", 0)) if live else None
+        front = max(live, key=in_front) if live else None
         close(udid, state)
         # What is left to do once the device is up, kept until it is done: a first boot can take two minutes on a
         # busy Mac, as long as a caller may wait for a command, and the next command for the device finishes it.
@@ -498,6 +521,18 @@ def running(udid, entry):
     return status if status["running"] else None
 
 
+def in_front(entry):
+    """When the app last came to the front: when it was started, or since, when a launch or a URL found it running and
+    brought it forward. A screenshot is of the app in front; by its start alone, launch A, launch B, launch A again
+    captured B."""
+    return max(entry.get("launched", 0), entry.get("front", 0))
+
+
+def brought_forward(udid, entry):
+    entry["front"] = time.time()
+    write_json(app_folder(udid, entry["bundleIdentifier"]) / "install.json", entry)
+
+
 def stop(udid, entry):
     """Close the app's preview, or end its process in the shared device. False when there was none."""
     if not running(udid, entry):
@@ -515,7 +550,8 @@ def release():
         if not shared_device.standing(model):
             continue
         with shared_device.locked(model):
-            if not any(shared(state) and state.get("profile", shared_device.MODEL) == model for _, state in previews()):
+            # Without letting a device go, which takes the device's lock: a launch holds that and then waits for this one.
+            if not any(shared(state) and state.get("profile", shared_device.MODEL) == model for _, state in previews(let_go=False)):
                 shared_device.down(model)
 
 
@@ -1115,10 +1151,15 @@ def start(udid, state, entry, arguments, stdout, stderr):
                           f"Its output is in {stderr or out / 'stderr.txt'}\n"
                           f"To use the Simulator instead: {XCRUN} simctl boot {udid}   (then install and launch again)", 4)
         time.sleep(.1)
-    pid = json.loads((out / "session.json").read_text())["pid"]
-    entry.update(run=run, launched=time.time(), stdout=stdout or str(out / "stdout.txt"), stderr=stderr or str(out / "stderr.txt"),
-                 pids=[*entry.get("pids", []), pid][-50:])
-    write_json(app_folder(udid, bundle) / "install.json", entry)
+    try:
+        pid = json.loads((out / "session.json").read_text())["pid"]
+        entry.update(run=run, launched=time.time(), stdout=stdout or str(out / "stdout.txt"), stderr=stderr or str(out / "stderr.txt"),
+                     pids=[*entry.get("pids", []), pid][-50:])
+        write_json(app_folder(udid, bundle) / "install.json", entry)
+    except BaseException:
+        # Up, but not written down: nothing would ever stop it. Its supervisor closes it as for a Control-C.
+        child.send_signal(signal.SIGINT)
+        raise
     return pid
 
 
@@ -1147,11 +1188,16 @@ def start_shared(udid, state, entry, arguments, stdout, stderr):
         raise Failure(f"attrapp: {bundle} did not start in the shared device for {state['name']}: {error}\n"
                       f"Its output is in {stderr}\n"
                       f"To use the Simulator instead: {XCRUN} simctl boot {udid}   (then install and launch again)", 4) from error
-    if appearance != "light":
-        # Again by its process, should the home-screen process not have known the program by its path.
-        shared_device.ask(dict(ask="appearance", pid=pid, style=appearance), standing)
-    entry.update(run=run, pid=pid, owner=owner, launched=time.time(), stdout=stdout, stderr=stderr, pids=[*entry.get("pids", []), pid][-50:])
-    write_json(app_folder(udid, bundle) / "install.json", entry)
+    try:
+        if appearance != "light":
+            # Again by its process, should the home-screen process not have known the program by its path.
+            shared_device.ask(dict(ask="appearance", pid=pid, style=appearance), standing)
+        entry.update(run=run, pid=pid, owner=owner, launched=time.time(), stdout=stdout, stderr=stderr, pids=[*entry.get("pids", []), pid][-50:])
+        write_json(app_folder(udid, bundle) / "install.json", entry)
+    except BaseException:
+        # Started, but not written down: no later command would know to end it, and it ran on in the shared device.
+        shared_device.end(pid, owner)
+        raise
     return pid
 
 
@@ -1188,6 +1234,8 @@ def launch(arguments):
     for flag in flags.keys() - {"--console", "--console-pty", "--terminate-running-process", "--stdout", "--stderr"}:
         raise refused("launch " + flag, udid, state, ["launch", *options, *arguments], arguments[0])
     with locked(udid):
+        if not still_served(udid):
+            raise Real                                  # booted for real since target() looked: the Simulator's to launch in
         entry = installed(udid, bundle)
         if not entry:
             raise Failure(NOT_INSTALLED.format(bundle=bundle) if shared(state) else
@@ -1201,6 +1249,7 @@ def launch(arguments):
                     shared_device.ask(dict(ask="front", pid=pid), shared_host(udid))
                 except (OSError, ValueError):
                     pass
+            brought_forward(udid, entry)
         else:
             stop(udid, entry)
             try:
@@ -1238,7 +1287,7 @@ def io(arguments):
     live = [entry for entry in apps(udid) if running(udid, entry)]
     if not live and not shared(state):
         raise Failure(f"attrapp: no app is running on {place(state)}, so it has no screen to capture; launch one first")
-    entry = max(live, key=lambda entry: entry.get("launched", 0)) if live else None
+    entry = max(live, key=in_front) if live else None
     if not entry:
         try:
             # None of its apps runs: the device shows its home screen, as a Simulator whose apps are all closed does. It
@@ -1365,6 +1414,8 @@ def openurl(arguments):
         # The shared device has no Safari or system apps: the device itself is booted for the URL.
         promote(udid, state, ["openurl", *arguments], arguments[0])
     with locked(udid):
+        if not still_served(udid):
+            raise Real
         claiming = [entry for entry in apps(udid) if scheme in schemes(entry)]
         if not claiming:
             raise Failure(f"attrapp: no app on {place(state)} declares the URL scheme `{scheme}`, and "
@@ -1372,9 +1423,11 @@ def openurl(arguments):
                           f"Safari or system apps to open it.\nTo start the device in the Simulator instead: {XCRUN} simctl boot {udid}   "
                           "(then install and launch again)")
         # As on a device, an app that is not running is started for the URL; one that runs is preferred.
-        entry = max(claiming, key=lambda entry: (bool(running(udid, entry)), entry.get("launched", 0)))
+        entry = max(claiming, key=lambda entry: (bool(running(udid, entry)), in_front(entry)))
         try:
-            if not running(udid, entry):
+            if running(udid, entry):
+                brought_forward(udid, entry)            # as SpringBoard brings the app that opens a URL forward
+            else:
                 start(udid, state, entry, [], None, None)
             if shared(state):
                 # UIKit's own action for a URL, sent to the app's scene by the home-screen process as SpringBoard sends it.

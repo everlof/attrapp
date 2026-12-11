@@ -237,7 +237,7 @@ def snapshot(path):
 
 def page(data):
     """The page; with `data` it shows that weighing and asks for no other, without it it asks the server every few seconds."""
-    return PAGE.replace("/*DATA*/null", json.dumps(data) if data else "null")
+    return PAGE.replace("/*DATA*/null", processes.in_script(data) if data else "null")
 
 
 PAGE = """<!doctype html>

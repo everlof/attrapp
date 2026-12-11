@@ -370,6 +370,33 @@ class DeviceTests(Folders):
         self.assertTrue((folder / "copy-1/Example.app/Contents/Info.plist").exists())
 
     @unittest.skipUnless(PREVIEW, "this copy of attrapp has no preview")
+    def test_a_preview_that_is_up_but_not_written_down_is_closed(self):
+        # The preview came up, and its install.json could not be written: its supervisor is told to close it, as for a
+        # Control-C, since no later command would know to (AUDIT, 10 December).
+        simctl.dispatch(["boot", PRO])
+        self.install()
+        children = []
+
+        def supervisor(arguments, **options):
+            out = Path(arguments[-1][:-len(".spec.json")])
+            out.mkdir(parents=True)
+            (out / "session.json").write_text(json.dumps(dict(pid=4242)))
+            (out / "ready.json").write_text("{}")
+            children.append(types.SimpleNamespace(poll=lambda: None, send_signal=lambda number: children.append(number)))
+            return children[0]
+
+        written = simctl.write_json
+
+        def refused(path, value):
+            if path.name == "install.json":
+                raise OSError(28, "No space left on device")
+            written(path, value)
+
+        with patch.object(simctl.subprocess, "Popen", side_effect=supervisor), patch.object(simctl, "write_json", side_effect=refused):
+            self.assertIn("No space left", str(self.failure("launch", PRO, "com.example.app")))
+        self.assertEqual(children[1:], [simctl.signal.SIGINT])
+
+    @unittest.skipUnless(PREVIEW, "this copy of attrapp has no preview")
     def test_reinstall_migrates_legacy_preferences_only_after_preparation_succeeds(self):
         import app_bundle
         import convert_app
@@ -857,6 +884,61 @@ class SharedTests(Folders):
         self.assertEqual((simctl.preview(ONE), simctl.preview(TWO), one in self.host.processes, two in self.host.processes, self.host.up_now),
                          (None, None, False, False, False))
 
+    def test_a_launch_under_way_when_the_simulator_boots_the_device_leaves_no_app_running(self):
+        # xcodebuild boots the device while a launch is starting its app in the shared device: the watcher that lets the
+        # device go waits for the launch to write its process down, and then ends it (AUDIT, 10 December).
+        self.boot(ONE)
+        self.install(ONE)
+        start, watcher = self.host.start, []
+
+        def booted_meanwhile(*arguments, **options):
+            started = start(*arguments, **options)
+            self.simulator(ONE, "Agent one", "iPhone-18-Pro", state=3)
+            watcher.append(threading.Thread(target=simctl.previews))
+            watcher[0].start()
+            watcher[0].join(.3)
+            self.assertTrue(watcher[0].is_alive())     # held by the launch's lock until the process is written down
+            return started
+
+        with patch.object(self.host, "start", side_effect=booted_meanwhile):
+            pid = self.launched(ONE, "com.example.app")
+        watcher[0].join(10)
+        self.assertEqual((pid in self.host.processes, simctl.preview(ONE), bool(simctl.read_json(simctl.DEVICES / ONE / "device.json")["real"])),
+                         (False, None, True))
+
+    def test_a_launch_after_the_simulator_booted_the_device_is_the_simulators(self):
+        # Booted for real between the stand-in's look at the device and its lock: the launch starts nothing in the shared
+        # device and goes to the real simctl; the device is let go there and then.
+        self.boot(ONE)
+        self.install(ONE)
+        self.launched(ONE, "com.example.app")
+        target = simctl.target
+
+        def booted_meanwhile(name):
+            found = target(name)
+            self.simulator(ONE, "Agent one", "iPhone-18-Pro", state=3)
+            return found
+
+        with patch.object(simctl, "target", side_effect=booted_meanwhile), self.assertRaises(simctl.Real):
+            simctl.dispatch(["launch", "--terminate-running-process", ONE, "com.example.app"])
+        self.assertEqual((self.host.processes, simctl.preview(ONE)), ({}, None))
+
+    def test_a_launch_that_fails_after_its_app_started_ends_the_app(self):
+        # The home-screen process does not answer when it is told the started app's appearance: the launch fails, and the
+        # app it started, which install.json would never name, is ended (AUDIT, 10 December).
+        self.boot(ONE)
+        self.install(ONE)
+        self.assertEqual(simctl.dispatch(["ui", ONE, "appearance", "dark"]), 0)
+
+        def ask(request, host=None, limit=20):
+            if "pid" in request:
+                raise OSError("the home-screen process did not answer")
+            return {}
+
+        with patch.object(self.host, "ask", side_effect=ask):
+            self.assertIn("did not answer", str(self.failure("launch", ONE, "com.example.app")))
+        self.assertEqual((self.host.processes, simctl.installed(ONE, "com.example.app").get("pid")), ({}, None))
+
     def test_a_device_the_simulator_booted_while_nobody_looked_is_served_again(self):
         # Served, and straight after the boot xcodebuild's test in the device of its own, booted and shut down again by
         # xcodebuild while the shared device was down: no watcher ran, and no command saw it run (hybrid-2).
@@ -1081,6 +1163,24 @@ class SharedTests(Folders):
         with self.assertRaises(simctl.Promoted) as raised:
             simctl.dispatch(["io", ONE, "recordVideo", "a.mov"])
         self.assertEqual(raised.exception.simctl, ["io", ONE, "recordVideo", "a.mov"])
+
+    def test_a_launch_of_an_app_that_runs_brings_it_forward_for_the_screenshot(self):
+        # Launch A, launch B, launch A again: A is in front, and the screenshot is A's, as on a device (AUDIT, 10 December).
+        self.boot(ONE)
+        self.install(ONE)
+        other = self.root / "builds/Other.app"
+        shutil.copytree(self.source, other)
+        (other / "Info.plist").write_bytes(plistlib.dumps(dict(CFBundleIdentifier="com.example.other", CFBundleExecutable="Example")))
+        build = lambda source: app_bundle.AppBundle(source, source, source / "Example", "com.example.other", 7, "catalyst", False)
+        with patch.object(app_bundle, "detect", side_effect=build), patch("sys.stderr", io.StringIO()):
+            self.assertEqual(simctl.dispatch(["install", ONE, str(other)]), 0)
+        first = self.launched(ONE, "com.example.app")
+        self.launched(ONE, "com.example.other")
+        self.assertEqual(self.launched(ONE, "com.example.app"), first)
+        shot = self.root / "shot.png"
+        with patch("sys.stderr", io.StringIO()):
+            self.assertEqual(simctl.dispatch(["io", ONE, "screenshot", str(shot)]), 0)
+        self.assertEqual(shot.read_bytes(), f"the picture of {first}".encode())
 
     def test_appearance_is_each_devices_own(self):
         self.boot(ONE, TWO)
@@ -1714,6 +1814,47 @@ class LightTests(Folders):
         self.assertFalse(light_device.home_job(PRO, lab).exists())
         call = journal.calls()[-1]
         self.assertEqual((call["light"], call["lightError"]), ("whole", "disk full"))
+
+    def test_an_apply_ended_between_its_writes_is_undone_by_light_off_and_by_the_next_apply(self):
+        # A process ended where no except runs, after the list and the job but before the record (review of 10 December):
+        # `off` had taken the job away and left SpringBoard off, a device with no home screen of either kind.
+        lab = types.SimpleNamespace(HOME_IDENTIFIER="dev.home", SHELL_SERVICES=("the.app.services",), ALERT_SERVICE="the.alerts", LAZY_LABEL="lab.lazy.", APP_JOBS=(),
+                                    STATUS_JOBS=(), LOG_JOBS=(), jobs=lambda udid: {"com.apple.springboard": "SpringBoard", "dev.home": "homescreen"})
+        host = types.SimpleNamespace(lab=lambda: lab, home_screen=lambda tool: Path("/built/homescreen"))
+        self.simulator(PRO, "Work phone", "iPhone-18-Pro")
+        settings.LOCAL.write_text(json.dumps(dict(simctl=dict(lightKeyboard=False, lightNotifications=False, lightLazy=False, lightIdleExit=0))))
+        switches, job, pending = light_device.switches(PRO), light_device.home_job(PRO, lab), light_device.pending(PRO)
+
+        class Ended(BaseException):
+            pass
+
+        def ended_there(udid, record):
+            left[:] = [(path, path.read_bytes() if path.exists() else None) for path in (switches, job, pending)]
+            raise Ended
+
+        for somebody in (plistlib.dumps({"com.apple.searchd": True}), None):
+            for undo in ("off", "apply"):
+                switches.unlink(missing_ok=True)
+                if somebody is not None:
+                    switches.parent.mkdir(parents=True, exist_ok=True)
+                    switches.write_bytes(somebody)
+                left = []
+                with patch.object(light_device, "shared_device", host):
+                    with patch.object(light_device, "_keep", side_effect=ended_there), self.assertRaises(Ended):
+                        light_device.apply(PRO, "empty")
+                    for path, data in left:                    # the files as the ended process left them: its except never ran
+                        path.write_bytes(data) if data is not None else path.unlink(missing_ok=True)
+                    self.assertTrue(plistlib.loads(switches.read_bytes())["com.apple.springboard"])
+                    self.assertTrue(job.exists())
+                    self.assertIsNone(light_device.state(PRO))
+                    if undo == "off":
+                        self.assertEqual(simctl.make_light(PRO, "off")["light"], None)
+                    else:
+                        self.assertEqual(light_device.apply(PRO, "slim", unless_light=True)["level"], "slim")
+                        self.assertTrue(light_device.remove(PRO))
+                self.assertEqual(switches.read_bytes() if switches.exists() else None, somebody)
+                self.assertFalse(job.exists() or pending.exists())
+                self.assertIsNone(light_device.state(PRO))
 
     def test_light_off_restores_the_original_switches_after_reapplication(self):
         self.simulator(PRO, "Work phone", "iPhone-18-Pro")

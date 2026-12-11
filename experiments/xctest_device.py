@@ -231,7 +231,8 @@ def boot_real(udid, off, out):
     (out / "switched-off.json").write_text(json.dumps(off, indent=1) + "\n")
 
 
-def boot_empty(udid, extra, out, boot=True, keyboard=False, environment=None, notifications=None, lazy=None, idle_exit=None, alerts=None):
+def boot_empty(udid, extra, out, boot=True, keyboard=False, environment=None, notifications=None, lazy=None, idle_exit=None, alerts=None,
+               watch=True, copies=()):
     """The device as empty_device.py and the stand-in's shared route boot theirs, with `extra` jobs left on.
     Without `boot` everything is written and the device is left shut down for somebody else to boot. With `keyboard`
     the home-screen job owns the keyboard arbiter's Mach service, starts the arbiter and tells backboardd where keys go,
@@ -242,7 +243,11 @@ def boot_empty(udid, extra, out, boot=True, keyboard=False, environment=None, no
     bluetooth_device.py). With `lazy`, `services` or `events`, every job that starts only when it is asked for
     is left on as well, and launchd starts it when something asks (empty_device.on_demand); with `copies` the
     daemons that an app's frameworks ask for are copied into the device to start only when asked for too, and with
-    `all-copies` every daemon that starts by itself or on events (empty_device.lazy_copies). With `idle_exit` the
+    `all-copies` every daemon that starts by itself or on events (empty_device.lazy_copies). With `lazy` and not `watch`
+    the launcher of an Apple Watch's companion daemons stays off, as in a light device without simctl.lightWatch
+    (empty_device.WATCH_LAUNCHER). `copies` names daemons to copy so without the rest of `lazy`: the photo library's
+    com.apple.assetsd for an app that saves to it, where every job left on to be asked for would weigh 0.7 GB more in
+    a test run (camera-tests-28). With `idle_exit` the
     home-screen process ends a daemon that allows it once it has been clean that many seconds. With `alerts` it
     takes SpringBoard's service for the system's alerts and answers the permission questions so (homescreen.m)."""
     out = pathlib.Path(out).absolute()          # the device's launchd takes a job's relative output path from / (not_up)
@@ -279,8 +284,11 @@ def boot_empty(udid, extra, out, boot=True, keyboard=False, environment=None, no
         copy.unlink()                                # an earlier boot's
     if lazy:
         keep |= set(tool.on_demand(udid, events=lazy == "events", asked=lazy not in ("copies", "all-copies")))
-    if lazy in ("copies", "all-copies"):
-        for label, job in tool.lazy_copies(besides=keep, only=None if lazy == "all-copies" else tool.FRAMEWORK_DAEMONS).items():
+        if not watch:
+            keep -= set(tool.WATCH_LAUNCHER)
+    if lazy in ("copies", "all-copies") or copies:
+        only = None if lazy == "all-copies" else (*(tool.FRAMEWORK_DAEMONS if lazy == "copies" else ()), *copies)
+        for label, job in tool.lazy_copies(besides=keep, only=only).items():
             (home_job(udid).parent / f"{label}.plist").write_bytes(plistlib.dumps(job, fmt=plistlib.FMT_XML))
             keep.add(label)
     known = tool.jobs(udid)

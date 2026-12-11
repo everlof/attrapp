@@ -164,10 +164,21 @@ def described(names, runtime_root=None, device_data=None):
     return result
 
 
+def in_script(value):
+    """`value` as JSON fit to stand in a page's <script> element. As json.dumps writes it, a string holding `</script>`
+    ends the element there and what follows is read as the page's own HTML, and a device's name, which goes into
+    attrapp monitor's snapshots and from there into support bundles, is whatever its maker chose. Escaped as \\u, the
+    characters mean the same to JavaScript and nothing to HTML."""
+    text = json.dumps(value)
+    for character in "&<>\u2028\u2029":
+        text = text.replace(character, f"\\u{ord(character):04x}")
+    return text
+
+
 def page(path=None):
     """The catalog as a page that needs nothing else; written to `path` when given, else returned."""
     entries = sorted(catalog().values(), key=lambda entry: (entry.get("where") != "device", entry["name"].lower()))
-    text = PAGE.replace("/*ENTRIES*/[]", json.dumps(entries)).replace("/*REASONS*/{}", json.dumps(REASONS))
+    text = PAGE.replace("/*ENTRIES*/[]", in_script(entries)).replace("/*REASONS*/{}", in_script(REASONS))
     if path:
         pathlib.Path(path).write_text(text, encoding="utf-8")
         return str(pathlib.Path(path).resolve())

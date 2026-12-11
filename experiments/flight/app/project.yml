@@ -39,6 +39,7 @@ targets:
         NSPhotoLibraryUsageDescription: The flight recorder's fixture says what it was told of its permissions.
         NSMotionUsageDescription: The flight recorder's fixture says what it was told of its permissions.
         NSMicrophoneUsageDescription: The flight recorder's fixture says what it heard when it opened.
+        NSCameraUsageDescription: The flight recorder's fixture reads QR codes with the camera.
         NFCReaderUsageDescription: The flight recorder's fixture says what the tag near it held when it opened.
         NSBluetoothAlwaysUsageDescription: The flight recorder's fixture follows a heart-rate strap.
     settings:

@@ -27,6 +27,8 @@ targets:
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
         NSCameraUsageDescription: "Scanner reads codes with the camera."
+        NSMicrophoneUsageDescription: "Scanner records sound with its movies."
+        NSPhotoLibraryUsageDescription: "Scanner saves its Live Photos to the photo library and reads them back."
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.scratch.simulacrum.scanner

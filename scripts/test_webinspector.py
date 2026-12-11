@@ -407,8 +407,9 @@ class StandInKinds:
 
 
 class Relay(threading.Thread):
-    """webinspectord as the host meets it: one application with one page, whose page target answers every command, and
-    that sends a load's events when told to and as the host carries out its decision on it."""
+    """webinspectord as the host meets it: one application with one page, whose page target answers every command but
+    those of `held_back`, and that sends a load's events when told to and as the host carries out its decision on it.
+    Once the host has gone it stops, as webinspectord does, and `close` takes its sockets away."""
 
     def __init__(self, path):
         super().__init__(daemon=True)
@@ -416,19 +417,50 @@ class Relay(threading.Thread):
         self.server.bind(path)
         self.server.listen(1)
         self.commands, self.connection, self.sender, self.lock = [], None, None, threading.Lock()
+        self.held_back, self.stopped = set(), threading.Event()
 
     def run(self):
-        self.connection, _ = self.server.accept()
-        frames = wi.Frames()
-        while True:
+        self.server.settimeout(0.1)
+        while self.connection is None:
+            if self.stopped.is_set():
+                return
             try:
-                data = self.connection.recv(1 << 16)
+                self.connection, _ = self.server.accept()
+            except TimeoutError:
+                continue
             except OSError:
                 return
-            if not data:
+        self.connection.settimeout(None)
+        frames = wi.Frames()
+        while not self.stopped.is_set():
+            try:
+                data = self.connection.recv(1 << 16)
+                if not data:
+                    return
+                for message in frames.feed(data):
+                    self.handle(message["__selector"], message["__argument"])
+            except OSError:                              # the host has gone, or `close`
                 return
-            for message in frames.feed(data):
-                self.handle(message["__selector"], message["__argument"])
+
+    def close(self):
+        self.stopped.set()
+        for each in (self.connection, self.server):
+            if each is not None:
+                try:
+                    each.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                each.close()
+        self.join(5)
+        if self.connection is not None:              # accepted as `close` began
+            self.connection.close()
+
+    def app_gone(self):
+        self.send("_rpc_applicationDisconnected:", {"WIRApplicationIdentifierKey": "PID:42"})
+
+    def hang_up(self):
+        """webinspectord's end of the connection closed, as when the device shuts down."""
+        self.connection.shutdown(socket.SHUT_RDWR)
 
     def send(self, selector, argument):
         with self.lock:
@@ -459,6 +491,8 @@ class Relay(threading.Thread):
             inner = json.loads(message["params"]["message"])
             self.commands.append((inner["method"], inner.get("params")))
             self.data({"result": {}, "id": message["id"]})
+            if inner["method"] in self.held_back:
+                return
             result = {"body": '{"said": "from the Mac"}', "base64Encoded": False} if inner["method"] == "Network.getResponseBody" else {}
             self.data({"method": "Target.dispatchMessageFromTarget", "params": {"targetId": "page-6", "message": json.dumps({"result": result, "id": inner["id"]})}})
             self.carry_out(inner["method"], inner.get("params") or {})
@@ -493,8 +527,15 @@ class Host(unittest.TestCase):
             patcher = mock.patch.object(target, value, (lambda udid: self.home) if value == "folder" else StandInKinds)
             patcher.start()
             self.addCleanup(patcher.stop)
+        # An exception in any thread, the host's or the stand-in's, fails the test rather than being printed.
+        self.thread_faults = []
+        patcher = mock.patch.object(threading, "excepthook", lambda raised: self.thread_faults.append(raised.exc_value))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(lambda: self.assertEqual(self.thread_faults, []))
         self.relay = Relay(str(self.folder / "r.sock"))
         self.relay.start()
+        self.addCleanup(self.relay.close)
 
     def answer(self, arguments):
         raise AssertionError(f"simctl {arguments} was called")
@@ -580,6 +621,43 @@ class Host(unittest.TestCase):
             self.assertEqual(self.relay.commands[-1], ("Network.setInterceptionEnabled", {"enabled": False}))
         finally:
             host.close()
+
+    def held_body(self, end, **host):
+        """A load whose body the page never gives, and how it is written down when `end(host)` ends the wait."""
+        self.relay.held_back.add("Network.getResponseBody")
+        host = wi.Host("UDID", errors="inspector", path=str(self.folder / "r.sock"), keep_log=False, **host)
+        try:
+            self.assertTrue(self.until(lambda: host.ready.get(42) == 1))
+            self.relay.request("0.4", "http://127.0.0.1:5860/web/style.css?round=4")
+            self.assertTrue(self.until(lambda: host.bodies), host.problems)
+            self.assertEqual(host.entries, [])
+            end(host)
+            self.assertTrue(self.until(lambda: host.entries, 5), host.timeline)
+            self.assertFalse(host.bodies)
+        finally:
+            host.close()
+        entry, = host.entries
+        self.assertEqual((entry["response"]["status"], entry["_served"]), (200, "server"))
+        self.assertNotIn("text", entry["response"]["content"])
+        self.assertEqual(len((self.home / "web.ndjson").read_text().splitlines()), 1)
+        return entry["_bodyMissing"]
+
+    def test_a_load_whose_page_goes_before_its_body_is_written_down_without_it(self):
+        # It was taken from the loads while its body was awaited, and nothing wrote it down when the page went.
+        self.assertIn("app went away", self.held_body(lambda host: self.relay.app_gone()))
+
+    def test_a_load_waiting_for_its_body_when_webinspectord_hangs_up_is_written_down(self):
+        self.assertIn("connection to webinspectord ended", self.held_body(lambda host: self.relay.hang_up()))
+
+    def test_a_body_never_answered_is_waited_for_a_while(self):
+        with mock.patch.object(wi, "BODY_WAIT", 0.2):
+            self.assertIn("no answer to Network.getResponseBody", self.held_body(lambda host: None))
+
+    def test_a_load_waiting_for_its_body_when_the_host_ends_is_in_the_archive(self):
+        out = self.folder / "out"
+        self.assertIn("host ended", self.held_body(lambda host: host.close(), out=out))
+        entry, = json.loads((out / "web.har").read_text())["log"]["entries"]
+        self.assertIn("host ended", entry["_bodyMissing"])
 
     def test_one_host_for_a_device(self):
         (self.home / "web").mkdir(parents=True)

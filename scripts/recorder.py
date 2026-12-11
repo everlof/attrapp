@@ -55,6 +55,8 @@ LATE = 20
 PENDING, RECORD = 120, 10
 # How often the recorder says it is alive, in its state file, and looks whether its own files changed.
 BEAT = 60
+# How many names of devices it saw made or asked for are kept across a start, for the deletes that come later.
+NAMES_KEPT = 200
 
 STAMP = r"^(\w{3} [ \d]\d \d\d:\d\d:\d\d) \S+ "
 # The asking process's own line, written by CoreSimulator's framework in that process; the service's two lines name the new device.
@@ -319,6 +321,30 @@ class Recorder:
             stamp, udid = found.groups()
             self.write(dict(time=journal.now(), logged=stamp, event="delete", device=udid, name=self.names.pop(udid, None) or named(udid)))
 
+    def pending(self):
+        """What it still waits on, as JSON: kept with the log's place, since the lines that began these requests lie before
+        it and are not read again. A recorder started again without them had lost a create whose maker's line it had read,
+        or made light at simctl.light's level a device whose maker had ATTRAPP_LIGHT=off (review of 10 December)."""
+        return dict(sent=self.sent, requested=self.requested, peers=[dict(entry, key=list(entry["key"])) for entry in self.peers],
+                    own=[dict(entry, key=list(entry["key"])) for entry in self.own], names=dict(list(self.names.items())[-NAMES_KEPT:]))
+
+    def resume(self, kept):
+        """What the recorder before this one still waited on, as `pending` gave it; nothing where it kept none, as one before
+        10 December, or where what it kept is not of that form."""
+        try:
+            sent = [dict(entry) for entry in kept["sent"] if isinstance(entry["at"], (int, float)) and entry["name"] and entry["set"]]
+            requested = [dict(entry) for entry in kept["requested"] if isinstance(entry["at"], (int, float)) and entry["name"]]
+            peers = [dict(entry, key=(int(entry["key"][0]), str(entry["key"][1]), str(entry["key"][2]))) for entry in kept["peers"]
+                     if isinstance(entry["at"], (int, float)) and len(entry["key"]) == 3]
+            own = [dict(entry, key=(int(entry["key"][0]), str(entry["key"][1]), str(entry["key"][2]))) for entry in kept["own"]
+                   if isinstance(entry["at"], (int, float)) and len(entry["key"]) == 3]
+            names = {str(udid): name for udid, name in kept["names"].items()}
+        except (TypeError, KeyError, ValueError, AttributeError, IndexError):
+            return False
+        self.sent[:], self.requested[:], self.peers[:], self.own[:] = sent, requested, peers, own
+        self.names.update(names)
+        return True
+
     def settle(self, now=None):
         """Write down each boot or shutdown the service was asked for whose asking process wrote no line of its own."""
         now = time.time() if now is None else now
@@ -467,9 +493,13 @@ def state():
 
 def keep(values):
     try:
+        text = json.dumps(values, indent=2)
+    except (TypeError, ValueError):                  # the place is kept all the same, without what it waits on
+        text = json.dumps(dict(values, pending=None), indent=2)
+    try:
         journal.PLACES[0].mkdir(mode=0o700, parents=True, exist_ok=True)
         temporary = journal.PLACES[0] / f"{STATE}.{os.getpid()}"
-        temporary.write_text(json.dumps(values, indent=2) + "\n")
+        temporary.write_text(text + "\n")
         temporary.replace(journal.PLACES[0] / STATE)
     except OSError:
         pass
@@ -502,6 +532,7 @@ def run(until=None):
         pass                                         # making a device light says why it cannot, when it is asked to
     last = state()
     recorder, began, files = Recorder(), time.time(), sources()
+    recorder.resume(last.get("pending"))
     beat, count = 0.0, last.get("lines", 0)
     earlier = []
     try:                                             # the log turned over while the recorder was away: the rest of the old one first
@@ -536,14 +567,14 @@ def run(until=None):
             if time.time() - beat >= BEAT:
                 beat = time.time()
                 inode, offset = tail.position()
-                keep(dict(pid=os.getpid(), since=began, alive=beat, inode=inode, offset=offset, lines=count))
+                keep(dict(pid=os.getpid(), since=began, alive=beat, inode=inode, offset=offset, lines=count, pending=recorder.pending()))
                 if sources() != files:
                     return dict(ended="a file of attrapp's that it runs changed")
             tail.wait(5)
     finally:
         if done:                                     # else the last beat's place: lines read twice rather than lost
             inode, offset = tail.position()
-            keep(dict(pid=os.getpid(), since=began, alive=time.time(), inode=inode, offset=offset, lines=count))
+            keep(dict(pid=os.getpid(), since=began, alive=time.time(), inode=inode, offset=offset, lines=count, pending=recorder.pending()))
     return dict(ended="until")
 
 

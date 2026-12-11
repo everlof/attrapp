@@ -62,6 +62,7 @@
 #include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <mach-o/getsect.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -264,8 +265,15 @@ static NSMutableDictionary *Memory(void) {
     return [parsed isKindOfClass:NSDictionary.class] ? parsed : [NSMutableDictionary dictionary];
 }
 
-// What a tag holds now changed: its NDEF, its blocks, the blocks locked, as `changes` names them.
+// What a tag holds now changed: its NDEF, its blocks, the blocks locked, as `changes` names them. Read, changed and
+// written back with field.lock held, the lock nfc_device.py takes to change the field or clear what tags hold: two
+// apps that wrote at once, or a write while `attrapp nfc clear` ran, lost one of the two otherwise.
 static void Remember(NSString *identifier, NSDictionary *changes) {
+    NSString *folder = Folder();
+    if (!folder) return;
+    [NSFileManager.defaultManager createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:NULL];
+    int lock = open([folder stringByAppendingPathComponent:@"field.lock"].fileSystemRepresentation, O_WRONLY | O_APPEND | O_CREAT, 0644);
+    if (lock < 0 || flock(lock, LOCK_EX)) Say(@"could not lock field.lock; what the tag holds is kept without it");
     NSMutableDictionary *memory = Memory();
     NSMutableDictionary *held = [memory[identifier.uppercaseString] isKindOfClass:NSDictionary.class] ? [memory[identifier.uppercaseString] mutableCopy]
                                                                                                      : [NSMutableDictionary dictionary];
@@ -273,8 +281,8 @@ static void Remember(NSString *identifier, NSDictionary *changes) {
     memory[identifier.uppercaseString] = held;
     NSData *data = [NSJSONSerialization dataWithJSONObject:memory options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys |
                                                                           NSJSONWritingWithoutEscapingSlashes error:NULL];
-    NSString *path = [Folder() stringByAppendingPathComponent:@"memory.json"];
-    [data writeToFile:path atomically:YES];
+    [data writeToFile:[folder stringByAppendingPathComponent:@"memory.json"] atomically:YES];
+    if (lock >= 0) close(lock);
 }
 
 static NSDictionary *NdefInMemory(NSDictionary *tag);

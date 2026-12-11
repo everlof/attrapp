@@ -178,14 +178,21 @@ def _apply_held(udid, level):
     # and puts that list back, so that the device is whole, as `create` then says, and not half light with no record
     # that `attrapp light … off` could undo (review of 6 December, partial-apply.json).
     written, before = [], switches(udid).read_bytes() if switches(udid).exists() else None
+    # The list as it was is kept before the first file is written: a process ended between the writes, where no except
+    # runs, left the home-screen job and SpringBoard off with no record, and `off` then took the job away and left
+    # SpringBoard off, a device with no home screen at all (review of 10 December). `_remove` puts it back from here.
+    _write(pending(udid), (json.dumps(dict(since=time.time(), previousSwitches=_encoded(before))) + "\n").encode())
     try:
-        return _apply(udid, level, asked, keyboard, notifications, lazy, idle_exit, answer, written, watch, before)
+        made = _apply(udid, level, asked, keyboard, notifications, lazy, idle_exit, answer, written, watch, before)
     except BaseException:
         for path in reversed(written):
             path.unlink(missing_ok=True)
         if before is not None:
             _write(switches(udid), before)
+        pending(udid).unlink(missing_ok=True)
         raise
+    pending(udid).unlink(missing_ok=True)
+    return made
 
 
 def _apply(udid, level, asked, keyboard, notifications, lazy, idle_exit, answer, written, watch=True, before=None):
@@ -250,7 +257,7 @@ def _apply(udid, level, asked, keyboard, notifications, lazy, idle_exit, answer,
     _write(switches(udid), plistlib.dumps(off))
     record = dict(level=level, asked=asked, since=time.time(), jobsOff=sum(off.values()), said=said)
     # Keep the original bytes across successful applies too, including a change from one light level to another.
-    record["previousSwitches"] = base64.b64encode(before).decode("ascii") if before is not None else None
+    record["previousSwitches"] = _encoded(before)
     if level == "empty":
         record["keyboard"] = keyboard
         record["notifications"] = notifications
@@ -258,6 +265,15 @@ def _apply(udid, level, asked, keyboard, notifications, lazy, idle_exit, answer,
         record["watch"] = watch
     _keep(udid, record)
     return record
+
+
+def pending(udid):
+    """Where `apply` keeps the list a device had before it, while it writes: there only until its record is kept."""
+    return DEVICES / udid / "light-pending.json"
+
+
+def _encoded(before):
+    return base64.b64encode(before).decode("ascii") if before is not None else None
 
 
 def _write(path, data):
@@ -331,26 +347,40 @@ def remove(udid):
 
 
 def _remove(udid):
-    record = state(udid)
-    if not record:
+    record, unfinished = state(udid), _pending(udid)
+    if not record and not unfinished:
         return _remove_lab_jobs(udid)
     device = simulator(udid)
     if device and device.get("state") != 1:
         raise ValueError(f"{device.get('name')} is not shut down; shut it down before its list of jobs is taken away")
-    previous = record.get("previousSwitches")
+    # An apply that was ended before its record was kept wrote some of its files: the list it found is in its own file,
+    # and what it wrote may be either level's, so the lab's jobs go as well.
+    previous = (unfinished or record).get("previousSwitches")
     if previous is not None:
         original = base64.b64decode(previous, validate=True)
         switches(udid).parent.mkdir(parents=True, exist_ok=True)
         _write(switches(udid), original)
     else:
         switches(udid).unlink(missing_ok=True)
-    if record.get("level") == "empty":
+    if unfinished:
+        _remove_lab_jobs(udid)
+    elif record.get("level") == "empty":
         lab = shared_device.lab()
         home_job(udid, lab).unlink(missing_ok=True)
         for copy in home_job(udid, lab).parent.glob(f"{lab.LAZY_LABEL}*.plist"):
             copy.unlink()                            # a whole boot would find two jobs for one service
     (DEVICES / udid / "light.json").unlink(missing_ok=True)
+    pending(udid).unlink(missing_ok=True)
     return True
+
+
+def _pending(udid):
+    """What an apply that was ended half way kept of the device's list before it wrote, or None."""
+    try:
+        found = json.loads(pending(udid).read_text())
+    except (OSError, ValueError):
+        return None
+    return found if isinstance(found, dict) and "previousSwitches" in found else None
 
 
 def _remove_lab_jobs(udid):

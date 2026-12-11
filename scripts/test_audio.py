@@ -358,11 +358,31 @@ class Device(unittest.TestCase):
         self.assertEqual((self.calls, self.links), ([], []))
 
     def test_a_setting_the_device_did_not_write_is_said_to_be_unwritten(self):
+        waited = []
         with mock.patch.object(audio_device.xctest, "SIMULATORS", pathlib.Path(self.scratch.name)), \
-                mock.patch.object(audio_device, "until", lambda test, limit, step=0.5: test()):
+                mock.patch.object(audio_device, "until", lambda test, limit, step=0.5: waited.append(limit) or test()):
             result = audio_device.change("UDID", ["volume", "30"])
         self.assertFalse(result["written"])
         self.assertNotIn("volume", result)
+        # Posted again every five seconds of the limit, as the bridge wrote a post late or not at all on a busy Mac.
+        self.assertEqual(waited, [5.0, 5.0, 5.0])
+        self.assertEqual([call[2] for call in self.calls], ["notifyutil"] * 3)
+
+    def test_a_setting_written_after_it_was_posted_again_is_written(self):
+        posts = []
+
+        def bridge(*arguments, limit=300):
+            posts.append(arguments)
+            if len(posts) == 2:                      # the second post written, the first lost
+                path = pathlib.Path(self.scratch.name) / "UDID" / audio_device.SETTINGS
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(plistlib.dumps(dict(sim_volume=30, sim_ringer_state=1)))
+            return subprocess.CompletedProcess([], 0, "", "")
+        with mock.patch.object(audio_device.xctest, "SIMULATORS", pathlib.Path(self.scratch.name)), \
+                mock.patch.object(audio_device.xctest, "simctl", mock.Mock(side_effect=bridge)), \
+                mock.patch.object(audio_device, "until", lambda test, limit, step=0.5: test()):
+            self.assertTrue(audio_device.as_springboard("UDID", audio_device.VOLUME_STATE, 30, lambda now: now.get("sim_volume") == 30, limit=60))
+        self.assertEqual(len(posts), 2)
 
     def test_with_nothing_set_the_audio_is_not_interrupted(self):
         self.assertEqual(audio_device.change("UDID", [])["audio"], "not interrupted")
@@ -392,6 +412,38 @@ class Command(unittest.TestCase):
                       ["silent", "on"], ["headphones", "off"], ["headphones", "bluetooth", "--name", "Ears"]):
             self.assertEqual(simulacrum.arguments(["audio", "SIMULACRUM AUDIO", *given]).what, given)
         self.assertEqual(simulacrum.arguments(["audio", "SIMULACRUM AUDIO"]).what, [])
+
+
+class Background(unittest.TestCase):
+    """What the background journey reads: RunningBoard's lines of the device's log, and a kept file's bytes a second."""
+
+    def line(self, stamp, message):
+        return json.dumps({"timestamp": f"2026-12-10 18:00:{stamp}+0100", "eventMessage": message})
+
+    def test_runningboards_states_where_they_change_and_its_suspend_ignored(self):
+        bundle = "dev.scratch.simulacrum.ears"
+        text = "\n".join([
+            self.line("23.515000", f"Calculated state for app<{bundle}((null))>: running-active (role: UserInteractiveFocal) (endowments: {{("),
+            self.line("23.788000", f"Calculated state for app<{bundle}((null))>: running-active (role: UserInteractiveFocal) (endowments: {{("),
+            "not a line of the log",
+            self.line("38.660000", f"Calculated state for app<{bundle}((null))>: running-active (role: NonUserInteractive) (endowments: (null))"),
+            self.line("38.771000", f"[app<{bundle}((null))>:99369] " + audio_device.SUSPEND_IGNORED),
+            self.line("38.771500", f"Calculated state for app<{bundle}((null))>: running-suspended (role: None) (endowments: (null))"),
+            self.line("39.000000", "Calculated state for app<dev.scratch.simulacrum.probe((null))>: running-active (role: UserInteractiveFocal)"),
+            self.line("40.000000", f"[app<{bundle}((null))>:99369] Suspending task."),
+        ])
+        found = audio_device.decided(text, bundle)
+        self.assertEqual([each.get("state") or each.get("said") for each in found],
+                         ["running-active", "running-active", "suspend ignored", "running-suspended", "suspending"])
+        self.assertEqual([each.get("role") for each in found if "state" in each], ["UserInteractiveFocal", "NonUserInteractive", "None"])
+        self.assertAlmostEqual(found[3]["at"] - found[2]["at"], 0.0005, places=4)
+
+    def test_a_kept_files_bytes_a_second_come_from_its_format_chunk(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.assertEqual(audio_device.byte_rate(wav(pathlib.Path(folder) / "f.wav", [0.0] * 10, channels=1, floats=True)), 192000)
+            self.assertEqual(audio_device.byte_rate(wav(pathlib.Path(folder) / "s.wav", [0.0] * 10, rate=44100)), 176400)
+            (pathlib.Path(folder) / "x.wav").write_bytes(b"RIFF....WAVEdata")
+            self.assertIsNone(audio_device.byte_rate(pathlib.Path(folder) / "x.wav"))
 
 
 if __name__ == "__main__":

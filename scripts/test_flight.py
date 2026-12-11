@@ -6,6 +6,7 @@ import datetime
 import importlib.util
 import io
 import json
+import math
 import os
 import pathlib
 import plistlib
@@ -173,6 +174,9 @@ class Given(unittest.TestCase):
         self.assertEqual((flight_device.folder("A") / "given/1-tone.wav").read_bytes(), b"RIFF")
         steps = flight_device.given_of(lines, 100.0)
         self.assertEqual([each["at"] for each in steps], [1.5, 3.0, 0.0, 4.0, 4.5, 4.75])
+        # with the Mac's wall time when it began, which the uptime clock's 99.0 was
+        wall = steps[2].pop("wall")
+        self.assertAlmostEqual(wall, time.time() - time.clock_gettime(time.CLOCK_UPTIME_RAW) + 99.0, delta=1.0)
         self.assertEqual(steps[2], dict(at=0.0, operation="clock", what=["shift", "+1d"], app="b"))
 
     def test_a_command_is_given_again_with_the_flights_own_files(self):
@@ -686,6 +690,14 @@ class Camera(unittest.TestCase):
             self.assertEqual(flight_device.camera_address("U", {}, {}), "127.0.0.1:5830")
             self.assertEqual(flight_device.camera_address("U", {"ATTRAPP_CAMERA": "127.0.0.1:5826"}, {}), "127.0.0.1:5826")
 
+    def test_the_camera_journeys_allow_the_camera_through_tcc_as_simctl_has_no_camera(self):
+        import camera_device
+        with mock.patch.object(flight_device, "access", return_value={"done": 1}) as access, \
+                mock.patch.object(camera_device.xctest, "simctl") as simctl:
+            self.assertEqual(camera_device.allow_camera("U", "b"), {"done": 1})
+        access.assert_called_once_with("U", "b", "kTCCServiceCamera", "allow")
+        self.assertEqual(simctl.call_args_list, [])
+
     def test_what_the_host_showed_is_kept_with_the_files_it_showed(self):
         import camera_device
         picture = self.folder / "poster.png"
@@ -1037,6 +1049,308 @@ class Motion(unittest.TestCase):
         self.assertEqual((flight_device.told_activities({}), flight_device.told_tapped({"reads": [[1.0, []]]}, "reads")), ([], []))
 
 
+class MotionMoments(unittest.TestCase):
+    """When the motion fixture first read each of the motion journey's steps, from the snapshots it wrote."""
+
+    def steps(self):
+        return [(["tilt"], "pitch 30", lambda s: s.get("pitch") == 30), (["turn"], "turning", lambda s: s.get("turning")),
+                (["turn", "0"], "still", lambda s: s.get("turning") is False)]
+
+    def test_each_step_is_looked_for_after_the_last_ones_moment(self):
+        snapshots = [dict(uptime=99.5, pitch=30), dict(uptime=100.5, pitch=0, turning=False), dict(uptime=101.0, pitch=30, turning=False),
+                     dict(uptime=102.5, pitch=0, turning=True), dict(uptime=104.0, pitch=0, turning=False)]
+        # Not the snapshot before the app was active, and "still" only after the turning, though it held before.
+        self.assertEqual(flight_device.moments(snapshots, self.steps(), 100.0), [1.0, 2.5, 4.0])
+
+    def test_a_step_never_read_is_none_and_the_next_are_looked_for_after_the_last_found(self):
+        snapshots = [dict(uptime=101.0, pitch=30), dict(uptime=103.0, turning=False)]
+        self.assertEqual(flight_device.moments(snapshots, self.steps(), 100.0), [1.0, None, 3.0])
+
+    def test_the_steps_no_flight_had_tried_are_the_tours_but_the_first_journeys(self):
+        with tempfile.TemporaryDirectory() as folder:
+            given = [words for words, _, _ in flight_device.motion.tour(pathlib.Path(folder)) if words not in flight_device.MOTION_TRIED]
+        self.assertEqual([words[0] for words in given], ["tilt", "tilt", "flat", "turn", "heading", "still", "height", "drive", "still", "headphones",
+                                                         "head", "headphones"])
+
+
+class KeptSound(unittest.TestCase):
+    """What the audio's library kept of an app's music, by which the audio journey's second round times the silent
+    switch in flight and replay."""
+
+    def setUp(self):
+        self.scratch = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.scratch)
+        self.made = {}
+        import audio_device
+        patcher = mock.patch.object(audio_device, "folder", return_value=self.scratch)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(flight_device, "born", side_effect=lambda path: self.made[path.name])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def wav(self, name, made, *stretches, rate=48000):
+        """A kept file as the library writes it, 16-bit stereo, of STRETCHES: (seconds, sounding)."""
+        import array
+        import struct
+        values = array.array("h")
+        for seconds, sounding in stretches:
+            for i in range(int(seconds * rate)):
+                value = int(0.25 * 32767 * math.sin(2 * math.pi * 523.25 * i / rate)) if sounding else 0
+                values.extend((value, value))
+        body = values.tobytes()
+        header = struct.pack("<4sI4s4sIHHIIHH4sI", b"RIFF", 36 + len(body), b"WAVE", b"fmt ", 16, 1, 2, rate, rate * 4, 4, 16,
+                             b"data", len(body))
+        (self.scratch / name).write_bytes(header + body)
+        self.made[name] = made
+        return self.scratch / name
+
+    def test_the_files_of_each_process_of_the_program_in_the_order_it_made_them(self):
+        self.wav("played-Ears-20261210-163000-41-2.wav", 1010.0, (0.1, True))
+        self.wav("played-Ears-20261210-162950-41-1.wav", 1000.0, (0.1, True))
+        self.wav("played-Ears-20261210-163100-57-1.wav", 1100.0, (0.1, True))
+        self.wav("played-Ears-Helper-20261210-163000-41-3.wav", 1005.0, (0.1, True))   # another program
+        self.wav("played-Ears-20261210-162900-30-1.wav", 900.0, (0.1, True))           # made before
+        files = flight_device.kept_files("U", "Ears", 950.0)
+        self.assertEqual({pid: [path.name for path in paths] for pid, paths in files.items()},
+                         {41: ["played-Ears-20261210-162950-41-1.wav", "played-Ears-20261210-163000-41-2.wav"],
+                          57: ["played-Ears-20261210-163100-57-1.wav"]})
+        self.assertEqual([path.name for path in flight_device.newest_process(files)], ["played-Ears-20261210-163100-57-1.wav"])
+        self.assertEqual(list(flight_device.kept_files("U", "Ears", 950.0, 1050.0)), [41])
+        self.assertEqual(flight_device.newest_process({}), [])
+
+    def test_when_each_file_sounded_after_the_app_became_active(self):
+        first = self.wav("played-Ears-20261210-163000-41-1.wav", 1000.0, (1.0, True), (1.0, False))
+        second = self.wav("played-Ears-20261210-163003-41-2.wav", 1003.25, (0.5, True), (1.0, False))
+        quiet = self.wav("played-Ears-20261210-163005-41-3.wav", 1005.0, (0.5, False))
+        self.assertEqual(flight_device.kept_stretches([first, second, quiet], 999.5), [(0.5, 1.5), (3.75, 4.25)])
+
+    def test_a_file_is_closed_once_a_second_has_passed_since_it_was_written(self):
+        path = self.wav("played-Ears-20261210-163000-41-1.wav", 1000.0, (0.1, True))
+        self.assertFalse(flight_device.closed(path))
+        os.utime(path, (time.time() - 2, time.time() - 2))
+        self.assertTrue(flight_device.closed(path))
+
+    def test_the_second_rounds_checks_by_what_was_told_and_kept(self):
+        before = dict(headphones=None, interrupted=False, volume=50, silent=False)
+        between = dict(headphones=dict(kind="bluetooth", name="AirPods"), interrupted=False, volume=80, silent=True)
+        lines = ["started true", "volume read 0.50", "route changed, reason 1, out BluetoothA2DPOutput, was Speaker",
+                 "route changed, reason 2, out Speaker, was BluetoothA2DPOutput", "paused: the headphones went"]
+        music = dict(music=dict(startedOut="Speaker", category="AVAudioSessionCategoryAmbient"))
+        given = [dict(at=at, operation="audio") for at in (2.0, 5.0, 8.0, 11.0)]
+        result = dict(before=before, between=between, afterEnd=between, toldApart=0.02, stopped=dict(given=4, notGiven=[]),
+                      played=dict(audioState=dict(before=between), libraries=["attrapp-audio.dylib"]))
+        sounded = dict(flight=[(0.1, 2.3), (5.3, 11.4)], replay=[(0.2, 2.4), (5.25, 11.5)])
+        checks = flight_device.ambient_checks(result, dict(audioState=before), music, music, sounded, lines, lines, given, "attrapp-audio.dylib")
+        self.assertTrue(all(checks.values()), checks)
+        self.assertEqual(result["keptApart"], 0.1)
+        # The music not silenced in the replay: one stretch, no comparison.
+        checks = flight_device.ambient_checks(result, dict(audioState=before), music, music, dict(sounded, replay=[(0.2, 11.5)]), lines, lines,
+                                              given, "attrapp-audio.dylib")
+        self.assertFalse(checks["the replay's music was silenced and played again as the flight's, each within a second"])
+        self.assertIsNone(result["keptApart"])
+        # Silenced in the flight only later than a second after the switch went on.
+        checks = flight_device.ambient_checks(result, dict(audioState=before), music, music, dict(sounded, flight=[(0.1, 3.5), (5.3, 11.4)]),
+                                              lines, lines, given, "attrapp-audio.dylib")
+        self.assertFalse(checks["the switch silenced the flight's music within a second and let it play again within a second"])
+
+
+class ClockMoments(unittest.TestCase):
+    """When the clock's fixture first showed each of the clock journey's steps, from the snapshots it wrote."""
+
+    def said(self, seen, zone="Europe/Stockholm", counts=None, wall=1000.0):
+        return dict(date="2026-12-10", timeZone=dict(identifier=zone), counts=counts or {},
+                    readers={"systemUptime": 100.0 + seen, "Date()": wall + seen})
+
+    def test_each_step_after_the_last_ones_and_reset_at_the_flights_time(self):
+        steps = [dict(words=["zone", "America/New_York"], expect=dict(zone="America/New_York", counts=dict(zone=1))),
+                 dict(words=["reset"], expect=dict(zone="Europe/Stockholm"), real=True)]
+        snapshots = [self.said(0.5, counts=dict(zone=0)), self.said(2.0, zone="America/New_York", counts=dict(zone=1)),
+                     self.said(4.0, counts=dict(zone=2))]
+        self.assertEqual(flight_device.clock_moments(snapshots, steps, 100.0, 1000.0), [2.0, 4.0])
+        # The Mac's time of a minute later than the flight's: `reset` did not give the time the flight's app saw.
+        self.assertEqual(flight_device.clock_moments(snapshots, steps, 100.0, 940.0), [2.0, None])
+        # A zone counted before the step's snapshot is not the step's.
+        self.assertEqual(flight_device.clock_moments([self.said(2.0, zone="America/New_York", counts=dict(zone=1))], steps[:1], 100.0, 1000.0),
+                         [None])
+
+    def test_only_the_process_that_became_active_is_looked_at(self):
+        # A replay's snapshots begin with what the flight's app wrote until `play` ended it; its counts are not the
+        # replay's app's to grow from (`flight-clock-1` saw no step whose counts had to grow until a later step's).
+        steps = [dict(words=["rate", "60"], expect=dict(counts=dict(clock=1)))]
+        snapshots = [dict(self.said(-30.0, counts=dict(clock=6)), launched=1.0), dict(self.said(0.5, counts=dict(clock=0)), launched=2.0),
+                     dict(self.said(3.0, counts=dict(clock=1)), launched=2.0)]
+        self.assertEqual(flight_device.clock_moments(snapshots, steps, 100.0, 1000.0), [3.0])
+        self.assertEqual(flight_device.clock_moments(snapshots[:1], steps, 100.0, 1000.0), [None])
+
+    def test_the_steps_are_the_clocks_tour_without_its_fetches_and_reset_last(self):
+        steps = flight_device.clock_steps("Europe/Stockholm")
+        self.assertFalse(any(each.get("fetch") for each in steps))
+        self.assertEqual(steps[-1], dict(words=["reset"], expect=dict(zone="Europe/Stockholm"), real=True))
+        self.assertEqual([each.get("words", [])[:1] for each in steps], [["zone"], [], ["zone"], [], ["shift"], ["rate"], [], ["rate"], ["reset"]])
+
+
+class ClockReplay(unittest.TestCase):
+    """A flight's clock commands as its replay gives them, the replay's app on a clock of its own from the flight's."""
+
+    def test_a_change_for_every_app_that_the_app_saw_is_given_to_it_alone(self):
+        steps = [dict(at=1.0, operation="clock", what=["zone", "America/New_York"], wall=1000.0),
+                 dict(at=2.0, operation="state", what=["lowpower", "on"]),
+                 dict(at=3.0, operation="clock", what=["shift", "+1d"], app="other"),
+                 dict(at=4.0, operation="clock", what=["rate", "60"], app="b"),
+                 dict(at=5.0, operation="clock", what=["shift", "+1h"]),
+                 dict(at=6.0, operation="clock", what=["shift", "+1h", "reset"], app="b"),
+                 dict(at=7.0, operation="clock", what=["reset"])]
+        replayed = flight_device.for_own_clock(steps, "b")
+        self.assertEqual(replayed[0], dict(steps[0], app="b", everyApp=True))
+        self.assertEqual(replayed[1], steps[1])
+        self.assertEqual(replayed[2], dict(steps[2], notGiven="it was another app's clock"))
+        self.assertEqual(replayed[3], steps[3])
+        # The app had a clock of its own from the fourth on, until its own reset gave it the device's again.
+        self.assertIn("a clock of its own", replayed[4]["notGiven"])
+        self.assertEqual(replayed[5], steps[5])
+        self.assertEqual(replayed[6], dict(steps[6], app="b", everyApp=True))
+        # One that had a clock of its own as the flight began saw none for every app.
+        self.assertIn("notGiven", flight_device.for_own_clock(steps[:1], "b", own=True)[0])
+
+    def test_a_reset_for_every_app_gives_the_flights_real_time_then_as_late_as_it_is_given(self):
+        with mock.patch.object(flight_device.time, "clock_gettime", return_value=500.25):
+            words = flight_device.real_time_then(["zone", "Asia/Tokyo", "reset", "shift", "+1h"], dict(wall=1_800_000_000.0, due=500.0))
+            early = flight_device.real_time_then(["reset"], dict(wall=1_800_000_000.0, due=501.0))
+        self.assertEqual(words, ["zone", "Asia/Tokyo", "now", "2027-01-15T08:00:00.250Z", "rate", "1", "zone", "mac", "shift", "+1h"])
+        self.assertEqual(early[:2], ["now", "2027-01-15T08:00:00.000Z"])
+        # A flight from before the wall time was kept, and words without a reset, are given as they were.
+        self.assertEqual(flight_device.real_time_then(["reset"], dict(due=500.0)), ["reset"])
+        self.assertEqual(flight_device.real_time_then(["shift", "+1h"], dict(wall=1.0, due=500.0)), ["shift", "+1h"])
+        # What the clock then holds: the flight's real time, at the Mac's pace and in its zone.
+        state = flight_device.clock.apply(dict(flight_device.clock.UNSET, set=True, offset=86400.0, rate=60.0, zone="Asia/Tokyo"),
+                                          flight_device.clock.parse(early), 1_900_000_000.0)
+        self.assertAlmostEqual(flight_device.clock.moved(state, 1_900_000_010.0), 1_800_000_010.0, places=2)
+        self.assertEqual((state["rate"], state["zone"]), (1.0, None))
+
+    def test_a_replays_app_begins_on_the_flights_time_pace_and_zone_whatever_the_devices(self):
+        began = dict(time="2026-12-10T15:59:25Z", zone=None, moved=False, own=False)
+        self.assertEqual(flight_device.started_clock(began), ["now", "2026-12-10T15:59:25Z", "rate", "1", "zone", "mac"])
+        self.assertEqual(flight_device.started_clock(dict(began, zone="America/New_York", rate=60.0))[3:], ["60", "zone", "America/New_York"])
+        # The app's new clock starts from the device's, here in Sydney's zone, three days on and sixty times as fast.
+        device = dict(flight_device.clock.UNSET, set=True, offset=259200.0, anchor=1_900_000_000, rate=60.0, zone="Australia/Sydney")
+        state = flight_device.clock.apply(device, flight_device.clock.parse(flight_device.started_clock(began)), 1_900_000_100.0)
+        self.assertEqual((state["zone"], state["rate"]), (None, 1.0))
+        self.assertAlmostEqual(flight_device.clock.moved(state, 1_900_000_110.0),
+                               datetime.datetime(2026, 12, 10, 15, 59, 35, tzinfo=datetime.timezone.utc).timestamp(), places=2)
+
+    def test_only_a_change_for_every_app_is_given_as_its_time_then_and_when_it_was_due(self):
+        done = []
+        with mock.patch.object(flight_device.clock, "change") as change, \
+                mock.patch.object(flight_device.time, "clock_gettime", return_value=500.0):
+            flight_device.give("U", dict(operation="clock", what=["reset"], app="b", everyApp=True, wall=1_800_000_000.0, due=500.0),
+                               pathlib.Path("/f"))
+            flight_device.give("U", dict(operation="clock", what=["reset"], app="b", wall=1_800_000_000.0, due=500.0), pathlib.Path("/f"))
+            flight_device.giving("U", [dict(at=1.0, operation="clock", what=["shift", "+1h"], notGiven="it was another app's clock"),
+                                       dict(at=2.0, operation="clock", what=["reset"], app="b", everyApp=True, wall=1_800_000_000.0)],
+                                 lambda at: 500.0, pathlib.Path("/f"), done)
+        self.assertEqual(change.call_args_list, [mock.call("U", ["now", "2027-01-15T08:00:00.000Z", "rate", "1", "zone", "mac"], app="b"),
+                                                 mock.call("U", ["reset"], app="b"),
+                                                 mock.call("U", ["now", "2027-01-15T08:00:00.000Z", "rate", "1", "zone", "mac"], app="b")])
+        self.assertEqual(done[0], dict(at=1.0, operation="clock", what=["shift", "+1h"], error="not given: it was another app's clock"))
+        self.assertEqual((done[1]["what"], done[1]["late"], "error" in done[1]), (["reset"], 0, False))
+
+
+class Photos(unittest.TestCase):
+    """simctl's permissions and pictures in a flight: what the fixture and the device's photo library say."""
+
+    def setUp(self):
+        self.scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(self.scratch.cleanup)
+        self.home = pathlib.Path(self.scratch.name)
+
+    def test_pictures_are_pngs_that_differ_by_their_seed(self):
+        one, two = (flight_device.png(self.home / f"{seed}.png", seed) for seed in (1, 2))
+        self.assertEqual(one.read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
+        self.assertEqual(one.read_bytes()[12:16], b"IHDR")
+        self.assertNotEqual(one.read_bytes(), two.read_bytes())
+
+    def test_each_process_of_the_app_is_read_from_its_own_file(self):
+        documents = self.home / "Documents"
+        documents.mkdir()
+        (documents / "flight-11.json").write_text(json.dumps(dict(pid=11, photos=[[5.0, 0, -1]])))
+        (documents / "flight-12.json").write_text(json.dumps(dict(pid=12, photos=[[9.0, 3, 6], [12.5, 3, 7], [20.0, 3, 9]])))
+        (documents / "flight.json").write_text(json.dumps(dict(pid=12, photos=[[9.0, 3, 6]])))
+        (documents / "flight-13.json").write_text("{")
+        container = subprocess.CompletedProcess([], 0, f"{self.home}\n", "")
+        with mock.patch.object(flight_device.xctest, "simctl", lambda *words, limit=300: container):
+            lines = flight_device.photo_lines("U", "B")
+        self.assertEqual(lines, [(5.0, 11, 0, -1), (9.0, 12, 3, 6), (12.5, 12, 3, 7), (20.0, 12, 3, 9)])
+        self.assertEqual(flight_device.pictures_told(lines, 4.0), [(8.5, 1), (16.0, 2)])
+        nothing = subprocess.CompletedProcess([], 2, "", "no such app")
+        with mock.patch.object(flight_device.xctest, "simctl", lambda *words, limit=300: nothing):
+            self.assertEqual(flight_device.photo_lines("U", "B"), [])
+
+    def test_the_library_says_when_it_added_each_picture(self):
+        path = self.home / "U" / flight_device.PHOTO_LIBRARY
+        path.parent.mkdir(parents=True)
+        with contextlib.closing(sqlite3.connect(path)) as db:
+            db.execute("create table ZASSET (Z_PK integer primary key, ZADDEDDATE timestamp, ZFILENAME varchar)")
+            now = time.time() - flight_device.REFERENCE_DATE
+            db.executemany("insert into ZASSET (ZADDEDDATE, ZFILENAME) values (?, ?)",
+                           [(now - 400000000, "IMG_0001.JPG"), (now - 2.0, "IMG_0008.PNG"), (now - 1.0, "IMG_0009.PNG")])
+            db.commit()
+        with mock.patch.object(flight_device.xctest, "SIMULATORS", self.home):
+            uptime = time.clock_gettime(time.CLOCK_UPTIME_RAW)
+            added = flight_device.library_added("U", time.time() - 10, uptime - 10)
+            self.assertEqual([name for _, name in added], ["IMG_0008.PNG", "IMG_0009.PNG"])
+            self.assertAlmostEqual(added[0][0], 8.0, delta=0.1)
+            self.assertAlmostEqual(added[1][0] - added[0][0], 1.0, delta=0.01)
+            self.assertEqual(flight_device.library_added("V", 0, 0), [])
+
+    def test_a_run_is_summed_up_from_its_processes_their_ends_and_the_library(self):
+        lines = [(5.0, 11, 0, -1), (9.0, 12, 3, 6), (12.5, 12, 3, 7), (20.0, 12, 3, 9)]
+        ends = {11: dict(at=3.2, how="with exit reason (namespace: 11 code: 0x0) - OS_REASON_TCC | Access to service kTCCServicePhotos changed.")}
+        seen = flight_device.photos_seen(lines, ends, [(8.2, "IMG_0008.PNG"), (15.3, "IMG_0009.PNG"), (15.4, "IMG_0010.PNG")], 4.0)
+        self.assertEqual(seen["processes"], 2)
+        self.assertEqual(seen["began"], [0, -1])
+        self.assertEqual((seen["endedAt"], seen["reopenedAt"], seen["reopened"]), (3.2, 5.0, [3, 6]))
+        self.assertIn("kTCCServicePhotos", seen["how"])
+        self.assertEqual(seen["told"], [(8.5, 1), (16.0, 2)])
+        self.assertEqual(seen["heardAfter"], [0.3, 0.6])
+        self.assertEqual(seen["added"], [8.2, 15.3, 15.4])
+        nothing = flight_device.photos_seen([], {}, [], 0)
+        self.assertEqual((nothing["processes"], nothing["began"], nothing["endedAt"], nothing["reopenedAt"]), (0, None, None, None))
+
+
+class Bridge(unittest.TestCase):
+    """CoreSimulatorBridge writes the volume late on a busy Mac, in one run and not the other."""
+
+    def test_the_volumes_lines_are_timed_from_the_bridges_write(self):
+        told = [(0.12, "volume read 0.50"), (2.9, "began, reason 0"), (21.88, "volume told 0.25"), (21.89, "volume read 0.25"),
+                (23.9, "paused: the headphones went")]
+        self.assertEqual(flight_device.by_the_bridge(told, 21.8), [(0.12, "volume read 0.50"), (2.9, "began, reason 0"), (0.08, "volume told 0.25"),
+                                                                   (0.09, "volume read 0.25"), (23.9, "paused: the headphones went")])
+        self.assertEqual(flight_device.by_the_bridge(told, None), told)
+
+    def test_each_volume_the_bridge_writes_is_read_with_its_moment(self):
+        written = iter([dict(sim_volume=50), dict(sim_volume=50), None, dict(sim_volume=25)])
+        import audio_device
+        with mock.patch.object(audio_device, "settings", lambda udid: next(written, dict(sim_volume=25))):
+            volumes = flight_device.Volumes("U")
+            self.assertTrue(flight_device.until(lambda: len(volumes.found) == 2, 5, step=0.05))
+            found = volumes.stop()
+        self.assertEqual([volume for _, volume in found], [50, 25])
+        self.assertLessEqual(found[0][0], found[1][0])
+
+
+class SessionEnds(unittest.TestCase):
+    def test_each_nfc_session_end_after_the_app_became_active(self):
+        said = dict(sessionEnds=[[100.25, 204], [109.5, 201], [113.0, 200]])
+        self.assertEqual(flight_device.session_ends(said, 100.0), [(0.25, 204), (9.5, 201), (13.0, 200)])
+        self.assertEqual((flight_device.session_ends({}, 100.0), flight_device.session_ends(None, 100.0)), ([], []))
+
+    def test_the_journeys_three_commands_are_ones_a_flight_writes_down_and_gives(self):
+        for action in ("clear", "seconds", "cancel"):
+            self.assertTrue(flight_device.changes("nfc", dict(action=action)), action)
+        self.assertFalse(flight_device.changes("nfc", dict(action="show")))
+
+
 class Audio(unittest.TestCase):
     """What the device's microphone hears, which a flight keeps as it began and its replay is given."""
 
@@ -1077,7 +1391,7 @@ class Audio(unittest.TestCase):
     def test_the_rest_of_the_devices_audio_is_set_only_where_it_differs_and_given_back(self):
         device = self.scratch / "device"
         written = dict(sim_volume=80, sim_ringer_state=1)
-        springboard = mock.Mock(side_effect=lambda udid, key, value, test: written.update(
+        springboard = mock.Mock(side_effect=lambda udid, key, value, test, limit=15: written.update(
             {"sim_volume" if key == self.audio.VOLUME_STATE else "sim_ringer_state": value}) or True)
         with mock.patch.object(self.audio, "settings", mock.Mock(side_effect=lambda udid: dict(written))), \
                 mock.patch.object(self.audio, "as_springboard", springboard):
@@ -1090,6 +1404,7 @@ class Audio(unittest.TestCase):
             self.assertEqual(flight_device.audio_state("U"), flights)
             springboard.assert_called_once()                 # the switch was as the flight's: not set again
             self.assertEqual(springboard.call_args.args[1:3], (self.audio.VOLUME_STATE, 50))
+            self.assertEqual(springboard.call_args.kwargs, dict(limit=60))     # the bridge waited for, as an app reads it opening
             self.assertIs(self.audio.interruption(device)["interrupted"], False)
             # `end`: the device's own again.
             self.assertEqual(flight_device.set_audio_state("U", own), flights)

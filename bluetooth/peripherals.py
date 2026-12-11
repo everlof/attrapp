@@ -28,6 +28,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 VERSION = 1
 INVALID_HANDLE, NOT_READABLE, NOT_WRITABLE = 1, 2, 3
+# CoreBluetooth's codes for a request the host could not take, sent with its problem.
+INVALID_PARAMETERS, NOT_CONNECTED, UNKNOWN_DEVICE, NOT_SUPPORTED = 1, 3, 12, 13
 BASE = "-0000-1000-8000-00805F9B34FB"
 LONGEST = 1 << 20                                        # a line longer than this is answered with a problem
 
@@ -38,6 +40,12 @@ def short(uuid):
     if len(text) == 36 and text.endswith(BASE):
         text = text[4:8] if text.startswith("0000") else text[:8]
     return text
+
+
+def asked(message):
+    """The request's own fields that say which request a problem is about, as PROTOCOL.md has them: the central gives
+    the problem to the manager that made that request, as it gives an answer."""
+    return {key: message[key] for key in ("peripheral", "handle", "response") if key in message}
 
 
 def say(**line):
@@ -135,20 +143,20 @@ class Session:
             self.scan = None
             return
         if op not in ("connect", "disconnect", "discover", "read", "write", "notify", "rssi"):
-            await self.send(event="problem", op=op, message="no such op")
+            await self.send(event="problem", op=op, message="no such op", error=NOT_SUPPORTED, **asked(message))
             return
         if not peripheral:
             if op == "connect":
                 await self.send(event="failed", peripheral=message.get("peripheral"), error=12)   # unknown device
             else:
-                await self.send(event="problem", op=op, message="no such peripheral")
+                await self.send(event="problem", op=op, message="no such peripheral", error=UNKNOWN_DEVICE, **asked(message))
             return
         if op == "connect":
             self.connected.add(peripheral.id)
             await self.send(event="connected", peripheral=peripheral.id)
             return
         if peripheral.id not in self.connected:
-            await self.send(event="problem", op=op, message="not connected to that peripheral")
+            await self.send(event="problem", op=op, message="not connected to that peripheral", error=NOT_CONNECTED, **asked(message))
             return
         if op == "disconnect":
             self.connected.discard(peripheral.id)
@@ -211,7 +219,8 @@ class Session:
                 try:
                     await self.handle(message)
                 except (ValueError, TypeError, KeyError) as error:     # a field of the wrong kind: bad hex, a list for a handle
-                    await self.send(event="problem", op=str(message.get("op")), message=f"{type(error).__name__}: {error}")
+                    await self.send(event="problem", op=str(message.get("op")), message=f"{type(error).__name__}: {error}",
+                                    error=INVALID_PARAMETERS, **asked(message))
         except (ConnectionError, asyncio.IncompleteReadError):
             pass
         finally:

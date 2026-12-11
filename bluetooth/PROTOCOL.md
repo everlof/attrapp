@@ -12,7 +12,9 @@ host against it.
 - **The central** is attrapp's library in one app process ([attrapp-bluetooth.m](attrapp-bluetooth.m)).
   It opens one TCP connection when the app makes its first `CBCentralManager` and keeps it for the life of the
   process. It finds the host in the app's environment, `ATTRAPP_BLUETOOTH=host:port`, and uses
-  `127.0.0.1:5810` without it.
+  `127.0.0.1:5810` without it. The app's other managers share that connection: the library scans for what any
+  of them scans for, stops when none does, disconnects a peripheral when none of them is connected to it, and
+  tells each manager only of what it asked for. To the host it is one central.
 - **The host** listens on TCP and plays peripherals ([peripherals.py](peripherals.py)
   plays those of a JSON file). Every connection is a central of its own, with its own scan, connections and
   subscriptions; in version 1 no central sees what another does.
@@ -90,7 +92,7 @@ host answers one about any other with a `problem`.
 | `written` | `peripheral`, `handle`, `error` | in answer to `write` with `response` |
 | `notifying` | `peripheral`, `handle`, `on`, `error` | in answer to `notify` |
 | `rssi` | `peripheral`, `rssi` | in answer to `rssi` |
-| `problem` | `message`, `op` | a request the host could not take: an unknown `op`, a missing field, a peripheral it does not have or is not connected to. The central writes it to the app's log and goes on. |
+| `problem` | `message`, `op`; `error`, a CBError code (1 a field of the wrong kind, 3 not connected, 12 a peripheral it does not have, 13 an unknown `op`); and the request's own `peripheral`, `handle` and `response` where it had them | a request the host could not take: an unknown `op`, a missing field, a peripheral it does not have or is not connected to. It stands in the request's answer: the central writes it to the app's log and gives the app's call its answer with that error (CBErrorUnknown without one), to the manager that made the request. That is the oldest request waiting for that answer about that peripheral and handle, as the host answers in order; of a host that names no peripheral, the oldest waiting for that answer about any. |
 
 **Order.** The host answers a central's requests about one peripheral in the order they came. Notifications and
 advertisements may come between the answers.

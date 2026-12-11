@@ -199,6 +199,16 @@ test("Slack hears of an installation once a day, and of no more than twenty inst
   assert.equal(posted.length, 20);
 });
 
+test("reports that come at once are told to Slack no more than twenty times", async () => {
+  const env = database();
+  const posted = await slack(async () => {
+    const statuses = await Promise.all(Array.from({ length: 40 }, (_, i) => sent(env, { ...made(), installation: i.toString(16).padStart(16, "0") })));
+    assert.deepEqual(new Set(statuses), new Set([201]));
+  });
+  assert.equal(env.kept.length, 40);
+  assert.equal(posted.length, 20);
+});
+
 test("a day takes no more than 500 installations, and those it has may send again", async () => {
   const env = database();
   const day = new Date().toISOString().slice(0, 10);
@@ -284,6 +294,27 @@ test("what is not a bundle, or one too many, is refused, and nothing is kept or 
   await refused(bundling("installation=00112233aabbccdd"), 507);
   assert.equal(env.BUNDLES.values.size, 0);
   assert.equal(played.bundles.length, 1);
+});
+
+test("bundles that come at once are kept no more than twenty a day", async () => {
+  const played = database();
+  const env = { ...played, BUNDLES: kv(), SLACK_WEBHOOK: "https://hooks.example/x" };
+  const told = [];
+  let statuses;
+  const posted = await slack(async () => {
+    statuses = await Promise.all(Array.from({ length: 30 }, async () =>
+      (await worker.fetch(bundling("installation=00112233aabbccdd"), env, { waitUntil: (promise) => told.push(promise) })).status));
+    await Promise.all(told);
+  });
+  assert.deepEqual([statuses.filter((status) => status === 201).length, statuses.filter((status) => status === 429).length], [20, 10]);
+  assert.deepEqual([played.bundles.length, env.BUNDLES.values.size, posted.length], [20, 20, 20]);
+});
+
+test("a bundle KV did not take leaves no row", async () => {
+  const played = database();
+  const env = { ...played, BUNDLES: { put: async () => { throw new Error("KV refused"); } } };
+  await assert.rejects(worker.fetch(bundling("installation=00112233aabbccdd"), env, { waitUntil() {} }), /KV refused/);
+  assert.equal(played.bundles.length, 0);
 });
 
 test("a bundle's message names it and where it came from", () => {

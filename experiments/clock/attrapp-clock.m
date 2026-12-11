@@ -93,6 +93,8 @@ static uintptr_t DispatchStart, DispatchEnd;
 static NSString *StatePath, *Bundle;
 static char *OriginalZone;
 static char Applied[64];
+static BOOL ZoneApplied;  // whether Zone has set TZ yet: the first one is always set, as the TZ the app was opened with
+                          // may be launchd's, the device's zone, which an app's own clock without a zone is not to keep
 static dispatch_queue_t Queue;
 static dispatch_source_t Turn;
 
@@ -247,12 +249,13 @@ static NSString *DeviceFolder(void) {
 
 // TZ in the process's environment, where Foundation and the C library look first.
 static void Zone(const char *zone) {
-    if (!strcmp(zone, Applied)) return;
+    if (ZoneApplied && !strcmp(zone, Applied)) return;
     if (zone[0]) setenv("TZ", zone, 1);
     else if (OriginalZone) setenv("TZ", OriginalZone, 1);
     else unsetenv("TZ");
     tzset();
     snprintf(Applied, sizeof Applied, "%s", zone);
+    ZoneApplied = YES;
 }
 
 static BOOL Load(void) {

@@ -172,5 +172,25 @@ class Catalog(unittest.TestCase):
             self.assertIsNone(processes.known("nothing"))
 
 
+class Pages(unittest.TestCase):
+    """A name is anyone's to choose: in a page's data it stays a name, and ends no element of the page."""
+    NAME = "iPhone</script><script>alert(1)</script><!-- & \u2028"
+
+    def given(self, text, start):
+        """The script's data as the browser would get it: the text from `start` to the line's end."""
+        self.assertEqual(text.count("</script>"), 1, "the data ended the page's script element")
+        self.assertNotIn("<!--", text)
+        return json.loads(text.split(start, 1)[1].split("\n", 1)[0].rstrip(";"))
+
+    def test_the_monitors_snapshot_keeps_a_devices_name_inside_its_script(self):
+        import monitor
+        data = dict(at=0, devices=[dict(name=self.NAME)])
+        self.assertEqual(self.given(monitor.page(data), "const GIVEN = "), data)
+
+    def test_the_catalogs_page_keeps_a_name_inside_its_script(self):
+        with mock.patch.object(processes, "catalog", return_value={"x": dict(name=self.NAME, where="device")}):
+            self.assertEqual(self.given(processes.page(), "const ENTRIES = "), [dict(name=self.NAME, where="device")])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -68,12 +68,17 @@ class Motion(unittest.TestCase):
     def test_a_turn_keeps_the_yaw_it_has_reached(self):
         motion = self.apply(None, ["turn", "90"], 1000)
         motion = self.apply(motion, ["turn", "0"], 1002)
-        self.assertEqual(motion["heading"], dict(yaw=180.0, rate=0.0, at=1002))
+        self.assertEqual(motion["heading"], dict(yaw=90.0, rate=0.0, at=1002))
         self.assertEqual(motion_device.describe(motion, 1010)["heading"], 180.0)
 
-    def test_the_heading_is_the_compass_one_and_the_yaw_its_opposite(self):
-        motion = self.apply(None, ["heading", "90"], 1000)
+    def test_a_new_motion_has_the_top_to_magnetic_north(self):
+        motion = self.apply(None, ["flat"], 1000)
         self.assertEqual(motion["heading"]["yaw"], 270.0)
+        self.assertEqual(motion_device.describe(motion, 1000)["heading"], 0.0)
+
+    def test_the_heading_is_the_tops_and_the_yaw_coremotions_from_north_to_the_x_axis(self):
+        motion = self.apply(None, ["heading", "90"], 1000)
+        self.assertEqual(motion["heading"]["yaw"], 180.0)
         self.assertEqual(motion_device.describe(motion, 1000)["heading"], 90.0)
 
     def test_steps_come_at_the_cadence_and_from_events(self):
@@ -152,6 +157,39 @@ class Motion(unittest.TestCase):
         self.assertEqual([round(value, 4) for value in motion_device.gravity_of(0, 0)], [0, 0, -1])
         self.assertEqual([round(value, 4) for value in motion_device.gravity_of(30, 0)], [0, -0.5, -0.866])
         self.assertEqual([round(value, 4) for value in motion_device.gravity_of(0, 90)], [1, 0, 0])
+
+
+class MagneticModel(unittest.TestCase):
+    """The World Magnetic Model as the journey reckons it, which says what the library's true north is to be."""
+
+    DIPOLE = "    2025.0            WMM-TEST        01/01/2025\r\n  1  0  -30000.0       0.0       12.0        0.0\r\n" + "9" * 48 + "\r\n"
+
+    def test_reads_the_epoch_and_the_coefficients_up_to_the_end_mark(self):
+        self.assertEqual(motion_device.magnetic_model(self.DIPOLE + "  1  1  1.0  2.0  3.0  4.0\r\n"), (2025.0, {(1, 0): (-30000.0, 0.0, 12.0, 0.0)}))
+
+    def test_an_axial_dipole_points_to_geographic_north_at_the_equator(self):
+        north, east, down, declination = motion_device.field_of_the_earth(motion_device.magnetic_model(self.DIPOLE), 0, 0, 0, 2025.0)
+        self.assertAlmostEqual(north, 30000 * (6371.2 / 6378.137) ** 3, places=6)
+        self.assertAlmostEqual(east, 0, places=9)
+        self.assertAlmostEqual(down, 0, places=6)
+        self.assertAlmostEqual(declination, 0, places=9)
+
+    def test_a_year_on_the_coefficients_change_by_a_years_worth(self):
+        later = motion_device.field_of_the_earth(motion_device.magnetic_model(self.DIPOLE), 0, 0, 0, 2027.0)[0]
+        self.assertAlmostEqual(later, (30000 - 2 * 12) * (6371.2 / 6378.137) ** 3, places=6)
+
+    def test_the_runtimes_model_gives_noaas_test_values(self):
+        try:
+            model = motion_device.magnetic_model(motion_device.runtime_model())
+        except AssertionError:
+            self.skipTest("no Simulator runtime with CoreLocation's World Magnetic Model on this Mac")
+        if model[0] != 2025.0:
+            self.skipTest(f"the runtime carries the model of {model[0]}, not WMM-2025's whose test values these are")
+        for year, kilometres, latitude, longitude, *published in motion_device.WMM_TEST_VALUES:
+            reckoned = motion_device.field_of_the_earth(model, latitude, longitude, kilometres, year)
+            for value, wanted in zip(reckoned[:3], published[:3]):
+                self.assertLess(abs(value - wanted), 0.1, (year, kilometres, latitude, longitude))
+            self.assertLess(abs(reckoned[3] - published[3]), 0.01, (year, kilometres, latitude, longitude))
 
 
 class Device(unittest.TestCase):

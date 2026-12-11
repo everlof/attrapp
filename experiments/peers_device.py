@@ -20,6 +20,16 @@ between two of the lab's almost-empty devices booted at once, and between an app
     peers_device.py tests LABEL FIXTURE     the fixture's UI test (one installation over a socket to itself) through
                                             `xcodebuild test-without-building` in "SIMULACRUM PEERS A", booted almost
                                             empty, into evidence/LABEL; the device is shut down again
+    peers_device.py shared LABEL FIXTURE [--app=bare] [--limit=SECONDS]
+                                            three installations of the app in one device: the simctl stand-in's shared
+                                            device, which serves "SIMULACRUM PEERS ONE", "TWO" and "THREE" as `xcrun
+                                            simctl` names them (TODO T32, T34), through a stand-in of the journey's own
+                                            on PATH with ATTRAPP_ROUTE=shared, so that simctl.route is not changed. Each
+                                            is installed and opened as A, B or C, and every way is waited for between
+                                            every two of them, as `run` waits, but the Bonjour type Nearby's list
+                                            leaves out, which is to be refused with NoAuth as on a phone; the three
+                                            devices stay shut down in CoreSimulator, and the shared device goes down at
+                                            the end
 
 A JOB named is left on in the devices beside the 25 that an install and a launch need (xctest_device.TEST_JOBS).
 --app=bare opens NearbyBare, the same code without NSBonjourServices and NSLocalNetworkUsageDescription. --alerts is
@@ -52,7 +62,7 @@ ROOT = xctest.ROOT
 # Two lab devices of this task's own, made like xctest_device's almost-empty one when they are missing.
 DEVICES = {"A": "SIMULACRUM PEERS A", "B": "SIMULACRUM PEERS B"}
 MAC = "Mac"
-PORTS = {"A": 5871, "B": 5872, MAC: 5879}
+PORTS = {"A": 5871, "B": 5872, "C": 5873, MAC: 5879}
 WAYS = ("bonjour", "bonjour-p2p", "bonjour-unlisted", "netservice", "multipeer", "socket")
 # The Bonjour types the ways advertise, as the Mac's own dns-sd browses them; MultipeerConnectivity's is its service
 # type under an underscore.
@@ -115,6 +125,19 @@ def through(states, names, ways=WAYS):
     """True once every way that all of them were asked to try has passed a line each way and had each hello answered."""
     table = verdicts(states, names, ways)
     return all(entry["lineEachWay"] and entry["answered"] for entry in table.values() if entry["asked"]) and any(e["asked"] for e in table.values())
+
+
+def expected_ways(which):
+    """The ways that are to pass a line each way: every one in NearbyBare, which has no NSBonjourServices for the Mac's
+    mDNSResponder to check (peers-4); in Nearby all but the type its list leaves out, which is refused with NoAuth, as
+    on a phone (peers-1)."""
+    return WAYS if which == "bare" else tuple(way for way in WAYS if way != "bonjour-unlisted")
+
+
+def refused(states, names, way="bonjour-unlisted"):
+    """Whether each of `names` was refused the way with NoAuth (-65555), as a phone refuses a type the app does not list."""
+    said = lambda name: ((((states.get(name) or {}).get("mechanisms") or {}).get(way) or {}).get("events")) or []
+    return all(any("NoAuth" in (event.get("what") or "") for event in said(name)) for name in names)
 
 
 def failed_lookups(text):
@@ -369,6 +392,101 @@ def journey(label, fixture, names, tool=None, jobs=(), which="plain", limit=150,
     return result
 
 
+# The devices an agent would name, which the stand-in's shared route serves from its one booted device: shut down in
+# CoreSimulator all along, made with the real simctl when they are missing.
+SHARED_DEVICES = {"A": "SIMULACRUM PEERS ONE", "B": "SIMULACRUM PEERS TWO", "C": "SIMULACRUM PEERS THREE"}
+
+
+def shared_journey(label, fixture, which="plain", limit=150):
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import shared_device
+    import simctl
+    out = ROOT / "evidence" / label
+    out.mkdir(parents=True)                          # a label is used once
+    app = fixture_app(fixture, which)
+    info = plistlib.loads((app / "Info.plist").read_bytes())
+    bundle, executable = info["CFBundleIdentifier"], info["CFBundleExecutable"]
+    names = list(SHARED_DEVICES)
+    assert not shared_device.standing(), "the shared device is up already: somebody is using it, and this journey shuts it down at its end"
+    devices = {}
+    for name, device in SHARED_DEVICES.items():
+        udid, state = xctest.device(device)
+        assert state == "Shutdown", f"{device} is {state}; shut it down first"
+        devices[name] = udid
+    environment = dict(os.environ, PATH=f"{out / 'bin'}:{os.environ['PATH']}", ATTRAPP_SIMCTL="1", ATTRAPP_ROUTE="shared")
+    result = dict(label=label, fixture=fixture, app=bundle, which=which, route="shared", devices={name: dict(name=SHARED_DEVICES[name], udid=udid)
+                  for name, udid in devices.items()}, peers=names, limit=limit, steps=[], weights={}, macRulesBefore=mac_rules())
+
+    def served(*words, limit=300):
+        """`xcrun simctl WORDS …` through the journey's stand-in, as an agent writes it."""
+        started = time.time()
+        done = subprocess.run(["xcrun", "simctl", *words], capture_output=True, text=True, env=environment, timeout=limit)
+        result["steps"].append(dict(command=" ".join(words)[:200], exit=done.returncode, seconds=round(time.time() - started, 1)))
+        assert done.returncode == 0, f"simctl {words[0]} exited {done.returncode}: {(done.stderr or done.stdout).strip()[-300:]}"
+        return done
+    before, began, files = set(xctest.tool.processes()), time.time(), {}
+    try:
+        result["standIn"] = simctl.manage("install", out / "bin")["standIn"]
+        for udid in devices.values():
+            served("boot", udid, limit=900)
+        for name, udid in devices.items():
+            served("install", udid, str(app))
+            files[name] = pathlib.Path(served("get_app_container", udid, bundle, "data").stdout.strip()) / "Documents/nearby.json"
+            files[name].unlink(missing_ok=True)
+        opened, pids = time.time(), {}
+        for name, udid in devices.items():           # the first launch brings the shared device up
+            pids[name] = served("launch", udid, bundle, *arguments(name, names), limit=900).stdout.strip().rsplit(" ", 1)[-1]
+        result["pids"] = pids
+        host = shared_device.standing()
+        assert host, "the shared device is not up after the launches"
+        result["sharedDevice"] = host["udid"]
+        say(f"the shared device {host['udid']} runs the app for {', '.join(SHARED_DEVICES.values())}, {time.time() - began:.0f} s after the first boot")
+        states = lambda: {name: read(path) for name, path in files.items()}
+        assert until(lambda: all(states().values()), 90), f"not every app wrote its file: {[name for name, state in states().items() if not state]}"
+        ways = result["ways"] = expected_ways(which)
+        result["allThrough"] = until(lambda: through(states(), names, ways), limit)
+        result["secondsAfterOpening"] = round(time.time() - opened, 1)
+        until(lambda: all({"gameKit", "nearbyInteraction"} <= set((state or {}).get("extras") or {}) for state in states().values()), 20)
+        final = states()
+        result["unlistedRefused"] = refused(final, names)
+        for name, state in final.items():
+            (out / f"{name}.json").write_text(json.dumps(state, indent=1) + "\n")
+        result["verdicts"] = verdicts(final, names)
+        result["extras"] = {name: (state or {}).get("extras") for name, state in final.items()}
+        for way, entry in result["verdicts"].items():
+            say(f"{way}: {'a line each way' if entry['lineEachWay'] else 'NOT through'}{', answered' if entry['answered'] else ''}; "
+                + "; ".join(f"{who}: {saw}" for who, saw in entry["lastSaid"].items() if not entry["lineEachWay"])[:600])
+        result["macSees"] = mac_browse(out, names)
+        say("the Mac's own dns-sd lists:", {way: [entry["instance"] for entry in seen] for way, seen in result["macSees"].items()})
+        result["sockets"] = {name: lsof(pid, out, name) for name, pid in pids.items() if pid.isdigit()}
+        for name, udid in devices.items():
+            served("io", udid, "screenshot", str(out / f"{name}.png"), limit=120)
+        result["weights"]["the shared device with the three running"] = weighed = xctest.weight(host["udid"], before)
+        result["appWeights"] = [row for row in weighed["inTheDevice"] if row.startswith(executable + " ")]
+        # Each device an agent named is still shut down in CoreSimulator: the shared device ran them all.
+        result["devicesShutDown"] = {name: (simctl.simulator(udid) or {}).get("state") == 1 for name, udid in devices.items()}
+        result["macMDNSResponder"] = mac_log(time.time() - began + 60, out)
+        result["passed"] = bool(result["allThrough"]) and (which == "bare" or result["unlistedRefused"]) and all(result["devicesShutDown"].values())
+    except (AssertionError, subprocess.SubprocessError, OSError, RuntimeError, ValueError, KeyError) as error:
+        result["stopped"] = f"{type(error).__name__}: {error}"
+        say("stopped:", result["stopped"])
+    finally:
+        for udid in devices.values():
+            subprocess.run(["xcrun", "simctl", "shutdown", udid], capture_output=True, env=environment, timeout=300)
+        with shared_device.locked():
+            if shared_device.standing():
+                shared_device.down()
+        simctl.manage("uninstall", out / "bin")
+        result["macRulesAfter"] = mac_rules()
+        result["sharedDeviceUpAtTheEnd"] = bool(shared_device.standing())
+        result["secondsUp"] = round(time.time() - began, 1)
+        result.setdefault("passed", False)
+        (out / "result.json").write_text(json.dumps(result, indent=1, default=str) + "\n")
+        say(f"after {result['secondsUp']} s, the shared device {'still up' if result['sharedDeviceUpAtTheEnd'] else 'down'}; "
+            f"{'every way through' if result['passed'] else 'not every way through'}; evidence/{label}/result.json")
+    return result
+
+
 def tests(label, fixture):
     """The fixture's UI test through `xcodebuild test-without-building` in "SIMULACRUM PEERS A", booted almost empty."""
     out = ROOT / "evidence" / label
@@ -421,6 +539,8 @@ def main():
         raise SystemExit(1 if "stopped" in result else 0)
     if arguments_[:1] == ["tests"] and len(arguments_) == 3:
         raise SystemExit(0 if tests(arguments_[1], arguments_[2])["passed"] else 1)
+    if arguments_[:1] == ["shared"] and len(arguments_) == 3:
+        raise SystemExit(0 if shared_journey(arguments_[1], arguments_[2], which, limit)["passed"] else 1)
     raise SystemExit(__doc__)
 
 

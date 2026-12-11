@@ -30,6 +30,8 @@ targets:
           UIApplicationSupportsMultipleScenes: false
         NSPhotoLibraryUsageDescription: "Views shows the photo picker."
         NSContactsUsageDescription: "Views shows the contact picker."
+        NSCameraUsageDescription: "Views shows the camera's picker and scanner."
+        NSMicrophoneUsageDescription: "Views records movies with the camera's picker."
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.scratch.simulacrum.views

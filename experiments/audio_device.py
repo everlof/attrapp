@@ -54,13 +54,24 @@ file that an agent can have (TODO T49).
                                             with AVAudioPlayer and with AVPlayer, each interrupted and resumed, the volume
                                             and the silent switch changed, wired and Bluetooth headphones in and out, and
                                             wired ones once more while AVPlayer plays; last a ring from the background
-                                            behind another app, the volume turned up with MPVolumeView's slider. What the
+                                            behind another app, in a background task the app began before it went there,
+                                            the volume turned up with MPVolumeView's slider. What the
                                             app said, what it played, pictures and the device's weight go to
                                             evidence/LABEL; the device is shut down again
     audio_device.py tests LABEL LIBRARY FIXTURE
                                             the same device, with a tone of 440 Hz set to be heard as `attrapp audio`
                                             sets it, and FIXTURE's UI tests run by xcodebuild: they open the app and read
                                             what it says it heard
+    audio_device.py background LABEL LIBRARY FIXTURE
+                                            the same device: FIXTURE's app, which has the audio background mode, plays
+                                            music, goes to the background behind the lab's probe app and is watched for
+                                            40 s, then stops playing and is watched for 20 s more: its processor time,
+                                            the sound kept of it and what RunningBoard decided of it, from the device's
+                                            log and what the home-screen process did. A phone keeps it running while it
+                                            plays and suspends it once it stops, and so does the lab's light device: the
+                                            library holds the audio server's assertion while the app plays, and the
+                                            home-screen process freezes the app where RunningBoard in a Simulator does
+                                            not (TODO T74, T76)
 
 Never without the library: a process in a device that records reaches the Mac's own audio server, so its microphone,
 and the Mac asks on its own screen. The fixture and the probe both refuse to listen when the library is not in them.
@@ -71,11 +82,14 @@ the audio is interrupted is session.json there (experiments/audio/attrapp-audio.
 """
 import array
 import cmath
+import ctypes
+import datetime
 import json
 import math
 import os
 import pathlib
 import plistlib
+import re
 import shutil
 import struct
 import subprocess
@@ -589,11 +603,15 @@ def settings(udid):
 
 def as_springboard(udid, key, value, written, limit=15):
     """A notify state set and posted in the running device, as SpringBoard sets it when a button or the switch moves,
-    and whether CoreSimulatorBridge wrote it into the audio settings within the limit."""
-    done = xctest.simctl("spawn", udid, "notifyutil", "-s", key, str(value), "-p", key, limit=120)
-    if done.returncode:
-        raise RuntimeError(f"notifyutil in the device exited {done.returncode}: {(done.stderr or done.stdout).strip()[:300]}")
-    return until(lambda: written(settings(udid) or {}), limit, step=0.25)
+    and whether CoreSimulatorBridge wrote it into the audio settings within the limit. Posted again every five seconds
+    until it has: on a busy Mac the bridge wrote a post late, and one not at all (audio.md, "Traps")."""
+    for posted in range(max(1, math.ceil(limit / 5.0))):
+        done = xctest.simctl("spawn", udid, "notifyutil", "-s", key, str(value), "-p", key, limit=120)
+        if done.returncode:
+            raise RuntimeError(f"notifyutil in the device exited {done.returncode}: {(done.stderr or done.stdout).strip()[:300]}")
+        if until(lambda: written(settings(udid) or {}), min(5.0, limit - 5.0 * posted), step=0.25):
+            return True
+    return False
 
 
 def find(device):
@@ -1421,7 +1439,12 @@ def run(label, build_label, fixture):
         # A ring, as an app that finds a phone for a watch rings it: in the background, behind another app, it turns the
         # device's volume up to full with MPVolumeView's slider, plays three seconds of 1318.5 Hz at -6 dB and puts the
         # volume back with the slider. On a phone the server lets the slider set the device's volume; here the library
-        # does, through SpringBoard's state, which CoreSimulatorBridge writes into the device's audio settings.
+        # does, through SpringBoard's state, which CoreSimulatorBridge writes into the device's audio settings. An app
+        # behind another one is suspended within a second or two, on a phone and in the lab's device (T76): the app that
+        # finds a phone is woken there by the watch's Bluetooth, and Ears begins a background task before it goes behind
+        # the other app, as an app with something to finish does (.stay), which it ends once it has rung.
+        post(udid, f"{NOTIFY}.stay")
+        watch(udid, bundle, lambda state: (state.get("stay") or {}).get("began") is True, 20)
         other = xctest.simctl("install", udid, str(ROOT / "build/simctl-probe-sim-2/SimulacrumProbe.app"), limit=300)
         other = other if other.returncode else xctest.simctl("launch", udid, "dev.scratch.simulacrum.probe", limit=120)
         time.sleep(2.0)                              # a moment for Ears to be told it went to the background
@@ -1437,6 +1460,7 @@ def run(label, build_label, fixture):
         last, _ = watch(udid, bundle, ringing, 40)
         until(closed(kept_before), 30)
         rang = (last or {}).get("ring") or {}
+        stay = (said(udid, bundle) or {}).get("stay") or {}
         made = sorted((p for p in recordings(home) if p not in kept_before), key=lambda p: p.stat().st_birthtime)
         kept = [dict(describe(p), began=round(p.stat().st_birthtime - rung_at, 2), last=round(p.stat().st_mtime - rung_at, 2)) for p in made]
         at60 = next((entry["levels"]["at60"] for entry in result["steps"] if isinstance(entry.get("levels"), dict) and "at60" in entry["levels"]), None)
@@ -1444,9 +1468,10 @@ def run(label, build_label, fixture):
         expected = round(at60 + 20 * math.log10(0.5 / 0.25) + 20 * math.log10(1 / 0.6), 2) if at60 is not None else None
         volume_was = volume_before / 100 if isinstance(volume_before, (int, float)) else None
         entry = dict(meaning="a ring in the background: the volume turned up to full with MPVolumeView's slider, a tone played, the "
-                             "volume put back", other=other.returncode, volumeBefore=volume_before, rang=rang, written=written_volumes,
-                     kept=kept, level=loudest, expected=expected,
+                             "volume put back, in a background task that the ring ends", other=other.returncode, volumeBefore=volume_before,
+                     rang=rang, stay=stay, written=written_volumes, kept=kept, level=loudest, expected=expected,
                      seen=other.returncode == 0 and rang.get("applicationState") == "background" and rang.get("slider") is True
+                     and stay.get("began") is True and stay.get("ended") == "rung"
                      and rang.get("activated") is True and rang.get("started") is True and rang.get("finished") is True
                      and volume_was is not None and abs((rang.get("kept") or -1) - volume_was) < 0.011
                      and abs((rang.get("volumeWhileRinging") or 0) - 1.0) < 0.011 and abs((rang.get("volumeAfter") or -1) - volume_was) < 0.011
@@ -1527,6 +1552,182 @@ def tests(label, build_label, fixture):
     return result
 
 
+# What RunningBoard says when it leaves an app it calculated suspended running: its own rule for a process in a
+# Simulator, where no audio server takes an assertion for an app that plays (the runtime's RunningBoard.framework).
+SUSPEND_IGNORED = "Ignoring suspend because this process is simulated and has background audio capabilities"
+LIBPROC = ctypes.CDLL("/usr/lib/libproc.dylib")
+
+
+def decided(text, bundle):
+    """What RunningBoard decided of the app of `bundle`, from the device's log as ndjson: [{at, state, role}] where its
+    calculated state changed, and [{at, said}] where it suspended the task, macOS refused that, or it ignored the
+    suspend for a process with background audio."""
+    found, last = [], None
+    for line in text.splitlines():
+        try:
+            entry = json.loads(line)
+            at = datetime.datetime.strptime(entry.get("timestamp") or "", "%Y-%m-%d %H:%M:%S.%f%z").timestamp()
+        except ValueError:
+            continue
+        message = entry.get("eventMessage") or ""
+        calculated = re.search(r"Calculated state for app<" + re.escape(bundle) + r"[^>]*>: (\S+) \(role: (\w+)\)", message)
+        if calculated:
+            if calculated.groups() != last:
+                found.append(dict(at=at, state=calculated[1], role=calculated[2]))
+                last = calculated.groups()
+        elif SUSPEND_IGNORED in message:
+            found.append(dict(at=at, said="suspend ignored"))
+        elif "Suspending task" in message:
+            found.append(dict(at=at, said="suspending"))
+        elif "pid_suspend() failed" in message:
+            found.append(dict(at=at, said="pid_suspend refused"))
+    return found
+
+
+def byte_rate(path):
+    """A WAV file's bytes a second, from its format chunk, or None."""
+    head = pathlib.Path(path).read_bytes()[:512]
+    at = head.find(b"fmt ")
+    return struct.unpack_from("<I", head, at + 16)[0] if at >= 0 and len(head) >= at + 20 else None
+
+
+def priority(pid):
+    """The process's scheduling priority in the Mac's kernel (pti_priority): 31 for an app in front, 4 in the band
+    RunningBoard gives one in the background; None once it is gone."""
+    task = ctypes.create_string_buffer(96)
+    return int.from_bytes(task.raw[92:96], "little", signed=True) if LIBPROC.proc_pidinfo(pid, 4, 0, task, 96) == 96 else None
+
+
+def home_said(path):
+    """What the device's home-screen process wrote into its record at PATH (xctest_device.boot_empty's), with Unix times."""
+    found = []
+    try:
+        with open(path, "rb") as record:
+            for line in record.read().decode(errors="replace").splitlines():
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(entry, dict) and isinstance(entry.get("at"), (int, float)):
+                    found.append(dict(entry, at=entry["at"] + 978307200))     # CFAbsoluteTime, from 2001
+    except OSError:
+        pass
+    return found
+
+
+def background(label, build_label, fixture):
+    """An app with the audio background mode in the background, playing and then not (T74, T76), as on a phone: kept
+    running while it plays by the audio server's assertion, which the library holds in CoreAudio's place, and frozen
+    once it has stopped, which the lab's home-screen process carries out where RunningBoard in a Simulator does not
+    (`audio-frozen-1` was before both)."""
+    out = ROOT / "evidence" / label
+    out.mkdir(parents=True)                          # a label is used once
+    dylib = ROOT / "build" / f"audio-{build_label}" / LIBRARY
+    assert dylib.exists(), f"build/audio-{build_label} has no {LIBRARY}; run `build` first"
+    app = fixture_app(fixture)
+    info = plistlib.loads((app / "Info.plist").read_bytes())
+    bundle = info["CFBundleIdentifier"]
+    assert "audio" in (info.get("UIBackgroundModes") or []), f"{app.name} has no audio background mode"
+    udid, state = xctest.device(DEVICE)
+    assert state == "Shutdown", f"{DEVICE} is {state}; shut it down first"
+    home = folder(udid)
+    keep(home, None)
+    for old in recordings(home):
+        old.unlink()
+    unlink_library(udid)
+    result = dict(label=label, library=str(dylib.relative_to(ROOT)), fixture=fixture, app=bundle, device=dict(name=DEVICE, udid=udid),
+                  samples=[], marks={}, checks={})
+    began = time.time()
+
+    def sample(phase, pid):
+        kept, cpu = (recordings(home) or [None])[-1], xctest.tool.processor_seconds(pid)
+        entry = dict(phase=phase, at=round(time.time() - began, 2), priority=priority(pid), cpu=None if cpu is None else round(cpu, 3),
+                     bytes=kept.stat().st_size if kept else 0)
+        result["samples"].append(entry)
+        return entry
+
+    def watched(phase, pid, seconds):
+        first = sample(phase, pid)
+        end = time.time() + seconds
+        while time.time() < end:
+            time.sleep(0.5)
+            last = sample(phase, pid)
+        say(f"{phase}: {round(last['at'] - first['at'], 1)} s, the kept sound {first['bytes']} to {last['bytes']} bytes, processor "
+            f"{first['cpu']} to {last['cpu']} s, priority {first['priority']} to {last['priority']}")
+        return first, last
+
+    def check(name, passed, detail):
+        result["checks"][name] = dict(passed=bool(passed), detail=detail)
+        say(f"{'ok' if passed else 'NOT'}: {name}; {json.dumps(detail, default=str)[:300]}")
+    try:
+        xctest.boot_empty(udid, list(xctest.TEST_JOBS), out, alerts="allow")
+        for each in (app, ROOT / "build/simctl-probe-sim-2/SimulacrumProbe.app"):
+            installed = xctest.simctl("install", udid, str(each), limit=300)
+            assert installed.returncode == 0, f"install exited {installed.returncode}: {installed.stderr.strip()[:300]}"
+        result["set"] = change(udid, ["hear", "tone", "440", "-12"], library=dylib)["hears"]
+        (container(udid, bundle) / "Documents/audio.json").unlink(missing_ok=True)
+        launched = xctest.simctl("launch", udid, bundle, "-music", "YES", limit=120)
+        assert launched.returncode == 0, f"launch exited {launched.returncode}: {launched.stderr.strip()[:300]}"
+        pid = result["pid"] = int(launched.stdout.strip().rsplit(" ", 1)[-1])
+        now, playing = watch(udid, bundle, lambda s: (s.get("music") or {}).get("playing") is True, 90)
+        assert playing, f"the app plays no music: {json.dumps(now)[:400]}"
+        front = watched("playing in front", pid, 3)
+        other = xctest.simctl("launch", udid, "dev.scratch.simulacrum.probe", limit=120)
+        assert other.returncode == 0, f"the probe app's launch exited {other.returncode}: {other.stderr.strip()[:300]}"
+        result["marks"]["background"] = round(time.time() - began, 2)
+        behind = watched("playing in the background", pid, 40)
+        result["marks"]["quiet"] = round(time.time() - began, 2)
+        post(udid, f"{NOTIFY}.quiet")
+        quiet = watched("quiet in the background", pid, 20)
+        result["said"] = said(udid, bundle)
+        shown = xctest.simctl("spawn", udid, "log", "show", "--start", time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(began - 2)),
+                              "--style", "ndjson", "--predicate", f'process == "runningboardd" AND eventMessage CONTAINS "{bundle}"', limit=600)
+        (out / "runningboard.ndjson").write_text(shown.stdout[-20_000_000:])
+        result["runningboard"] = [dict(each, at=round(each["at"] - began, 2)) for each in decided(shown.stdout, bundle)]
+        went, stopped_at = result["marks"]["background"], result["marks"]["quiet"]
+        states = [each for each in result["runningboard"] if "state" in each]
+        held = [line for line in shown.stdout.splitlines() if "attrapp audio: MediaPlayback" in line and "Acquiring assertion" in line]
+        check("while it played in the background RunningBoard kept it running, as on a phone: the audio server's assertion, held "
+              "by the library in CoreAudio's place",
+              held and not any(each["state"].startswith("running-suspended") and went <= each["at"] < stopped_at for each in states),
+              dict(assertions=len(held), states=[each for each in states if went - 1 <= each["at"] < stopped_at]))
+        suspended = next((each["at"] for each in states if each["state"].startswith("running-suspended") and each["at"] >= stopped_at), None)
+        result["home"] = [dict(each, at=round(each["at"] - began, 2)) for each in home_said(out / "home.ndjson")
+                          if each.get("step") in ("frozen", "thawed") and (each.get("detail") or {}).get("pid") == pid]
+        frozen = next((each["at"] for each in result["home"] if each["step"] == "frozen" and each["detail"].get("done")), None)
+        check("once it had stopped RunningBoard calculated it suspended and the lab's home-screen process froze it, as a phone's "
+              "RunningBoard does (in a Simulator RunningBoard skips a process with background audio)",
+              suspended is not None and suspended - stopped_at < 8 and frozen is not None and frozen >= suspended - 0.5,
+              dict(suspendedAfter=None if suspended is None else round(suspended - stopped_at, 2),
+                   frozenAfter=None if frozen is None else round(frozen - stopped_at, 2), home=result["home"]))
+        rate = byte_rate(recordings(home)[-1]) if recordings(home) else None
+        grew = (behind[1]["bytes"] - behind[0]["bytes"]) / rate if rate else 0
+        check("the app played on in the background, as on a phone: the kept sound grew with the time watched",
+              grew >= 0.9 * (behind[1]["at"] - behind[0]["at"]), dict(seconds=round(grew, 1), watched=round(behind[1]["at"] - behind[0]["at"], 1)))
+        # The audio server's assertion grants the role NonUserInteractive (the runtime's LifecyclePolicy, com.apple.mediaexperience),
+        # where an app behind another with nothing to keep it running has none and the background's priority, 4 (audio-frozen-1).
+        played = [each for each in states if each["at"] < stopped_at]
+        check("while it played behind the other app RunningBoard gave it the role the audio server's assertion grants on a phone, "
+              "NonUserInteractive",
+              played and played[-1]["state"].startswith("running-active") and played[-1]["role"] == "NonUserInteractive",
+              dict(last=played[-1] if played else None, priorityInFront=front[1]["priority"], priorityBehind=behind[1]["priority"]))
+        stopped = (result["said"] or {}).get("music") or {}
+        late = [each for each in result["samples"] if each["phase"] == "quiet in the background" and each["at"] >= stopped_at + 10]
+        still = round((late[-1]["cpu"] or 0) - (late[0]["cpu"] or 0), 3) if len(late) > 1 else None
+        check("after it stopped playing it stood frozen, as on a phone: in its last 10 s its processor time stood still, and its "
+              "sound did not grow",
+              stopped.get("playing") is False and still is not None and still <= 0.005 and quiet[1]["bytes"] - quiet[0]["bytes"] < (rate or 1) * 2,
+              dict(playing=stopped.get("playing"), cpuInTheLast10Seconds=still, bytes=quiet[1]["bytes"] - quiet[0]["bytes"]))
+        result["kept"] = [dict(describe(p), began=round(p.stat().st_birthtime - began, 2)) for p in recordings(home)]
+        result["passed"] = all(each["passed"] for each in result["checks"].values())
+    except (AssertionError, subprocess.SubprocessError, OSError, RuntimeError, ValueError) as error:
+        result["stopped"] = f"{type(error).__name__}: {error}"
+        say("stopped:", result["stopped"])
+    finally:
+        end(result, out, udid, began)
+    return result
+
+
 def main():
     arguments = sys.argv[1:]
     if arguments[:1] == ["build"] and len(arguments) == 2:
@@ -1546,6 +1747,8 @@ def main():
         raise SystemExit(0 if run(*arguments[1:])["passed"] else 1)
     if arguments[:1] == ["tests"] and len(arguments) == 4:
         raise SystemExit(0 if tests(*arguments[1:])["passed"] else 1)
+    if arguments[:1] == ["background"] and len(arguments) == 4:
+        raise SystemExit(0 if background(*arguments[1:])["passed"] else 1)
     raise SystemExit(__doc__)
 
 

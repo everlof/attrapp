@@ -66,8 +66,9 @@ device, unless it has `appium:skipSyncUiDialogTranslation: true` (README.md, "Wh
 
 The project learns how attrapp does on other Macs only from reports like yours. `attrapp health --report` prints
 one, and sends nothing. `attrapp stats --send` sends one to the project's collector, the one place reports go; with
-`stats.send` on, the daily job sends one a week by itself, and `attrapp stats` says when the last one went and what
-it held. A report holds counts, versions and words from fixed lists:
+`stats.send` on, the daily job sends one a week by itself, and `attrapp stats --json` says when the last one went and
+what it held; at a terminal, `attrapp stats` draws this Mac's numbers for your user. A report holds counts, versions
+and words from fixed lists:
 
 - how many calls of each simctl command were served, handed on, refused or failed, and why by kind;
 - how many simctl clients went around the stand-in, and how devices were made and served;

@@ -45,8 +45,11 @@ The field is the file Library/attrapp/nfc/field.json in the device's data folder
 with each tag as experiments/nfc/tags/ has it, its records made into NDEF bytes ("ndef": {"message": HEX, "capacity":
 BYTES, "locked": false}), or an NTAG's and an ISO 15693 tag's into its pages or blocks as the NFC Forum's type 2 and
 type 5 tags hold them, and the number it came near with ("presented"). What apps write to a tag, its NDEF, pages or
-blocks, is kept beside it in memory.json, and what the sessions did in events.ndjson.
+blocks, is kept beside it in memory.json, and what the sessions did in events.ndjson. A command here changes the field,
+and the library what tags hold, with field.lock beside them locked, one at a time.
 """
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -56,6 +59,7 @@ import queue
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -542,13 +546,30 @@ def read_field(home):
         return {}
 
 
+@contextlib.contextmanager
+def changing(home):
+    """One change of the field, or of what written tags hold, at a time: each command reads the field, changes it and
+    writes it back, and two at once, a cancel and a `seconds`, lost one of them or found the other's file gone. The
+    library takes the same lock to keep what an app wrote to a tag (Remember in attrapp-nfc.m)."""
+    home.mkdir(parents=True, exist_ok=True)
+    with (home / "field.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 def keep_field(home, field):
-    """The field written in one move, so that the library never reads half a file."""
+    """The field written in one move, so that the library never reads half a file, through a file of its own name.
+    A change takes `changing` around reading the field and keeping it."""
     home.mkdir(parents=True, exist_ok=True)
     field = dict(field, serial=int(field.get("serial", 0)) + 1)
-    temporary = home / "field.json.new"
-    temporary.write_text(json.dumps(field, indent=1) + "\n")
-    os.replace(temporary, home / "field.json")
+    descriptor, temporary = tempfile.mkstemp(dir=home, prefix="field.json.", suffix=".new")
+    try:
+        with os.fdopen(descriptor, "w") as file:
+            file.write(json.dumps(field, indent=1) + "\n")
+        os.chmod(temporary, 0o644)
+        os.replace(temporary, home / "field.json")
+    finally:
+        pathlib.Path(temporary).unlink(missing_ok=True)
     return field
 
 
@@ -556,40 +577,43 @@ def present(home, given):
     """Tags come near: the ones given, and no other."""
     if not given:
         raise ValueError("present takes a tag file, url:… or text:…, or several")
-    field = read_field(home)
-    following = int(field.get("next", 1))
-    tags = []
-    for each in given:
-        tags.append(dict(tag_from(each), presented=following))
-        following += 1
-    return keep_field(home, dict(field, tags=tags, next=following))
+    tags = [tag_from(each) for each in given]
+    with changing(home):
+        field = read_field(home)
+        following = int(field.get("next", 1))
+        tags = [dict(tag, presented=following + index) for index, tag in enumerate(tags)]
+        return keep_field(home, dict(field, tags=tags, next=following + len(tags)))
 
 
 def remove(home):
-    return keep_field(home, dict(read_field(home), tags=[]))
+    with changing(home):
+        return keep_field(home, dict(read_field(home), tags=[]))
 
 
 def cancel(home):
-    field = read_field(home)
-    return keep_field(home, dict(field, cancel=int(field.get("cancel", 0)) + 1))
+    with changing(home):
+        field = read_field(home)
+        return keep_field(home, dict(field, cancel=int(field.get("cancel", 0)) + 1))
 
 
 def seconds(home, value):
-    field = read_field(home)
-    if value is None:
-        field.pop("sessionSeconds", None)
-        return keep_field(home, field)
-    if value <= 0:
+    if value is not None and value <= 0:
         raise ValueError("seconds takes a number above 0")
-    return keep_field(home, dict(field, sessionSeconds=value))
+    with changing(home):
+        field = read_field(home)
+        if value is None:
+            field.pop("sessionSeconds", None)
+            return keep_field(home, field)
+        return keep_field(home, dict(field, sessionSeconds=value))
 
 
 def clear(home):
     """No tag near and nothing remembered; the cancel count stays, so that a session that runs is not cancelled."""
-    field = read_field(home)
-    for name in ("memory.json", "events.ndjson"):
-        (home / name).unlink(missing_ok=True)
-    return keep_field(home, {key: field[key] for key in ("serial", "next", "cancel") if key in field} | dict(tags=[]))
+    with changing(home):
+        field = read_field(home)
+        for name in ("memory.json", "events.ndjson"):
+            (home / name).unlink(missing_ok=True)
+        return keep_field(home, {key: field[key] for key in ("serial", "next", "cancel") if key in field} | dict(tags=[]))
 
 
 def events(home):

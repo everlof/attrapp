@@ -47,7 +47,6 @@ export default {
     // One row a day for each installation: a second report that day takes the first one's place, and is not said again.
     const day = new Date().toISOString().slice(0, 10);
     const values = [day, report.installation, report.attrapp?.commit ?? null, JSON.stringify(report)];
-    const { n: today } = await env.DB.prepare("SELECT COUNT(*) AS n FROM reports WHERE day = ?1").bind(day).first();
     const made = await env.DB.prepare("INSERT INTO reports (day, installation, version, body) SELECT ?1, ?2, ?3, ?4 "
       + "WHERE (SELECT COUNT(*) FROM reports WHERE day = ?1) < ?5 ON CONFLICT (day, installation) DO NOTHING")
       .bind(...values, MOST_A_DAY).run();
@@ -56,7 +55,13 @@ export default {
       if (!again.meta.changes) return answer(429, "enough reports today; send it tomorrow");
       return answer(201, "kept");
     }
-    if (env.SLACK_WEBHOOK && today < LOUDEST) {
+    // Slack hears of the day's first LOUDEST rows, by the row's own place, counted once it is made: rows are numbered as
+    // they are made, so reports that come at once each have their own. A count read before the insert let forty of them
+    // through at once.
+    if (env.SLACK_WEBHOOK) {
+      const { n: place } = await env.DB.prepare("SELECT COUNT(*) AS n FROM reports WHERE day = ?1 AND rowid <= "
+        + "(SELECT rowid FROM reports WHERE day = ?1 AND installation = ?2)").bind(day, report.installation).first();
+      if (place > LOUDEST) return answer(201, "kept");
       const { n: before } = await env.DB.prepare("SELECT COUNT(*) AS n FROM reports WHERE installation = ?1 AND day < ?2")
         .bind(report.installation, day).first();
       ctx.waitUntil(say(env, post(report, before)));
@@ -99,10 +104,18 @@ async function bundle(request, env, ctx) {
   if (today >= BUNDLES_A_DAY) return answer(429, "enough bundles today; send it tomorrow");
   const { n: held } = await env.DB.prepare("SELECT COALESCE(SUM(bytes), 0) AS n FROM bundles WHERE day > ?1").bind(since).first();
   if (held + body.byteLength > ROOM) return answer(507, "no room for another bundle now");
+  // The counts above give the answer; the row, made only while both still hold, is what bounds bundles that come at once.
   const code = drawn();
-  await env.BUNDLES.put(code, body, { expirationTtl: DAYS * 86400 });
-  await env.DB.prepare("INSERT INTO bundles (code, day, installation, version, model, bytes) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")
-    .bind(code, day, installation, version, model, body.byteLength).run();
+  const made = await env.DB.prepare("INSERT INTO bundles (code, day, installation, version, model, bytes) SELECT ?1, ?2, ?3, ?4, ?5, ?6 "
+    + "WHERE (SELECT COUNT(*) FROM bundles WHERE day = ?2) < ?7 AND (SELECT COALESCE(SUM(bytes), 0) FROM bundles WHERE day > ?8) + ?6 <= ?9")
+    .bind(code, day, installation, version, model, body.byteLength, BUNDLES_A_DAY, since, ROOM).run();
+  if (!made.meta.changes) return answer(429, "enough bundles today; send it tomorrow");
+  try {
+    await env.BUNDLES.put(code, body, { expirationTtl: DAYS * 86400 });
+  } catch (fault) {
+    await env.DB.prepare("DELETE FROM bundles WHERE code = ?1").bind(code).run();
+    throw fault;
+  }
   if (env.SLACK_WEBHOOK) ctx.waitUntil(say(env, bundled({ code, bytes: body.byteLength, installation, version, model, days: DAYS })));
   return new Response(JSON.stringify({ code, days: DAYS, bytes: body.byteLength }) + "\n",
     { status: 201, headers: { "content-type": "application/json; charset=utf-8" } });
